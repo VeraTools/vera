@@ -89,9 +89,12 @@ pub fn is_cancel_error(err: &anyhow::Error) -> bool {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct LocalBackendFlags {
-    /// Use Potion Code static embeddings on CPU (the default backend).
+    /// Use Potion Code static embeddings on CPU.
     #[arg(long = "potion-code", visible_alias = "potion-cpu", group = "backend")]
     pub potion_code: bool,
+    /// Use Blink Code int8 static embeddings on CPU (the setup default).
+    #[arg(long = "blink-code", visible_alias = "blink-cpu", group = "backend")]
+    pub blink_code: bool,
     /// Use local ONNX models on CPU.
     #[arg(long = "onnx-jina-cpu", group = "backend")]
     pub onnx_jina_cpu: bool,
@@ -118,6 +121,7 @@ pub struct LocalBackendFlags {
 impl LocalBackendFlags {
     pub fn any_set(&self) -> bool {
         self.potion_code
+            || self.blink_code
             || self.onnx_jina_cpu
             || self.onnx_jina_cuda
             || self.onnx_jina_rocm
@@ -214,6 +218,8 @@ pub fn resolve_backend_flags(flags: &LocalBackendFlags) -> vera_core::config::In
     use vera_core::config::{InferenceBackend, OnnxExecutionProvider};
     let explicit = if flags.potion_code {
         Some(InferenceBackend::PotionCode)
+    } else if flags.blink_code {
+        Some(InferenceBackend::BlinkCode)
     } else if flags.onnx_jina_cpu || flags.local {
         Some(InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu))
     } else if flags.onnx_jina_cuda {

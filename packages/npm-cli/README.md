@@ -2,7 +2,7 @@
 
 Vera is code retrieval and structural navigation for AI coding agents and developers, built to spend less context finding the right code. Describe what a piece of code does, look up where a symbol is defined, or trace who calls it, and Vera returns ranked functions, classes, and call sites with file paths and line ranges.
 
-Each project's index lives in `.vera/` with no background daemon or database server. Parsing, storage, BM25 keyword search, and code-aware ranking always run on your machine; embeddings run either locally on any CPU (`potion-code-16M-v2`, offline after one download) or through an OpenAI-compatible API such as Qwen3 embeddings plus reranking.
+Each project's index lives in `.vera/` with no background daemon or database server. Parsing, storage, BM25 keyword search, and code-aware ranking always run on your machine; embeddings run either locally on any CPU (`blink-code-16M-int8` by default, offline after one download) or through an OpenAI-compatible API such as Qwen3 embeddings plus reranking.
 
 This package installs the native `vera` binary and runs it.
 
@@ -17,6 +17,8 @@ bunx @vera-ai/cli install
 ```
 
 Requires Node.js 18 or later (or Bun).
+
+If you installed globally with `npm install -g @vera-ai/cli`, run `vera-ai install` instead. The npm command is `vera-ai`.
 
 `install` downloads the native Vera binary matching this package's version, adds a `vera` command to your user bin directory (for example `~/.local/bin`), and opens the agent skill picker if you are in a terminal. Without a terminal (as in CI), it installs the binary and skips the skill picker. `npx -y @vera-ai/cli <command>` also forwards any command to the binary.
 
@@ -69,7 +71,7 @@ Inside a Git repository, Vera automatically adds `.vera/` and its `.vera.*` work
 
 Two starting points fit most workflows:
 
-- **Local CPU (`vera setup --potion-code`, default):** runs MinishLab's `potion-code-16M-v2` on any CPU with no GPU, ONNX Runtime, or API key, and works offline after a one-time ~32 MB download.
+- **Local CPU (`vera setup --blink-code`, default):** runs MinishLab's int8 `blink-code-16M-int8` on any CPU with no GPU, ONNX Runtime, or API key, and works offline after a one-time ~17 MB download. Saved Potion Code setups keep working, and `vera setup --potion-code` still selects `potion-code-16M-v2`. Rebuild existing indexes with `vera index --replace .` when switching models.
 - **API mode (`vera setup --api`):** pairs `qwen/qwen3-embedding-8b` and `qwen/qwen3-reranker-8b` via the OpenRouter preset (one paid key) or any OpenAI-compatible embedding endpoint plus optional generic/Voyage reranking (including separate hosts or a local `llama.cpp` server) for maximum retrieval quality.
 
 Local GPU ONNX backends (`vera setup --onnx-jina-cuda` and others) and keyword-only indexes (`--full-text-only`) are also supported; see [Models and backends](https://github.com/VeraTools/Vera/blob/master/docs/models.md).

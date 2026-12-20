@@ -2,6 +2,13 @@
 
 Release notes from v1.0 onward, newest first. Current benchmark results are on the [benchmarks page](benchmarks.md), and every command is described in the [feature guide](features.md). Upgrading from 1.x? Read the [v2 migration guide](migration-v2.md) first.
 
+## v2.6.0
+
+- MinishLab's int8 Blink Code model (`minishlab/blink-code-16M-int8`) is the default local backend for new setups: `vera setup --yes`, `vera backend --yes`, the setup wizard, and the CPU fallback when no usable GPU is detected all pick it. Saved Potion Code configs keep working, and `--potion-code` still selects Potion Code explicitly. The models use different embedding spaces, so rebuild each existing index with `vera index --replace .` when switching between them.
+- Budgeted JSON search stops serializing once the next result won't fit. Large result sets no longer require repeated serialization of progressively shorter lists. Ranking and the JSON format are unchanged.
+- The global npm wrapper is `vera-ai`. Run `vera-ai install` to install the native `vera` command. If the ONNX Runtime download is unavailable, see [manual installation](manual-install.md) for an alternative source.
+- Updated Rust dependencies, language grammars and release tooling. Source builds still support Rust 1.92.
+
 ## v2.5.0
 
 - `vera index` no longer overwrites a usable index unless you pass `--replace`. When an index already exists, `vera index` exits with a message pointing to `vera update` for changed files and `vera index --replace` for a deliberate rebuild, so an accidental `vera index .` does not discard stored embeddings or re-bill an API provider. Broken, incomplete, or legacy v1 indexes are still rebuilt without `--replace`, and `vera index --dry-run` and `vera setup --index` are unchanged. Run `vera agent sync` (or `vera agent install`) to refresh installed agent skills. See [indexing](features.md#indexing).

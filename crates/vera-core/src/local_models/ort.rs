@@ -460,14 +460,12 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
     let (ext, archive_name, lib_path_in_archive, local_lib_name, ort_version) =
         ort_platform_info_with_cuda_major(ep, detected_cuda_major)?;
     let is_gpu = ep != OnnxExecutionProvider::Cpu;
-    let archive_filename = if ext == "tgz" {
-        format!("{archive_name}.tgz")
-    } else {
-        format!("{archive_name}.zip")
-    };
+    let archive_filename = format!("{archive_name}.{ext}");
     let marker_path = ort_digest_marker_path(&target_path);
-    let expected_digest = expected_ort_archive_sha256(&archive_filename);
-    if target_path.exists() && marker_matches(&marker_path, &target_path, expected_digest).await {
+    let expected = expected_ort_archive_sha256(&archive_filename).with_context(|| {
+        format!("no pinned checksum for ONNX Runtime archive {archive_filename}")
+    })?;
+    if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
         return Ok(target_path);
     }
 
@@ -480,21 +478,23 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
 
     crate::init_tls();
     let client = Client::new();
-    let res = client
+    let download = client
         .get(&url)
         .header("User-Agent", "vera")
         .send()
-        .await?
-        .error_for_status()?;
-    let _ = expected_digest.context("no pinned checksum for ONNX Runtime archive")?;
-    let bytes = res.bytes().await?;
-    if let Some(expected) = expected_digest {
-        verify_sha256(
-            bytes.as_ref(),
-            expected,
-            &format!("ONNX Runtime archive {archive_name}"),
-        )?;
-    }
+        .await
+        .and_then(reqwest::Response::error_for_status);
+    let failure = |e: reqwest::Error| {
+        anyhow::anyhow!(
+            "Could not download {archive_filename}: {e}. To use a trusted local ONNX Runtime, set ORT_DYLIB_PATH to the library file (see docs/manual-install.md)."
+        )
+    };
+    let bytes = download.map_err(failure)?.bytes().await.map_err(failure)?;
+    verify_sha256(
+        bytes.as_ref(),
+        expected,
+        &format!("ONNX Runtime archive {archive_name}"),
+    )?;
 
     let lib_dir_clone = lib_dir.clone();
     let lib_path_in_archive_clone = lib_path_in_archive.clone();
@@ -526,14 +526,12 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
         return Err(e).context("Failed to extract ONNX Runtime from archive");
     }
 
-    if let Some(expected) = expected_digest {
-        let library_digest = sha256_hex(File::open(&target_path)?)?;
-        fs::write(
-            &marker_path,
-            format!("archive={expected}\nlibrary={library_digest}\n"),
-        )
-        .await?;
-    }
+    let library_digest = sha256_hex(File::open(&target_path)?)?;
+    fs::write(
+        &marker_path,
+        format!("archive={expected}\nlibrary={library_digest}\n"),
+    )
+    .await?;
 
     eprintln!(
         "ONNX Runtime v{ort_version} installed to {}",
@@ -551,10 +549,7 @@ fn ort_digest_marker_path(path: &Path) -> PathBuf {
     ))
 }
 
-async fn marker_matches(path: &Path, target: &Path, expected: Option<&str>) -> bool {
-    let Some(expected) = expected else {
-        return false;
-    };
+async fn marker_matches(path: &Path, target: &Path, expected: &str) -> bool {
     match fs::read_to_string(path).await {
         Ok(marker) => {
             let mut archive = None;

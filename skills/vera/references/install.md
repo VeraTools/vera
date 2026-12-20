@@ -2,13 +2,17 @@
 
 ## Quick Start
 
+Use this sequence for a first installation. On a configured machine, run `vera doctor` and keep the saved backend. If you change models, rebuild each affected repository separately.
+
 ```sh
 npx -y @vera-ai/cli install   # or: bunx @vera-ai/cli install / uvx vera-ai install
-vera setup --potion-code --index . # configure local CPU and index once
+vera setup --yes --index .    # configure the default CPU model and index once
 vera search "your query"
 ```
 
-`vera setup` runs the full wizard: local CPU first and selected by default, API mode second, optional agent skills, and optional indexing. Indexing defaults to Yes for local backends and No for API mode. Explicit backend flags run a shorter configuration flow; add `--index .` to include indexing.
+After `npm install -g @vera-ai/cli`, run `vera-ai install` to install the native `vera` command.
+
+`vera setup` runs the full wizard with Blink Code selected by default, optional agent skills, and optional indexing. Indexing defaults to Yes for local backends and No for API mode. Explicit backend flags run a shorter configuration flow; add `--index .` to include indexing. Keep `--potion-code` for existing Potion indexes. Switching models requires `vera index --replace .`; confirm before replacing an index.
 
 ## GPU Backends
 

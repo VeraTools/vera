@@ -58,7 +58,7 @@ Context efficiency depends not just on search ranking, but on whether the agent 
 
 ### Semble benchmark, full suite (historical versioned comparison)
 
-Vera's main retrieval suite and default local model come from [MinishLab](https://github.com/MinishLab), who publish both [`potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2) and [Semble](https://github.com/MinishLab/semble). The benchmark from [Semble v0.5.5](https://github.com/MinishLab/semble/tree/v0.5.5) (commit `9218491`) contains 1,251 natural-language, cross-file, and symbol queries across 63 pinned open-source repositories in 19 languages.
+Vera's main retrieval suite and both local CPU models come from [MinishLab](https://github.com/MinishLab), who publish [Semble](https://github.com/MinishLab/semble), [`potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2) (used in this comparison), and [`blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8) (Vera's current default). The benchmark from [Semble v0.5.5](https://github.com/MinishLab/semble/tree/v0.5.5) (commit `9218491`) contains 1,251 natural-language, cross-file, and symbol queries across 63 pinned open-source repositories in 19 languages.
 
 Both tools ran `potion-code-16M-v2` on the same 1,251 tasks and were scored with the same graded nDCG@10 formula (see [Scoring](#scoring) for one matching difference). Because neither tool has been re-measured head-to-head against later Semble releases, treat this table as a controlled snapshot at `Vera 2.0.1` and `Semble 0.5.5` rather than a live claim about newer versions of either project.
 

@@ -39,14 +39,16 @@ pub enum InferenceBackend {
     Api,
     /// Use local ONNX models with the specified execution provider.
     OnnxJina(OnnxExecutionProvider),
-    /// Use the CPU-first Potion Code static embedding model (the default local backend).
+    /// Use the Potion Code static embedding model on CPU.
     PotionCode,
+    /// Use the int8 Blink Code static embedding model on CPU (the setup default).
+    BlinkCode,
 }
 
 impl InferenceBackend {
     /// True if this backend uses local inference.
     pub fn is_local(self) -> bool {
-        matches!(self, Self::OnnxJina(_) | Self::PotionCode)
+        matches!(self, Self::OnnxJina(_) | Self::PotionCode | Self::BlinkCode)
     }
 
     /// True if this backend uses local ONNX inference.
@@ -58,7 +60,18 @@ impl InferenceBackend {
     pub fn execution_provider(self) -> Option<OnnxExecutionProvider> {
         match self {
             Self::OnnxJina(ep) => Some(ep),
-            Self::Api | Self::PotionCode => None,
+            Self::Api | Self::PotionCode | Self::BlinkCode => None,
+        }
+    }
+
+    /// The pinned Model2Vec model for static-embedding backends.
+    pub fn static_embedding_model(
+        self,
+    ) -> Option<&'static crate::local_models::StaticEmbeddingModel> {
+        match self {
+            Self::PotionCode => Some(&crate::local_models::POTION_CODE_MODEL),
+            Self::BlinkCode => Some(&crate::local_models::BLINK_CODE_MODEL),
+            Self::Api | Self::OnnxJina(_) => None,
         }
     }
 }
@@ -69,6 +82,7 @@ impl fmt::Display for InferenceBackend {
             Self::Api => write!(f, "api"),
             Self::OnnxJina(ep) => write!(f, "onnx-jina-{ep}"),
             Self::PotionCode => write!(f, "potion-code-cpu"),
+            Self::BlinkCode => write!(f, "blink-code-cpu"),
         }
     }
 }
@@ -85,6 +99,7 @@ impl FromStr for InferenceBackend {
             "onnx-jina-coreml" => Ok(Self::OnnxJina(OnnxExecutionProvider::CoreMl)),
             "onnx-jina-openvino" => Ok(Self::OnnxJina(OnnxExecutionProvider::OpenVino)),
             "potion-code-cpu" | "potion-code" | "potion-cpu" => Ok(Self::PotionCode),
+            "blink-code-cpu" | "blink-code" | "blink-cpu" => Ok(Self::BlinkCode),
             other => Err(format!("unknown backend: {other}")),
         }
     }
@@ -113,7 +128,7 @@ impl VeraConfig {
     /// still shapes the actual micro-batches from sequence length at runtime.
     pub fn adjust_for_backend(&mut self, backend: InferenceBackend) {
         match backend {
-            InferenceBackend::PotionCode => {
+            InferenceBackend::PotionCode | InferenceBackend::BlinkCode => {
                 self.embedding.batch_size = 1024;
                 self.embedding.max_concurrent_requests = 1;
                 self.embedding.max_stored_dim = self.embedding.max_stored_dim.min(256);
@@ -217,6 +232,31 @@ mod tests {
         assert!(backend.is_local());
         assert!(!backend.is_onnx());
         assert_eq!(backend.execution_provider(), None);
+    }
+
+    #[test]
+    fn blink_code_backend_is_distinct_from_potion() {
+        for alias in ["blink-code-cpu", "blink-code", "blink-cpu"] {
+            assert_eq!(
+                InferenceBackend::from_str(alias).unwrap(),
+                InferenceBackend::BlinkCode
+            );
+        }
+        let backend = InferenceBackend::BlinkCode;
+        assert_eq!(backend.to_string(), "blink-code-cpu");
+        assert!(backend.is_local());
+        assert!(!backend.is_onnx());
+        assert_eq!(backend.execution_provider(), None);
+        // Persisted config spelling must not collide with Potion's.
+        assert_eq!(serde_json::to_string(&backend).unwrap(), "\"blink-code\"");
+        assert_eq!(
+            serde_json::to_string(&InferenceBackend::PotionCode).unwrap(),
+            "\"potion-code\""
+        );
+        assert_ne!(
+            backend.static_embedding_model(),
+            InferenceBackend::PotionCode.static_embedding_model()
+        );
     }
 
     #[test]

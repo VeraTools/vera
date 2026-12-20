@@ -362,7 +362,10 @@ fn resolve_watch_runtime() -> Result<WatchRuntime, anyhow::Error> {
     let model_name = match backend {
         InferenceBackend::Api => std::env::var("EMBEDDING_MODEL_ID").unwrap_or_default(),
         InferenceBackend::OnnxJina(_) => vera_core::local_models::configured_local_model_name(),
-        InferenceBackend::PotionCode => vera_core::local_models::potion_code_model_name(),
+        InferenceBackend::PotionCode | InferenceBackend::BlinkCode => backend
+            .static_embedding_model()
+            .map(vera_core::local_models::static_model_name)
+            .unwrap_or_default(),
     };
     let endpoint = match backend {
         InferenceBackend::Api => std::env::var("EMBEDDING_MODEL_BASE_URL").unwrap_or_default(),
@@ -380,7 +383,9 @@ fn resolve_watch_runtime() -> Result<WatchRuntime, anyhow::Error> {
                 .unwrap_or_default(),
             String::new(),
         ),
-        InferenceBackend::PotionCode => (String::new(), String::new()),
+        InferenceBackend::PotionCode | InferenceBackend::BlinkCode => {
+            (String::new(), String::new())
+        }
     };
     let provider_identity = format!(
         "{backend}|endpoint={endpoint}|model={model_name}|query_prefix={query_prefix}|document_prefix={document_prefix}|timeout={}|retries={}|gpu_mem_limit={}|low_vram={}",

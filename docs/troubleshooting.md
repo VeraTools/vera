@@ -176,7 +176,7 @@ If the active model name differs from the one stored in the index, rebuild with 
 
 ## Local GPU and ONNX backends
 
-These apply to the opt-in `--onnx-jina-*` backends. The default Potion Code backend does not use ONNX Runtime or a GPU.
+These apply to the opt-in `--onnx-jina-*` backends. The static CPU backends (Blink Code by default, or Potion Code) do not use ONNX Runtime or a GPU.
 
 ### ONNX Runtime or GPU backend fails
 
@@ -186,9 +186,9 @@ Run `vera doctor --probe` first. Common causes:
 - **ONNX Runtime download failed.** Check the network, or set `ORT_DYLIB_PATH` to an ONNX Runtime library you installed yourself.
 - **GPU drivers missing.** CUDA needs CUDA 12 or later, ROCm needs ROCm drivers, DirectML needs DirectX 12, CoreML needs macOS on Apple Silicon.
 - **ROCm or OpenVINO runtime install failed.** Vera installs these through pip. If that fails, install `onnxruntime-rocm` or `onnxruntime-openvino` with pip yourself and set `ORT_DYLIB_PATH` to the `libonnxruntime.so` inside the package.
-- **Windows DirectML download failed.** This runtime comes from NuGet. Set `ORT_DYLIB_PATH` to `onnxruntime.dll` from the [Microsoft.ML.OnnxRuntime.DirectML package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML). On Windows machines without a D3D12-capable GPU, setup picks Potion Code instead.
+- **Windows DirectML download failed.** This runtime comes from NuGet. Set `ORT_DYLIB_PATH` to `onnxruntime.dll` from the [Microsoft.ML.OnnxRuntime.DirectML package](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML). On Windows machines without a D3D12-capable GPU, setup picks Blink Code instead.
 
-If a GPU session fails after these checks pass, Vera retries on CPU and logs a warning. If that is too slow, fix the GPU provider or switch to `vera setup --potion-code`.
+If a GPU session fails after these checks pass, Vera retries on CPU and logs a warning. If that is too slow, fix the GPU provider or switch to `vera setup --blink-code` and rebuild each affected index with `vera index --replace .`.
 
 ### CUDA libraries are missing
 

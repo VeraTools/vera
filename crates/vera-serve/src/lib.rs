@@ -170,6 +170,7 @@ fn backend_label(backend: InferenceBackend) -> &'static str {
     match backend {
         InferenceBackend::Api => "api",
         InferenceBackend::PotionCode => "potion-code (CPU)",
+        InferenceBackend::BlinkCode => "blink-code (CPU)",
         InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu) => "cpu",
         InferenceBackend::OnnxJina(OnnxExecutionProvider::Cuda) => "cuda (GPU)",
         InferenceBackend::OnnxJina(OnnxExecutionProvider::Rocm) => "rocm (AMD GPU)",

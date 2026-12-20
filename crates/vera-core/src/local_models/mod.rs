@@ -42,6 +42,66 @@ pub const POTION_CODE_CONFIG_FILE: &str = "config.json";
 pub const POTION_CODE_DIM: usize = 256;
 pub const POTION_CODE_MAX_LENGTH: usize = 512;
 
+/// Int8 Model2Vec successor to Potion Code. Same tokenizer/config/
+/// safetensors layout, loaded by the same model2vec runtime.
+pub const BLINK_CODE_REPO: &str = "minishlab/blink-code-16M-int8";
+/// Immutable upstream revision the blink assets are pinned to.
+pub const BLINK_CODE_REVISION: &str = "fab6ed20c9564d7c2b285cabcb977b21544bcd2c";
+pub const BLINK_CODE_DIM: usize = 256;
+const BLINK_CODE_TOKENIZER_FILE: &str = "tokenizer.json";
+const BLINK_CODE_MODEL_FILE: &str = "model.safetensors";
+const BLINK_CODE_CONFIG_FILE: &str = "config.json";
+/// Matches the Potion Code truncation so both static backends embed the same
+/// token window per chunk.
+pub const BLINK_CODE_MAX_LENGTH: usize = 512;
+
+/// A pinned Model2Vec static embedding model served by `Model2VecProvider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticEmbeddingModel {
+    /// Short label used in logs, errors, and doctor check names.
+    pub label: &'static str,
+    pub repo: &'static str,
+    pub revision: &'static str,
+    pub dim: usize,
+    pub max_length: usize,
+    /// `(doctor asset name, file)` for tokenizer, model, and config.
+    pub assets: [(&'static str, &'static str); 3],
+    /// Doctor check name for the `--probe` inference check.
+    pub probe_check: &'static str,
+    /// CLI flag that selects (and repairs) this backend.
+    pub cli_flag: &'static str,
+}
+
+pub const POTION_CODE_MODEL: StaticEmbeddingModel = StaticEmbeddingModel {
+    label: "potion-code",
+    repo: POTION_CODE_REPO,
+    revision: POTION_CODE_REVISION,
+    dim: POTION_CODE_DIM,
+    max_length: POTION_CODE_MAX_LENGTH,
+    assets: [
+        ("potion-tokenizer", POTION_CODE_TOKENIZER_FILE),
+        ("potion-model", POTION_CODE_MODEL_FILE),
+        ("potion-config", POTION_CODE_CONFIG_FILE),
+    ],
+    probe_check: "probe-potion-code",
+    cli_flag: "--potion-code",
+};
+
+pub const BLINK_CODE_MODEL: StaticEmbeddingModel = StaticEmbeddingModel {
+    label: "blink-code",
+    repo: BLINK_CODE_REPO,
+    revision: BLINK_CODE_REVISION,
+    dim: BLINK_CODE_DIM,
+    max_length: BLINK_CODE_MAX_LENGTH,
+    assets: [
+        ("blink-tokenizer", BLINK_CODE_TOKENIZER_FILE),
+        ("blink-model", BLINK_CODE_MODEL_FILE),
+        ("blink-config", BLINK_CODE_CONFIG_FILE),
+    ],
+    probe_check: "probe-blink-code",
+    cli_flag: "--blink-code",
+};
+
 pub const LOCAL_EMBEDDING_REPO_ENV: &str = "VERA_LOCAL_EMBEDDING_REPO";
 pub const LOCAL_EMBEDDING_DIR_ENV: &str = "VERA_LOCAL_EMBEDDING_DIR";
 pub const LOCAL_EMBEDDING_REVISION_ENV: &str = "VERA_LOCAL_EMBEDDING_REVISION";
@@ -191,6 +251,15 @@ pub(super) fn expected_model_sha256(
         }
         (POTION_CODE_REPO, POTION_CODE_REVISION, POTION_CODE_CONFIG_FILE) => {
             Some("148e5691a6fcc553437156859701fba017a1ba5d340b170f17e0f3668fb861a7")
+        }
+        (BLINK_CODE_REPO, BLINK_CODE_REVISION, BLINK_CODE_MODEL_FILE) => {
+            Some("afaf3ca9c7b23fe7f15f2b815b3c506f2aa2440c0d0482a2d5c2e453c09aa625")
+        }
+        (BLINK_CODE_REPO, BLINK_CODE_REVISION, BLINK_CODE_TOKENIZER_FILE) => {
+            Some("e045b2a8f3fefb32d2a3e3a0b50ef7c9bfa019387513d80cbb17bc4368d964d1")
+        }
+        (BLINK_CODE_REPO, BLINK_CODE_REVISION, BLINK_CODE_CONFIG_FILE) => {
+            Some("829feadfefd9a20c0b23995cbc0d946b49c9b52f055580576d9f305facc55280")
         }
         _ => None,
     }
@@ -968,9 +1037,10 @@ mod tests;
 
 pub use assets::{
     configured_local_model_name, ensure_local_embedding_assets, ensure_local_reranker_assets,
-    ensure_model_file, ensure_potion_code_assets, inspect_local_model_files_for_ep,
-    inspect_potion_code_model_files, potion_code_model_dir, potion_code_model_name,
-    prepare_local_models_for_ep,
+    ensure_model_file, ensure_potion_code_assets, ensure_static_model_assets,
+    inspect_local_model_files_for_ep, inspect_potion_code_model_files, inspect_static_model_files,
+    potion_code_model_dir, potion_code_model_name, prepare_local_models_for_ep, static_model_dir,
+    static_model_name,
 };
 pub use ort::{
     ensure_ort_library_for_ep, ensure_ort_runtime, ensure_provider_dependencies,

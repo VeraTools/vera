@@ -4,7 +4,7 @@ Vera publishes images that run the MCP server, or any other Vera command, in a c
 
 | Image | Base | Backend | For |
 |---|---|---|---|
-| `ghcr.io/veratools/vera:cpu` | `debian:trixie-slim` | Potion Code | Any machine |
+| `ghcr.io/veratools/vera:cpu` | `debian:trixie-slim` | Blink Code | Any machine |
 | `ghcr.io/veratools/vera:cuda` | `nvidia/cuda:13.1.1-runtime` | Jina ONNX, CUDA | NVIDIA GPUs |
 | `ghcr.io/veratools/vera:rocm` | `rocm/dev-ubuntu-24.04:6.4.4` | Jina ONNX, ROCm | AMD GPUs |
 | `ghcr.io/veratools/vera:openvino` | `ubuntu:24.04` with OpenVINO | Jina ONNX, OpenVINO | Intel GPUs and iGPUs |
@@ -71,7 +71,9 @@ For a GPU image, add its device flags to `args`, for example:
 
 ## Keep downloaded models between runs
 
-On first use, the CPU image downloads Potion Code, and the GPU images download their ONNX models and runtime. They are stored in `/root/.local/share/vera/` inside the container. Mount a volume there so later runs reuse them:
+Starting with 2.6, the CPU image uses Blink Code. To keep an existing Potion index, pass `-e VERA_BACKEND=potion-code` to `docker run`. To switch models, rebuild with `index --replace .` in the mounted repository.
+
+On first use, the CPU image downloads the selected model, and the GPU images download their ONNX models and runtime. They are stored in `/root/.local/share/vera/` inside the container. Mount a volume there so later runs reuse them:
 
 ```bash
 docker run --rm -i \

@@ -47,15 +47,10 @@ pub fn truncate_to_budget(content: &str, allowed: usize) -> Cow<'_, str> {
     } else {
         allowed
     };
-    let end = content
-        .char_indices()
-        .take_while(|(i, c)| *i + c.len_utf8() <= content_budget)
-        .last()
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
+    let end = content.floor_char_boundary(content_budget);
 
     if !can_include_marker {
-        return Cow::Owned(content[..end].to_string());
+        return Cow::Borrowed(&content[..end]);
     }
 
     let break_at = content[..end].rfind('\n').unwrap_or(end);

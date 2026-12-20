@@ -358,39 +358,6 @@ fn budget_slice<'a>(
     c
 }
 
-fn json_results_string(results: &[vera_core::types::SearchResult], contents: &[&str]) -> String {
-    json_results_with_repos(results, contents, None)
-}
-
-fn json_results_with_repos(
-    results: &[vera_core::types::SearchResult],
-    contents: &[&str],
-    repos: Option<&[&std::path::Path]>,
-) -> String {
-    #[derive(serde::Serialize)]
-    struct WithRepo<'a> {
-        #[serde(flatten)]
-        result: CompactResult<'a>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        repo: Option<&'a std::path::Path>,
-    }
-    let json_results: Vec<_> = results
-        .iter()
-        .zip(contents)
-        .enumerate()
-        .map(|(i, (r, content))| {
-            let mut cr = CompactResult::from_search_result(r);
-            cr.content = std::borrow::Cow::Borrowed(content);
-            WithRepo {
-                result: cr,
-                repo: repos.map(|repos| repos[i]),
-            }
-        })
-        .collect();
-    serde_json::to_string(&json_results)
-        .unwrap_or_else(|e| format!("{{\"error\": \"failed to serialize: {e}\"}}"))
-}
-
 /// Serialize results so the document stays valid JSON within `budget`.
 ///
 /// Cutting the serialized text at a byte offset splits string literals and
@@ -411,44 +378,75 @@ fn json_within_budget_and_repos(
     budget: usize,
     repos: Option<&[&std::path::Path]>,
 ) -> String {
-    let json = match repos {
-        Some(repos) => json_results_with_repos(results, contents, Some(repos)),
-        None => json_results_string(results, contents),
-    };
-    if budget == 0 || json.len() <= budget || results.is_empty() {
-        return json;
+    #[derive(serde::Serialize)]
+    struct WithRepo<'a> {
+        #[serde(flatten)]
+        result: CompactResult<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repo: Option<&'a std::path::Path>,
     }
-    for count in (1..results.len()).rev() {
-        let shorter = json_results_with_repos(&results[..count], &contents[..count], repos);
-        if shorter.len() <= budget {
-            return shorter;
+    let encode = |out: &mut Vec<u8>, i: usize, content: &str| {
+        let mut result = CompactResult::from_search_result(&results[i]);
+        result.content = std::borrow::Cow::Borrowed(content);
+        serde_json::to_writer(
+            out,
+            &WithRepo {
+                result,
+                repo: repos.map(|r| r[i]),
+            },
+        )
+    };
+    // Stop at the first result that would overflow, reserving the closing bracket.
+    let mut json = vec![b'['];
+    for (i, content) in contents.iter().enumerate() {
+        let start = json.len();
+        if i > 0 {
+            json.push(b',');
         }
-    }
-    // One result still exceeds the budget: keep the longest content prefix
-    // whose serialized form fits. Escaping makes raw byte counts unreliable,
-    // so measure the serialized document itself.
-    let head = &results[..1];
-    let render = |allowed: usize| {
-        let trimmed = truncate_to_budget(contents[0], allowed);
-        Some(json_results_with_repos(head, &[trimmed.as_ref()], repos))
-            .filter(|json| json.len() <= budget)
-    };
-    let Some(mut best) = render(0) else {
-        // Metadata alone exceeds the budget.
-        return "[]".to_string();
-    };
-    let (mut low, mut high) = (1, contents[0].len());
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        match render(mid) {
-            Some(json) => {
-                best = json;
-                low = mid + 1;
+        if let Err(e) = encode(&mut json, i, content) {
+            return serde_json::json!({"error": format!("failed to serialize: {e}")}).to_string();
+        }
+        if budget > 0 && json.len() >= budget {
+            json.truncate(start);
+            if i == 0 {
+                // Search only raw prefixes: adding a marker or backing up to a
+                // newline mid-search would make the encoded size non-monotonic.
+                const MARKER: &str = "\n[...truncated]";
+                let first = content.chars().next().map_or(0, char::len_utf8);
+                encode(&mut json, i, &content[..first]).expect("same metadata already serialized");
+                // JSON escapes the marker's newline as two bytes.
+                let mark = json.len() + MARKER.len() + 1 < budget;
+                let limit = if mark {
+                    budget - MARKER.len() - 1
+                } else {
+                    budget
+                };
+                let (mut low, mut high) = (0, content.len().min(budget));
+                while low <= high {
+                    let mid = low + (high - low) / 2;
+                    json.truncate(start);
+                    let prefix = &content[..content.floor_char_boundary(mid)];
+                    encode(&mut json, i, prefix).expect("same metadata already serialized");
+                    if json.len() < limit {
+                        low = mid + 1;
+                    } else if mid == 0 {
+                        return "[]".into();
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                json.truncate(start);
+                let mut prefix = content[..content.floor_char_boundary(high)].to_string();
+                if mark {
+                    prefix.push_str(MARKER);
+                }
+                encode(&mut json, i, &prefix).expect("same metadata already serialized");
             }
-            None => high = mid - 1,
+            break;
         }
     }
-    best
+    json.push(b']');
+    String::from_utf8(json).expect("serde_json writes UTF-8")
 }
 
 /// Numbered verbose listing, one block per result. With a budget, each result's
@@ -768,7 +766,7 @@ mod tests {
     fn json_output_stays_parseable_within_the_character_budget() {
         let results = two_results();
         let contents: Vec<&str> = results.iter().map(|r| r.content.as_str()).collect();
-        let full = json_results_string(&results, &contents);
+        let full = json_within_budget(&results, &contents, 0);
         assert!(full.len() > 300, "fixture must exceed the budget below");
 
         let budgeted = json_within_budget(&results, &contents, 300);
@@ -780,8 +778,13 @@ mod tests {
             "budget must drop or shorten results"
         );
 
-        // Without a budget the document is untouched.
-        assert_eq!(json_within_budget(&results, &contents, 0), full);
+        let first = json_within_budget(&results[..1], &contents[..1], 0);
+        assert_eq!(json_within_budget(&results, &contents, first.len()), first);
+        assert_eq!(
+            json_within_budget(&results, &contents, full.len() - 1),
+            first
+        );
+        assert_eq!(json_within_budget(&results, &contents, full.len()), full);
     }
 
     #[test]
@@ -806,6 +809,19 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&budgeted).expect("budgeted JSON must parse");
         assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn tight_json_budget_keeps_escaped_code_before_a_marker() {
+        let results = two_results();
+        let overhead = json_within_budget(&results[..1], &[""], 0).len();
+        let content = "\"".repeat(100);
+        for bytes in 2..40 {
+            let out = json_within_budget(&results[..1], &[&content], overhead + bytes);
+            assert!(out.len() <= overhead + bytes);
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert!(parsed[0]["content"].as_str().unwrap().starts_with('"'));
+        }
     }
 
     #[test]

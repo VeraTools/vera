@@ -1,6 +1,6 @@
 # Embedding Model
 
-> Status: historical spike evaluation. Since v1.1.0, the default local embedding model is `minishlab/potion-code-16M-v2`; Jina ONNX backends and API endpoints are opt-in.
+> Status: historical spike evaluation. From v1.1.0 the default local embedding model was `minishlab/potion-code-16M-v2`; since v2.6.0 it is `minishlab/blink-code-16M-int8`, with Potion Code still supported. Jina ONNX backends and API endpoints are opt-in.
 
 **Original API mode:** Qwen3-Embedding-8B (4096-dim) via any OpenAI-compatible endpoint.
 **Original local mode:** Jina v5 text-nano (768-dim ONNX) for offline use.
@@ -38,5 +38,5 @@ Qwen3-8B has the highest recall and nDCG but its MRR (0.28) trails cocoindex-cod
 ## Trade-offs
 
 - 4096-dim vectors: 16KB per chunk, ~48MB for 3K chunks. acceptable
-- API dependency when API mode is selected. The current default local path uses Potion Code
+- API dependency when API mode is selected. The current default local path uses Blink Code
 - Provider abstraction via env vars makes switching trivial
