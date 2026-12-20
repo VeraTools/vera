@@ -89,10 +89,10 @@ pub fn is_cancel_error(err: &anyhow::Error) -> bool {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct LocalBackendFlags {
-    /// Use Potion Code static embeddings on CPU (the default backend).
+    /// Use Potion Code static embeddings on CPU.
     #[arg(long = "potion-code", visible_alias = "potion-cpu", group = "backend")]
     pub potion_code: bool,
-    /// Use the opt-in Blink Code int8 static embeddings on CPU.
+    /// Use Blink Code int8 static embeddings on CPU (the setup default).
     #[arg(long = "blink-code", visible_alias = "blink-cpu", group = "backend")]
     pub blink_code: bool,
     /// Use local ONNX models on CPU.

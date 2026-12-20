@@ -21,7 +21,7 @@
 
 Coding agents burn context fast in unfamiliar repositories: running broad text searches, opening half-related files, and chasing call chains one file at a time. Vera gives an agent (or a developer in a terminal) direct paths to the relevant symbols. Ask what a piece of code does, where a type is defined, or who calls a function, and Vera returns ranked functions, classes, and call sites with file paths and line ranges.
 
-Vera ships as a single native binary and keeps each project's index in `.vera/` with no background daemon or database server. Indexing, storage, keyword search, and code-aware ranking always run on your machine; embeddings run either locally on any CPU (`potion-code-16M-v2`, offline after one download) or through an OpenAI-compatible API such as Qwen3 embeddings plus reranking.
+Vera ships as a single native binary and keeps each project's index in `.vera/` with no background daemon or database server. Indexing, storage, keyword search, and code-aware ranking always run on your machine; embeddings run either locally on any CPU (`blink-code-16M-int8` by default, offline after one download) or through an OpenAI-compatible API such as Qwen3 embeddings plus reranking.
 
 ![vera search demo](docs/assets/vera-demo.gif)
 
@@ -38,14 +38,13 @@ npx -y @vera-ai/cli install        # or: bunx @vera-ai/cli install / uvx vera-ai
 
 # Choose your model backend (local CPU or API, plus optional skill setup)
 vera setup
-# Or choose the smaller Blink Code model: vera setup --blink-code
-# Switching models? Rebuild each existing index with vera index --replace
+# Switching an existing index to another model? Rebuild it with: vera index --replace .
 
 # Install or update the agent skill (if you skipped it during install or setup)
 vera agent install
 ```
 
-`install` downloads the platform binary, places a `vera` command in your user bin directory, and (in an interactive terminal) opens the agent skill picker. `vera setup` saves your backend choice once for your machine; pass `vera setup --potion-code` or `vera setup --api` if you want to skip the full wizard. Installing the skill in `global` scope makes Vera available to your agent across future repositories without repeating skill setup.
+`install` downloads the platform binary, places a `vera` command in your user bin directory, and (in an interactive terminal) opens the agent skill picker. `vera setup` saves your backend choice once for your machine; pass `vera setup --blink-code` or `vera setup --api` if you want to skip the full wizard, and `vera setup --yes` picks Blink Code without prompting. A saved Potion Code setup keeps working, and `vera setup --potion-code` still selects it explicitly. Installing the skill in `global` scope makes Vera available to your agent across future repositories without repeating skill setup.
 
 ### 2. In each repository
 
@@ -142,11 +141,12 @@ Parsing, SQLite + Tantivy + memory-mapped vector storage, BM25 keyword search, a
 
 | Recommended starting point | Setup | Strengths and tradeoffs |
 |---|---|---|
-| **Local CPU: Potion Code** (default) | `vera setup --potion-code` | Runs [`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2) on any supported CPU. Needs no GPU, ONNX Runtime, or API key; indexes hundreds of files per second; works offline after a one-time ~32 MB download; zero ongoing cost and full local privacy. |
+| **Local CPU: Blink Code** (default) | `vera setup --blink-code` | Runs MinishLab's int8 static model [`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8) on any supported CPU. Needs no GPU, ONNX Runtime, or API key; works offline after a one-time ~17 MB download; zero ongoing cost and full local privacy. |
 | **API: Qwen3 Embedding 8B + Reranker 8B** | `vera setup --api` | Pairs `qwen/qwen3-embedding-8b` with `qwen/qwen3-reranker-8b`. Highest measured retrieval quality (`0.8647` vs `0.8538` nDCG@10 on our 320-task slice, +3 points Recall@1) and the largest context reduction in our agent benchmark (`-48%` prompt tokens). OpenRouter's preset covers both with one key, or you can pair any OpenAI-compatible embedding endpoint with a generic or Voyage-style `/rerank` endpoint (for example, OpenRouter for embeddings and SiliconFlow for lower-cost reranking, or a local [llama.cpp](docs/llama-cpp-setup.md) server). Requires network access, provider billing, and sending chunk text and queries to your configured endpoints. |
 
 Other supported modes:
 
+- **Local CPU: Potion Code (`vera setup --potion-code`):** runs [`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2), the previous default and the model behind the published local measurements. Saved Potion Code configs keep working. Blink and Potion vectors are not interchangeable, so switching between them requires `vera index --replace .`.
 - **Local GPU / custom ONNX (`vera setup --onnx-jina-cuda`, ROCm, CoreML, DirectML, OpenVINO):** runs Jina embeddings v5 nano, CodeRankEmbed, or a custom Hugging Face / local ONNX model on hardware accelerators.
 - **Keyword-only (`vera index . --full-text-only`):** BM25, regex, structural queries, and references with no model at all, useful for large dependency caches or air-gapped environments.
 
@@ -181,7 +181,7 @@ Only the Qwen3 API arm's `-48%` prompt-token reduction was statistically signifi
 
 ### Retrieval quality and credit to Semble / MinishLab
 
-Vera's primary retrieval suite and default local model come from [MinishLab](https://github.com/MinishLab): [`potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2) and the 1,251-task, 63-repository benchmark published with [Semble v0.5.5](https://github.com/MinishLab/semble/tree/v0.5.5) (`9218491`). In a versioned historical comparison using `potion-code-16M-v2` on both tools, `Vera 2.0.1` scored `0.8436` nDCG@10 vs `Semble 0.5.5`'s `0.8514` (`0.9199` vs `0.9177` Recall@5) while storing all 63 indexes in `4.7 GB` vs `32 GB`; on a 180-task independent check across 10 external repositories, Vera scored `0.7674` vs `0.7655` (treat both as snapshots at those versions rather than live claims on newer releases). On the 320-task slice, switching Vera to `qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b` raised nDCG@10 from `0.8538` to `0.8647` (+3 points Recall@1). Ranking changes must clear +0.5% on the full 1,251-task suite to ship; rejected hypotheses stay recorded in [benchmark history](docs/benchmarks-history.md#rejected-ranking-and-chunking-hypotheses-2026-09-01).
+Vera's primary retrieval suite and both local CPU models come from [MinishLab](https://github.com/MinishLab): [`blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8) (the current default), [`potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2) (used for the measurements below), and the 1,251-task, 63-repository benchmark published with [Semble v0.5.5](https://github.com/MinishLab/semble/tree/v0.5.5) (`9218491`). In a versioned historical comparison using `potion-code-16M-v2` on both tools, `Vera 2.0.1` scored `0.8436` nDCG@10 vs `Semble 0.5.5`'s `0.8514` (`0.9199` vs `0.9177` Recall@5) while storing all 63 indexes in `4.7 GB` vs `32 GB`; on a 180-task independent check across 10 external repositories, Vera scored `0.7674` vs `0.7655` (treat both as snapshots at those versions rather than live claims on newer releases). On the 320-task slice, switching Vera to `qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b` raised nDCG@10 from `0.8538` to `0.8647` (+3 points Recall@1). Ranking changes must clear +0.5% on the full 1,251-task suite to ship; rejected hypotheses stay recorded in [benchmark history](docs/benchmarks-history.md#rejected-ranking-and-chunking-hypotheses-2026-09-01).
 
 ## How it works
 

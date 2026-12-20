@@ -241,7 +241,7 @@ Search output has no length limit by default. Set `retrieval.max_output_chars` (
 
 ## Models and backends
 
-- **Local CPU (default).** Potion Code (`minishlab/potion-code-16M-v2`) runs on any supported CPU after a one-time ~32 MB download, with no GPU, ONNX Runtime, or API account.
+- **Local CPU (default).** Blink Code (`minishlab/blink-code-16M-int8`) runs on any supported CPU after a one-time ~17 MB download, with no GPU, ONNX Runtime, or API account. Potion Code (`--potion-code`) remains supported; switching between them requires `vera index --replace .`.
 - **API mode.** Any OpenAI-compatible embedding endpoint plus optional generic or Voyage-style reranking. Pairing `qwen/qwen3-embedding-8b` and `qwen/qwen3-reranker-8b` (built-in OpenRouter preset, or separate OpenAI-compatible hosts) produced our highest measured retrieval and agent context-efficiency results.
 - **Local GPU / custom ONNX.** Jina ONNX backends for CUDA, ROCm, CoreML, DirectML, and OpenVINO, plus custom Hugging Face or local ONNX models. Batch sizes adapt to sequence length and memory; `--low-vram` forces conservative settings on small GPUs.
 - **Switching.** `vera backend` changes the backend without rerunning the full setup wizard.

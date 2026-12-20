@@ -6,7 +6,7 @@ Vera is a code search CLI for the current repository. It returns ranked function
 
 ```bash
 bunx @vera-ai/cli install           # install the binary (or: npx -y @vera-ai/cli install, uvx vera-ai install)
-vera setup --potion-code --index .  # default local model, then index the repo
+vera setup --blink-code --index .   # default local model, then index the repo
 vera update .                       # after editing files; works from any subdirectory
 ```
 

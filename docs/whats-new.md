@@ -4,7 +4,7 @@ Release notes from v1.0 onward, newest first. Current benchmark results are on t
 
 ## v2.6.0
 
-- Try MinishLab's 16 MB int8 Blink Code model with `vera setup --blink-code`. Potion Code remains the default. When switching models, rebuild each existing index with `vera index --replace .`. The models use different embedding spaces.
+- MinishLab's int8 Blink Code model (`minishlab/blink-code-16M-int8`) is the default local backend for new setups: `vera setup --yes`, `vera backend --yes`, the setup wizard, and the CPU fallback when no usable GPU is detected all pick it. Saved Potion Code configs keep working, and `--potion-code` still selects Potion Code explicitly. The models use different embedding spaces, so rebuild each existing index with `vera index --replace .` when switching between them.
 - Budgeted JSON search stops serializing once the next result won't fit. Large result sets no longer require repeated serialization of progressively shorter lists. Ranking and the JSON format are unchanged.
 - The global npm wrapper is `vera-ai`. Run `vera-ai install` to install the native `vera` command. If the ONNX Runtime download is unavailable, see [manual installation](manual-install.md) for an alternative source.
 - Updated Rust dependencies, language grammars and release tooling. Source builds still support Rust 1.92.

@@ -185,20 +185,20 @@ pub enum Commands {
     /// Interactive first-time setup wizard.
     #[command(long_about = "Interactive first-time setup wizard.\n\n\
                       Walks through three steps:\n  \
-                      1. Backend selection (Potion CPU, API, or ONNX runtime + GPU)\n  \
+                      1. Backend selection (Blink or Potion CPU, API, or ONNX runtime + GPU)\n  \
                       2. Agent skill installation (choose scope and agents)\n  \
                       3. Optional project indexing\n\n\
                       For backend-only changes, use `vera backend`. For skill-only \
                       changes, use `vera agent install`.\n\n\
                       Pass flags to skip the interactive wizard:\n  \
-                      vera setup --potion-code         # Local static embeddings (the default)\n  \
-                      vera setup --blink-code          # Opt-in int8 Blink Code static embeddings\n  \
+                      vera setup --blink-code          # Default int8 CPU embeddings\n  \
+                      vera setup --potion-code         # Keep using Potion Code indexes\n  \
                       vera setup --onnx-jina-cuda      # NVIDIA GPU, skip wizard\n  \
                       vera setup --api                 # Interactive API configuration\n  \
-                      vera setup --yes                 # Default Potion Code backend, no prompts\n\n\
+                      vera setup --yes                 # Default Blink Code backend, no prompts\n\n\
                       Examples:\n  \
                       vera setup                       # Full interactive wizard\n  \
-                      vera setup --potion-code --index .       # CPU + index, no wizard\n  \
+                      vera setup --blink-code --index .        # CPU + index, no wizard\n  \
                       vera setup --onnx-jina-cuda --index .    # GPU + index, no wizard")]
     Setup {
         #[command(flatten)]
@@ -221,16 +221,16 @@ pub enum Commands {
                       This is the focused backend configuration command. It handles \
                       runtime selection, model downloads, and API credential persistence \
                       without touching agent skills or project indexes.\n\n\
-                      With no flags, shows an interactive backend menu with Potion Code \
+                      With no flags, shows an interactive backend menu with Blink Code \
                       as the default.\n\n\
                       Examples:\n  \
                       vera backend                     # Interactive backend selection\n  \
-                      vera backend --potion-code        # Local static embeddings (the default)\n  \
-                      vera backend --blink-code         # Opt-in int8 Blink Code static embeddings\n  \
+                      vera backend --blink-code         # Default int8 CPU embeddings\n  \
+                      vera backend --potion-code        # Keep using Potion Code indexes\n  \
                       vera backend --onnx-jina-cuda    # NVIDIA GPU (skip menu)\n  \
                       vera backend --code-rank-embed   # Switch to CodeRankEmbed model\n  \
                       vera backend --api               # Persist API credentials from env\n  \
-                      vera backend --yes               # Default Potion Code backend, no prompts")]
+                      vera backend --yes               # Default Blink Code backend, no prompts")]
     Backend {
         #[command(flatten)]
         backend: crate::helpers::LocalBackendFlags,

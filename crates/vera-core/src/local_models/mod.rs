@@ -42,7 +42,7 @@ pub const POTION_CODE_CONFIG_FILE: &str = "config.json";
 pub const POTION_CODE_DIM: usize = 256;
 pub const POTION_CODE_MAX_LENGTH: usize = 512;
 
-/// Opt-in int8 Model2Vec successor to Potion Code. Same tokenizer/config/
+/// Int8 Model2Vec successor to Potion Code. Same tokenizer/config/
 /// safetensors layout, loaded by the same model2vec runtime.
 pub const BLINK_CODE_REPO: &str = "minishlab/blink-code-16M-int8";
 /// Immutable upstream revision the blink assets are pinned to.

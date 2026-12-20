@@ -8,13 +8,13 @@ Most users should start with one of the first two rows below:
 
 | Recommended setup | Backend | Command | Tradeoffs |
 |---|---|---|---|
-| **Offline, zero API cost, any machine** | Potion Code on CPU (default) | `vera setup --potion-code` | Fast CPU indexing, ~32 MB one-time download, full local privacy, no GPU or ONNX Runtime needed. |
+| **Offline, zero API cost, any machine** | Blink Code on CPU (default) | `vera setup --blink-code` | ~17 MB one-time download, full local privacy, no GPU or ONNX Runtime needed. |
 | **Highest retrieval quality and agent context savings** | API mode (`qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b`) | `vera setup --api` | Highest measured nDCG@10 (`0.8647` vs `0.8538` on the 320-task slice) and `-48%` prompt tokens in the Flask agent benchmark. Requires network access, provider billing, and sending chunk text and queries to configured endpoints. |
 | **Local neural embeddings on a GPU** | Jina ONNX on GPU | `vera setup --onnx-jina-cuda` (or ROCm, CoreML, DirectML, OpenVINO) | Runs Jina v5 nano, CodeRankEmbed, or custom ONNX models locally on supported accelerators. |
 
-Potion Code ([`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2)) is a static code embedding model from MinishLab. It runs directly on any supported CPU and works offline once cached.
+Blink Code ([`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8)) is MinishLab's int8 static code embedding model and the default local backend. `vera setup --yes`, `vera backend --yes`, the setup wizard, and the CPU fallback when no usable GPU is detected all select it; `--blink-code` (accepted by `vera setup`, `vera backend`, `vera repair`, `vera index`, `vera search`, and `vera update`) or `VERA_BACKEND=blink-code-cpu` selects it explicitly. It runs directly on any supported CPU with the Model2Vec runtime, uses a ~17 MB one-time download pinned to revision `fab6ed20c9564d7c2b285cabcb977b21544bcd2c` with SHA-256-verified assets, stores 256-dim vectors, and works offline once cached.
 
-Blink Code ([`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8)) is MinishLab's opt-in int8 successor to Potion Code. Select it with `vera setup --blink-code` (also accepted by `vera backend`, `vera repair`, `vera index`, `vera search`, and `vera update`, or `VERA_BACKEND=blink-code-cpu`). It uses the same CPU-only Model2Vec runtime, a ~17 MB one-time download pinned to revision `fab6ed20c9564d7c2b285cabcb977b21544bcd2c` with SHA-256-verified assets, and 256-dim vectors. Potion Code stays the default. Blink and Potion vectors are not interchangeable, so switching between them requires `vera index --replace .`.
+Potion Code ([`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2)) is the previous default and the model behind the published local measurements. Saved Potion Code configs keep working, and `--potion-code` or `VERA_BACKEND=potion-code-cpu` selects it explicitly. Blink and Potion vectors are not interchangeable, so switching between them requires `vera index --replace .`.
 
 API mode accepts any OpenAI-compatible `/embeddings` endpoint plus optional generic or Voyage-style `/rerank` endpoints. The built-in Qwen preset configures `qwen/qwen3-embedding-8b` and `qwen/qwen3-reranker-8b` through OpenRouter with a single API key, or you can point the embedding and reranker URLs at separate providers (for example, OpenRouter for embeddings and SiliconFlow for lower-cost reranking, or a local [llama.cpp](llama-cpp-setup.md) server). On the 320-task Semble subset, the Qwen pair scored `0.8647` nDCG@10 against `0.8538` for local Potion Code, lifting Recall@1 by three percentage points, and in the 4-arm Flask agent evaluation it cut total prompt tokens by 48% (see [benchmarks](benchmarks.md#evaluations-at-a-glance)).
 
@@ -24,8 +24,8 @@ Local backends download their assets into Vera's data directory (see [Installati
 
 | Model | Setup command | Notes |
 |---|---|---|
-| Potion Code | `vera setup --potion-code` | Default. CPU only, static embeddings. |
-| Blink Code | `vera setup --blink-code` | Opt-in. CPU only, int8 static embeddings. |
+| Blink Code | `vera setup --blink-code` | Default. CPU only, int8 static embeddings. |
+| Potion Code | `vera setup --potion-code` | Previous default. CPU only, static embeddings. |
 | Jina embeddings v5 nano retrieval | `vera setup --onnx-jina-cuda` or another `--onnx-jina-*` flag | Opt-in, intended for GPUs. Vera prefixes queries with `Query:` and indexed text with `Document:`, as the model expects. |
 | CodeRankEmbed | `vera setup --onnx-jina-cuda --code-rank-embed` | Optional preset on the Jina ONNX backend. |
 
@@ -33,7 +33,7 @@ The `--onnx-jina-*` flags select the execution provider: `cpu`, `cuda` (NVIDIA),
 
 ### Embedding screening
 
-In historical model screening across Semble tasks and an independent repository set, `potion-code-16M-v2`, `jina-embeddings-v5` nano, and `CodeRankEmbed` landed within 0.013 nDCG@10 of each other. Potion Code indexed fastest and runs on every machine, which is why it is the default. Detailed measurements are in the [benchmark history](benchmarks-history.md#historical-embedding-model-screening-2026-08-21).
+In historical model screening across Semble tasks and an independent repository set, `potion-code-16M-v2`, `jina-embeddings-v5` nano, and `CodeRankEmbed` landed within 0.013 nDCG@10 of each other. Potion Code indexed fastest and runs on every machine, which is why it became the default. Blink Code, its int8 successor from MinishLab, replaced it as the default and was not part of this screening. Detailed measurements are in the [benchmark history](benchmarks-history.md#historical-embedding-model-screening-2026-08-21).
 
 ### Indexing speed
 
@@ -47,7 +47,7 @@ Reference points, each on a different corpus:
 | Jina ONNX, CUDA | NVIDIA RTX 4080 | commons-lang, 11,429 chunks | about 16 s |
 | Jina ONNX, CPU | AMD Ryzen 5 7600X3D, 6 cores | Vera repository at the time, 239 files, about 3,100 chunks | about 6 min |
 
-The two small Potion Code rows were measured with v2.1.3. Jina ONNX on CPU works but is slow; on a machine without a GPU, use Potion Code. After the first index, `vera update .` re-embeds only changed files on every backend.
+The two small Potion Code rows were measured with v2.1.3. Jina ONNX on CPU works but is slow; on a machine without a GPU, use the default Blink Code backend. After the first index, `vera update .` re-embeds only changed files on every backend.
 
 On Apple Silicon, the CoreML backend treats half of system RAM as available GPU memory. Like the other GPU backends, it embeds at most 16 inputs per batch.
 
@@ -194,7 +194,7 @@ vera setup --onnx-jina-cuda \
 
 ## Changing models
 
-The index records which embedding model built it, including every `--embedding-*` setting, so changing the model, pooling, or a prefix requires a rebuild with `vera index . --replace`.
+The index records which embedding model built it, including every `--embedding-*` setting, so changing the model, pooling, or a prefix requires a rebuild with `vera index . --replace`. This includes switching between Blink Code and Potion Code.
 
 If two model names produce identical embeddings (the same model behind two endpoints, for example), declare them as aliases to skip the rebuild. Set `embedding.model_aliases` or export `VERA_EMBEDDING_MODEL_ALIASES`: groups separated by semicolons, names within a group separated by commas, at least two names per group.
 

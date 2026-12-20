@@ -118,18 +118,18 @@ pub(crate) struct SetupReport {
 }
 
 /// Remedy shown when a non-interactive invocation cannot prompt.
-const NON_INTERACTIVE_HINT: &str = "Hint: pass `--yes` for the default Potion Code backend, a GPU flag \
+const NON_INTERACTIVE_HINT: &str = "Hint: pass `--yes` for the default Blink Code backend, a GPU flag \
      (for example `--onnx-jina-cuda` or `--onnx-jina-coreml`), or `--api` with \
      EMBEDDING_MODEL_BASE_URL, EMBEDDING_MODEL_ID, and EMBEDDING_MODEL_API_KEY set, \
      or use `vera config set` for non-interactive configuration.";
 
 /// The backend `vera setup` and `vera backend` pick when no flag is given.
 ///
-/// Potion Code runs on any CPU with a ~50 MB download and no ONNX runtime, so
+/// Blink Code runs on any CPU with a ~17 MB download and no ONNX runtime, so
 /// it is the default on every machine. GPU ONNX backends stay available
 /// through flags and the interactive menu's auto-detect entry.
 pub(crate) fn default_setup_backend() -> InferenceBackend {
-    InferenceBackend::PotionCode
+    InferenceBackend::BlinkCode
 }
 
 /// `backend`: Some(local backend) for local, None + api=true for API, None + api=false uses the default.
@@ -484,7 +484,7 @@ fn should_prompt_api_config(
 }
 
 /// Probe the system for a usable GPU for the interactive menu's auto-detect
-/// entry. Falls back to Potion Code on CPU if nothing is detected.
+/// entry. Falls back to the default CPU model if nothing is detected.
 fn detect_gpu() -> InferenceBackend {
     // NVIDIA: check for nvidia-smi or vendor ID (0x10de) in sysfs
     let has_nvidia = std::process::Command::new("nvidia-smi")
@@ -541,12 +541,12 @@ fn detect_gpu() -> InferenceBackend {
     // Windows: ask Direct3D 12 itself whether a device can be created, the way
     // every other branch asks the machine a question (#213, #248). A driver
     // that answers yes is the whole of DirectML's hardware requirement; anything
-    // else falls through to the common Potion Code fallback below.
+    // else falls through to the common CPU fallback below.
     if let Some(provider) = directml_provider_for_d3d12(has_directx12_adapter()) {
         return InferenceBackend::OnnxJina(provider);
     }
 
-    InferenceBackend::PotionCode
+    default_setup_backend()
 }
 
 /// Maps "this machine has a Direct3D 12 device" onto the DirectML provider.
@@ -685,7 +685,7 @@ fn has_directx12_adapter() -> bool {
     }
 }
 
-/// Show an interactive backend selection menu. Potion Code is the default.
+/// Show an interactive backend selection menu.
 fn prompt_backend() -> anyhow::Result<InferenceBackend> {
     cliclack::intro("vera backend")?;
     let backend = prompt_backend_select()?;
@@ -702,21 +702,21 @@ fn prompt_backend_select() -> anyhow::Result<InferenceBackend> {
         InferenceBackend::OnnxJina(OnnxExecutionProvider::OpenVino) => "Intel GPU detected",
         InferenceBackend::OnnxJina(OnnxExecutionProvider::DirectMl) => "DirectX 12 GPU assumed",
         InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu) => "Jina ONNX CPU selected",
-        InferenceBackend::PotionCode => "no GPU detected, will use Potion CPU",
-        InferenceBackend::BlinkCode => "Blink Code CPU selected",
+        InferenceBackend::PotionCode => "Potion Code CPU selected",
+        InferenceBackend::BlinkCode => "no GPU detected, will use Blink Code CPU",
         InferenceBackend::Api => "API mode",
     };
 
     let backend: InferenceBackend = cliclack::select("Select a backend")
         .item(
-            InferenceBackend::PotionCode,
-            "Potion Code CPU",
-            "static embeddings, works everywhere (default)",
-        )
-        .item(
             InferenceBackend::BlinkCode,
             "Blink Code CPU",
-            "opt-in int8 static embeddings, works everywhere",
+            "int8 static embeddings, works everywhere (default)",
+        )
+        .item(
+            InferenceBackend::PotionCode,
+            "Potion Code CPU",
+            "static embeddings, compatible with existing Potion indexes",
         )
         .item(
             InferenceBackend::Api,
@@ -1351,10 +1351,8 @@ mod tests {
     }
 
     #[test]
-    fn setup_with_no_flags_defaults_to_potion_code() {
-        // Potion Code runs on any CPU with no ONNX runtime, so it is the
-        // default on every machine; GPU ONNX backends stay opt-in via flags.
-        assert_eq!(default_setup_backend(), InferenceBackend::PotionCode);
+    fn setup_with_no_flags_defaults_to_blink_code() {
+        assert_eq!(default_setup_backend(), InferenceBackend::BlinkCode);
     }
 
     #[test]
@@ -1585,7 +1583,7 @@ mod tests {
     }
 
     /// Every non-Windows target answers "no" without a probe, so auto-detect
-    /// reaches the shared Potion Code fallback rather than a backend that
+    /// reaches the shared CPU fallback rather than a backend that
     /// cannot load.
     #[cfg(not(target_os = "windows"))]
     #[test]

@@ -1,6 +1,6 @@
 # Retrieval: Hybrid Search With Query-Aware Ranking
 
-> Status: historical decision record. The current default local path is Potion Code with deterministic query-aware ranking and reranking off. Cross-encoder reranking remains available as an opt-in stage.
+> Status: historical decision record. The current default local path is Blink Code with deterministic query-aware ranking and reranking off. Cross-encoder reranking remains available as an opt-in stage.
 
 Vera keeps the same core hybrid stack:
 

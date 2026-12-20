@@ -39,7 +39,7 @@ cp target/release/vera ~/.local/bin/
 
 ## Set up a backend
 
-Parsing, SQLite + Tantivy + vector storage, BM25 keyword search, and code-aware ranking always run on your machine. Your backend choice only decides where embeddings (and optional reranking) run. Most setups start with either **local CPU (`--potion-code`)** for offline zero-cost inference or **API mode (`--api`)** with Qwen3 embeddings plus reranking for maximum retrieval quality and agent context savings.
+Parsing, SQLite + Tantivy + vector storage, BM25 keyword search, and code-aware ranking always run on your machine. Your backend choice only decides where embeddings (and optional reranking) run. Most setups start with either **local CPU (`--blink-code`, the default)** for offline zero-cost inference or **API mode (`--api`)** with Qwen3 embeddings plus reranking for maximum retrieval quality and agent context savings.
 
 Run the guided wizard once on your machine:
 
@@ -47,19 +47,21 @@ Run the guided wizard once on your machine:
 vera setup
 ```
 
-It asks for a backend, offers to install the agent skill, and offers to index the current directory (defaulting to Yes for local backends and No for API mode). To skip the wizard, pass a backend flag directly, and add `--index .` if you want to index the current project in the same command (`--yes` skips the confirmation prompt):
+It asks for a backend (local CPU with Blink Code is preselected), offers to install the agent skill, and offers to index the current directory (defaulting to Yes for local backends and No for API mode). To skip the wizard, pass a backend flag directly, and add `--index .` if you want to index the current project in the same command (`--yes` skips the confirmation prompt, and `vera setup --yes` with no backend flag picks Blink Code):
 
 ```bash
-vera setup --potion-code --index .
+vera setup --blink-code --index .
 ```
 
 ### Local CPU (default)
 
 ```bash
-vera setup --potion-code
+vera setup --blink-code
 ```
 
-Downloads [`potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2), a ~32 MB static code embedding model from MinishLab. It runs on any supported CPU, needs no GPU, ONNX Runtime, or API account, indexes hundreds of files per second, and works offline after the initial download. Pick this when you want zero ongoing cost, offline operation, or local-only privacy.
+Downloads [`blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8), a ~17 MB int8 static code embedding model from MinishLab. It runs on any supported CPU, needs no GPU, ONNX Runtime, or API account, and works offline after the initial download. Pick this when you want zero ongoing cost, offline operation, or local-only privacy.
+
+The previous default, [`potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2), remains supported: saved Potion Code configs keep working, and `vera setup --potion-code` selects it explicitly. The two models use different embedding spaces, so rebuild existing indexes with `vera index --replace .` after switching.
 
 ### API mode
 

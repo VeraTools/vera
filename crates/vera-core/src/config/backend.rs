@@ -39,9 +39,9 @@ pub enum InferenceBackend {
     Api,
     /// Use local ONNX models with the specified execution provider.
     OnnxJina(OnnxExecutionProvider),
-    /// Use the CPU-first Potion Code static embedding model (the default local backend).
+    /// Use the Potion Code static embedding model on CPU.
     PotionCode,
-    /// Use the opt-in int8 Blink Code static embedding model on CPU.
+    /// Use the int8 Blink Code static embedding model on CPU (the setup default).
     BlinkCode,
 }
 

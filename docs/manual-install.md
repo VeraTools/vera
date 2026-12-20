@@ -6,8 +6,8 @@ Use this when Vera cannot download models or ONNX Runtime itself, for example on
 
 For either static CPU backend, download just the model files:
 
+- [`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8) (default): `tokenizer.json`, `model.safetensors`, `config.json`
 - [`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2): `tokenizer.json`, `model.safetensors`, `config.json`
-- [`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8): `tokenizer.json`, `model.safetensors`, `config.json`
 
 For the opt-in Jina ONNX backends, download:
 
@@ -18,11 +18,14 @@ For the opt-in Jina ONNX backends, download:
 If GitHub releases are unavailable, you can supply a trusted runtime with `ORT_DYLIB_PATH`. For example, for Linux ARM64 CPU, download [Microsoft.ML.OnnxRuntime 1.24.4](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.24.4) from NuGet, verify the package, then run:
 
 ```bash
-test "$(openssl dgst -sha512 -binary microsoft.ml.onnxruntime.1.24.4.nupkg | openssl base64 -A)" = \
-  '9d1BXfyvyzp0YfEKCPAzfqIsG6j4r4Exbaq/dJYHWt0YGuyw3jyr6+vbn12jr75QdICq80t24RiUCQiMzFwurA==' || exit 1
-unzip microsoft.ml.onnxruntime.1.24.4.nupkg 'runtimes/linux-arm64/native/*' -d "$HOME/ort-1.24.4"
-export ORT_DYLIB_PATH="$HOME/ort-1.24.4/runtimes/linux-arm64/native/libonnxruntime.so"
-vera doctor --probe
+pkg=microsoft.ml.onnxruntime.1.24.4.nupkg
+expected='9d1BXfyvyzp0YfEKCPAzfqIsG6j4r4Exbaq/dJYHWt0YGuyw3jyr6+vbn12jr75QdICq80t24RiUCQiMzFwurA=='
+if [ "$(openssl dgst -sha512 -binary "$pkg" | openssl base64 -A)" != "$expected" ]; then
+  echo 'NuGet package checksum mismatch; do not use this download.' >&2
+elif unzip "$pkg" 'runtimes/linux-arm64/native/*' -d "$HOME/ort-1.24.4"; then
+  export ORT_DYLIB_PATH="$HOME/ort-1.24.4/runtimes/linux-arm64/native/libonnxruntime.so"
+  vera doctor --probe
+fi
 ```
 
 Add the `export` line to your shell profile (step 2) so setup and subsequent Vera commands see it in new terminals. This bypasses Vera's runtime download and checksum verification. No system-wide install is needed.
@@ -71,9 +74,9 @@ A custom embedding model can stay wherever it is. Point setup at it with `vera s
 Run setup for your backend. It uses the files that are already in place:
 
 ```bash
-vera setup --potion-code
-# or
 vera setup --blink-code
+# or
+vera setup --potion-code
 # or
 vera setup --onnx-jina-cuda
 # or
