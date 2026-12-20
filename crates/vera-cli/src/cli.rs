@@ -190,6 +190,7 @@ pub enum Commands {
                       3. Optional project indexing\n\n\
                       For backend-only changes, use `vera backend`. For skill-only \
                       changes, use `vera agent install`.\n\n\
+                      After changing embedding models, rebuild each affected index with `vera index --replace .`.\n\n\
                       Pass flags to skip the interactive wizard:\n  \
                       vera setup --blink-code          # Default int8 CPU embeddings\n  \
                       vera setup --potion-code         # Keep using Potion Code indexes\n  \
@@ -223,6 +224,7 @@ pub enum Commands {
                       without touching agent skills or project indexes.\n\n\
                       With no flags, shows an interactive backend menu with Blink Code \
                       as the default.\n\n\
+                      After changing embedding models, rebuild each affected index with `vera index --replace .`.\n\n\
                       Examples:\n  \
                       vera backend                     # Interactive backend selection\n  \
                       vera backend --blink-code         # Default int8 CPU embeddings\n  \

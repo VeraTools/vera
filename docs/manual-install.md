@@ -24,7 +24,7 @@ if [ "$(openssl dgst -sha512 -binary "$pkg" | openssl base64 -A)" != "$expected"
   echo 'NuGet package checksum mismatch; do not use this download.' >&2
 elif unzip "$pkg" 'runtimes/linux-arm64/native/*' -d "$HOME/ort-1.24.4"; then
   export ORT_DYLIB_PATH="$HOME/ort-1.24.4/runtimes/linux-arm64/native/libonnxruntime.so"
-  vera doctor --probe
+  VERA_BACKEND=onnx-jina-cpu vera doctor --probe
 fi
 ```
 

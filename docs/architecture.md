@@ -24,7 +24,7 @@ Data flow: file, then grammar lookup, then tree-sitter parse (with diagnostics),
 `EmbeddingProvider` trait with three implementations:
 - `OpenAiProvider` (`provider.rs`): HTTP calls to OpenAI-compatible endpoints
 - `LocalEmbeddingProvider` (`local_provider.rs`): ONNX Runtime inference for the opt-in Jina and custom ONNX models
-- `Model2VecProvider` (`model2vec_provider.rs`): static embeddings on CPU: the default `blink-code-16M-int8` and `potion-code-16M-v2`
+- `Model2VecProvider` (`model2vec_provider.rs`): static embeddings on CPU, defaulting to `blink-code-16M-int8`. `potion-code-16M-v2` remains supported.
 
 `DynamicProvider` (`dynamic.rs`) picks one at runtime from the saved backend, `VERA_BACKEND`, or backend CLI flags.
 

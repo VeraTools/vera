@@ -2,6 +2,8 @@
 
 ## Quick Start
 
+Use this sequence for a first installation. On a configured machine, run `vera doctor` and keep the saved backend. If you change models, rebuild each affected repository separately.
+
 ```sh
 npx -y @vera-ai/cli install   # or: bunx @vera-ai/cli install / uvx vera-ai install
 vera setup --yes --index .    # configure the default CPU model and index once

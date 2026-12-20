@@ -85,7 +85,7 @@ Jina ONNX backends run the [Jina v5 nano](https://huggingface.co/jinaai/jina-emb
 | Intel GPU or iGPU on Linux (OpenVINO) | `vera setup --onnx-jina-openvino` |
 | Any DirectX 12 GPU on Windows (DirectML) | `vera setup --onnx-jina-directml` |
 
-The ROCm and OpenVINO runtimes are installed with pip into a Python environment that Vera manages. A GPU is optional: in model screening, the default CPU model scored within about 0.01 nDCG@10 of Jina and indexed faster. See [models](models.md) for the comparison and for custom ONNX models.
+The ROCm and OpenVINO runtimes are installed with pip into a Python environment that Vera manages. A GPU is optional: in model screening, Potion Code scored within about 0.01 nDCG@10 of Jina and indexed faster. See [models](models.md) for the comparison and for custom ONNX models.
 
 ## Index and search
 
