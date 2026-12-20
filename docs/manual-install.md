@@ -4,9 +4,10 @@ Use this when Vera cannot download models or ONNX Runtime itself, for example on
 
 ## 1. Download the files
 
-For the default Potion Code backend, you only need the model. It runs on CPU and does not use ONNX Runtime.
+For either static CPU backend, download just the model files:
 
 - [`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2): `tokenizer.json`, `model.safetensors`, `config.json`
+- [`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8): `tokenizer.json`, `model.safetensors`, `config.json`
 
 For the opt-in Jina ONNX backends, download:
 
@@ -45,6 +46,7 @@ Put each file at the same relative path it has in the Hugging Face repository, u
 | Asset | Directory |
 |---|---|
 | Potion Code | `<data>/models/minishlab/potion-code-16M-v2/revisions/e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b/` |
+| Blink Code | `<data>/models/minishlab/blink-code-16M-int8/revisions/fab6ed20c9564d7c2b285cabcb977b21544bcd2c/` |
 | Jina embeddings | `<data>/models/jinaai/jina-embeddings-v5-text-nano-retrieval/revisions/ac5d898c8d382b17167c33e5c8af644a3519b47d/` |
 | CodeRankEmbed | `<data>/models/Zenabius/CodeRankEmbed-onnx/revisions/e6a6893986a9aaf09a6aa177f42ebc73bb623cca/` |
 | Jina reranker | `<data>/models/jinaai/jina-reranker-v2-base-multilingual/revisions/9cfeff2df7d40d1b78e75e5e9cebec92a99813c9/` |
@@ -68,6 +70,8 @@ Run setup for your backend. It uses the files that are already in place:
 
 ```bash
 vera setup --potion-code
+# or
+vera setup --blink-code
 # or
 vera setup --onnx-jina-cuda
 # or
