@@ -42,51 +42,55 @@ pub fn configured_local_model_name() -> String {
         .unwrap_or_else(|_| EMBEDDING_REPO.to_string())
 }
 
-pub fn potion_code_model_dir() -> Result<PathBuf> {
-    model_cache_dir(
-        &vera_home_dir()?,
-        POTION_CODE_REPO,
-        Some(POTION_CODE_REVISION),
-    )
+pub fn static_model_dir(model: &StaticEmbeddingModel) -> Result<PathBuf> {
+    model_cache_dir(&vera_home_dir()?, model.repo, Some(model.revision))
 }
 
 /// Identity stored in the index metadata. The pinned revision is part of it,
-/// so an index built on older potion weights (or a different model entirely)
-/// trips the re-index guard instead of being queried with incompatible
-/// vectors.
-pub fn potion_code_model_name() -> String {
-    format!("{POTION_CODE_REPO}|revision={POTION_CODE_REVISION}")
+/// so an index built on older weights (or a different model entirely) trips
+/// the re-index guard instead of being queried with incompatible vectors.
+pub fn static_model_name(model: &StaticEmbeddingModel) -> String {
+    format!("{}|revision={}", model.repo, model.revision)
 }
 
-pub async fn ensure_potion_code_assets() -> Result<PathBuf> {
-    for file in [
-        POTION_CODE_TOKENIZER_FILE,
-        POTION_CODE_MODEL_FILE,
-        POTION_CODE_CONFIG_FILE,
-    ] {
+pub async fn ensure_static_model_assets(model: &StaticEmbeddingModel) -> Result<PathBuf> {
+    for (_, file) in model.assets {
         ensure_model_file_with_revision(
-            POTION_CODE_REPO,
+            model.repo,
             file,
             LocalModelAssetKind::Other,
-            Some(POTION_CODE_REVISION),
+            Some(model.revision),
         )
         .await?;
     }
-    potion_code_model_dir()
+    static_model_dir(model)
 }
 
-pub fn inspect_potion_code_model_files() -> Result<Vec<LocalModelAssetStatus>> {
-    let model_dir = potion_code_model_dir()?;
-    let files = [
-        ("potion-tokenizer", POTION_CODE_TOKENIZER_FILE),
-        ("potion-model", POTION_CODE_MODEL_FILE),
-        ("potion-config", POTION_CODE_CONFIG_FILE),
-    ];
-
-    Ok(files
+pub fn inspect_static_model_files(
+    model: &StaticEmbeddingModel,
+) -> Result<Vec<LocalModelAssetStatus>> {
+    let model_dir = static_model_dir(model)?;
+    Ok(model
+        .assets
         .into_iter()
         .map(|(name, file)| inspect_asset(name, model_dir.join(file), LocalModelAssetKind::Other))
         .collect())
+}
+
+pub fn potion_code_model_dir() -> Result<PathBuf> {
+    static_model_dir(&POTION_CODE_MODEL)
+}
+
+pub fn potion_code_model_name() -> String {
+    static_model_name(&POTION_CODE_MODEL)
+}
+
+pub async fn ensure_potion_code_assets() -> Result<PathBuf> {
+    ensure_static_model_assets(&POTION_CODE_MODEL).await
+}
+
+pub fn inspect_potion_code_model_files() -> Result<Vec<LocalModelAssetStatus>> {
+    inspect_static_model_files(&POTION_CODE_MODEL)
 }
 
 pub async fn ensure_local_embedding_assets(

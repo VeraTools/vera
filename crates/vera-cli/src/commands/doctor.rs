@@ -127,19 +127,18 @@ pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
             }
         }
         vera_core::config::InferenceBackend::PotionCode => {
-            checks.push(DoctorCheck {
-                name: "local-embedding-model",
-                status: CheckStatus::Ok,
-                detail: vera_core::local_models::potion_code_model_name(),
-            });
-            let model_assets = vera_core::local_models::inspect_potion_code_model_files()?;
-            checks.push(local_model_assets_check(
-                &model_assets,
-                "run `vera repair --potion-code`",
-            ));
-            if probe {
-                checks.extend(probe_potion_backend(&model_assets));
-            }
+            static_backend_checks(
+                &vera_core::local_models::POTION_CODE_MODEL,
+                probe,
+                &mut checks,
+            )?;
+        }
+        vera_core::config::InferenceBackend::BlinkCode => {
+            static_backend_checks(
+                &vera_core::local_models::BLINK_CODE_MODEL,
+                probe,
+                &mut checks,
+            )?;
         }
         vera_core::config::InferenceBackend::Api => {
             checks.push(check_env_group(
@@ -513,24 +512,44 @@ fn local_model_assets_check(
     }
 }
 
-fn probe_potion_backend(
+fn static_backend_checks(
+    model: &vera_core::local_models::StaticEmbeddingModel,
+    probe: bool,
+    checks: &mut Vec<DoctorCheck>,
+) -> anyhow::Result<()> {
+    checks.push(DoctorCheck {
+        name: "local-embedding-model",
+        status: CheckStatus::Ok,
+        detail: vera_core::local_models::static_model_name(model),
+    });
+    let model_assets = vera_core::local_models::inspect_static_model_files(model)?;
+    checks.push(local_model_assets_check(
+        &model_assets,
+        &format!("run `vera repair {}`", model.cli_flag),
+    ));
+    if probe {
+        checks.extend(probe_static_backend(model, &model_assets));
+    }
+    Ok(())
+}
+
+fn probe_static_backend(
+    model: &vera_core::local_models::StaticEmbeddingModel,
     model_assets: &[vera_core::local_models::LocalModelAssetStatus],
 ) -> Vec<DoctorCheck> {
-    let missing = missing_assets(
-        model_assets,
-        &["potion-tokenizer", "potion-model", "potion-config"],
-    );
+    let names = model.assets.map(|(name, _)| name);
+    let missing = missing_assets(model_assets, &names);
     if !missing.is_empty() {
         return vec![skipped_check(
-            "probe-potion-code",
+            model.probe_check,
             format!("skipped because assets are missing: {}", missing.join(", ")),
         )];
     }
 
     vec![result_check(
-        "probe-potion-code",
-        "potion-code returned a finite embedding".to_string(),
-        vera_core::embedding::Model2VecProvider::probe_inference(),
+        model.probe_check,
+        format!("{} returned a finite embedding", model.label),
+        vera_core::embedding::Model2VecProvider::probe_inference(model),
     )]
 }
 

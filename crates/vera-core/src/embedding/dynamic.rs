@@ -139,6 +139,22 @@ impl EmbeddingProvider for DynamicProvider {
     }
 }
 
+async fn create_model2vec_provider(
+    spec: &'static crate::local_models::StaticEmbeddingModel,
+) -> anyhow::Result<(DynamicProvider, String)> {
+    let p = Model2VecProvider::new(spec).await.map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to initialize {} provider: {e}\nHint: run `vera repair {}` to fetch missing model assets.",
+            spec.label,
+            spec.cli_flag
+        )
+    })?;
+    Ok((
+        DynamicProvider::Model2Vec(p),
+        crate::local_models::static_model_name(spec),
+    ))
+}
+
 pub async fn create_dynamic_provider(
     config: &VeraConfig,
     backend: InferenceBackend,
@@ -152,13 +168,10 @@ pub async fn create_dynamic_provider(
             Ok((DynamicProvider::Local(p), configured_local_model_name()))
         }
         InferenceBackend::PotionCode => {
-            let p = Model2VecProvider::new_potion_code().await.map_err(|e| {
-                anyhow::anyhow!("Failed to initialize potion-code provider: {e}\nHint: run `vera repair --potion-code` to fetch missing model assets.")
-            })?;
-            Ok((
-                DynamicProvider::Model2Vec(p),
-                crate::local_models::potion_code_model_name(),
-            ))
+            create_model2vec_provider(&crate::local_models::POTION_CODE_MODEL).await
+        }
+        InferenceBackend::BlinkCode => {
+            create_model2vec_provider(&crate::local_models::BLINK_CODE_MODEL).await
         }
         InferenceBackend::Api => {
             let provider_config = EmbeddingProviderConfig::from_env_async().await

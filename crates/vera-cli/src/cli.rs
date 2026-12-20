@@ -192,6 +192,7 @@ pub enum Commands {
                       changes, use `vera agent install`.\n\n\
                       Pass flags to skip the interactive wizard:\n  \
                       vera setup --potion-code         # Local static embeddings (the default)\n  \
+                      vera setup --blink-code          # Opt-in int8 Blink Code static embeddings\n  \
                       vera setup --onnx-jina-cuda      # NVIDIA GPU, skip wizard\n  \
                       vera setup --api                 # Interactive API configuration\n  \
                       vera setup --yes                 # Default Potion Code backend, no prompts\n\n\
@@ -225,6 +226,7 @@ pub enum Commands {
                       Examples:\n  \
                       vera backend                     # Interactive backend selection\n  \
                       vera backend --potion-code        # Local static embeddings (the default)\n  \
+                      vera backend --blink-code         # Opt-in int8 Blink Code static embeddings\n  \
                       vera backend --onnx-jina-cuda    # NVIDIA GPU (skip menu)\n  \
                       vera backend --code-rank-embed   # Switch to CodeRankEmbed model\n  \
                       vera backend --api               # Persist API credentials from env\n  \
@@ -273,6 +275,7 @@ pub enum Commands {
                       Examples:\n  \
                       vera repair\n  \
                       vera repair --potion-code\n  \
+                      vera repair --blink-code\n  \
                       vera repair --onnx-jina-cuda\n  \
                       vera repair --api")]
     Repair {

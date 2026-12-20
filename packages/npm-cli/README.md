@@ -18,6 +18,8 @@ bunx @vera-ai/cli install
 
 Requires Node.js 18 or later (or Bun).
 
+If you installed globally with `npm install -g @vera-ai/cli`, run `vera-ai install` instead. The npm command is `vera-ai`.
+
 `install` downloads the native Vera binary matching this package's version, adds a `vera` command to your user bin directory (for example `~/.local/bin`), and opens the agent skill picker if you are in a terminal. Without a terminal (as in CI), it installs the binary and skips the skill picker. `npx -y @vera-ai/cli <command>` also forwards any command to the binary.
 
 Next, pick your model backend once for your machine (and install the skill globally if you skipped it):
@@ -70,6 +72,7 @@ Inside a Git repository, Vera automatically adds `.vera/` and its `.vera.*` work
 Two starting points fit most workflows:
 
 - **Local CPU (`vera setup --potion-code`, default):** runs MinishLab's `potion-code-16M-v2` on any CPU with no GPU, ONNX Runtime, or API key, and works offline after a one-time ~32 MB download.
+- **Blink Code (`vera setup --blink-code`):** opt into MinishLab's 16 MB int8 CPU model. Rebuild existing indexes with `vera index --replace .` when switching models.
 - **API mode (`vera setup --api`):** pairs `qwen/qwen3-embedding-8b` and `qwen/qwen3-reranker-8b` via the OpenRouter preset (one paid key) or any OpenAI-compatible embedding endpoint plus optional generic/Voyage reranking (including separate hosts or a local `llama.cpp` server) for maximum retrieval quality.
 
 Local GPU ONNX backends (`vera setup --onnx-jina-cuda` and others) and keyword-only indexes (`--full-text-only`) are also supported; see [Models and backends](https://github.com/VeraTools/Vera/blob/master/docs/models.md).

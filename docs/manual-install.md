@@ -14,6 +14,16 @@ For the opt-in Jina ONNX backends, download:
 - [`jinaai/jina-embeddings-v5-text-nano-retrieval`](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano-retrieval): `tokenizer.json`, plus `onnx/model_quantized.onnx` and `onnx/model_quantized.onnx_data` for `--onnx-jina-cpu`, or `onnx/model_fp16.onnx` and `onnx/model_fp16.onnx_data` for every GPU backend
 - [`jinaai/jina-reranker-v2-base-multilingual`](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) if you enable reranking: `onnx/model_quantized.onnx`, `tokenizer.json`
 
+If GitHub releases are unavailable, you can supply a trusted runtime with `ORT_DYLIB_PATH`. For example, for Linux ARM64 CPU, download [Microsoft.ML.OnnxRuntime 1.24.4](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.24.4) from NuGet, verify the package, then run:
+
+```bash
+unzip microsoft.ml.onnxruntime.1.24.4.nupkg 'runtimes/linux-arm64/native/*' -d "$HOME/ort-1.24.4"
+export ORT_DYLIB_PATH="$HOME/ort-1.24.4/runtimes/linux-arm64/native/libonnxruntime.so"
+vera doctor --probe
+```
+
+Keep the variable set for setup and subsequent Vera commands. This bypasses Vera's runtime download and checksum verification. No system-wide install is needed.
+
 For the CodeRankEmbed preset, download [`Zenabius/CodeRankEmbed-onnx`](https://huggingface.co/Zenabius/CodeRankEmbed-onnx) (`onnx/model_quantized.onnx`, `tokenizer.json`) instead of the Jina embedding model.
 
 Vera pins each curated model to a specific Hugging Face commit, so download the files from that commit (see step 2 for the commit IDs and URL format).

@@ -106,9 +106,9 @@ fn reranker_source(
 
     match backend {
         InferenceBackend::OnnxJina(ep) => RerankerSource::Local(ep),
-        // Potion Code uses Model2Vec on CPU rather than an ONNX embedding
-        // provider, so its local reranker has no alternate EP to inherit.
-        InferenceBackend::PotionCode => {
+        // The static backends use Model2Vec on CPU rather than an ONNX
+        // embedding provider, so their local reranker has no EP to inherit.
+        InferenceBackend::PotionCode | InferenceBackend::BlinkCode => {
             RerankerSource::Local(crate::config::OnnxExecutionProvider::Cpu)
         }
         InferenceBackend::Api => RerankerSource::None,
@@ -126,6 +126,7 @@ mod tests {
         for (backend, enabled, api, expected) in [
             (InferenceBackend::Api, true, true, Some("api")),
             (InferenceBackend::PotionCode, true, false, Some("local")),
+            (InferenceBackend::BlinkCode, true, false, Some("local")),
             (
                 InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu),
                 true,

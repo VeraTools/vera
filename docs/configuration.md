@@ -18,7 +18,7 @@ Environment variables are never written to `config.json`. Most invalid environme
 
 The backend adjusts some embedding settings at runtime, so the effective values can differ from what `vera config show` prints:
 
-- Potion Code sends batches of up to 1024 inputs from one worker and stores at most 256 vector dimensions.
+- Potion Code and Blink Code send batches of up to 1024 inputs from one worker and stores at most 256 vector dimensions.
 - Jina ONNX on CPU uses batches of 4 from one worker.
 - GPU backends use batches of 16 from one worker, dropping to 4 below 3 GB of free GPU memory and to 1 below 512 MB. `embedding.low_vram` always uses 1.
 - Every backend is also capped by `embedding.max_in_flight_inputs`, so by default no more than 256 inputs are embedded at once.
@@ -43,7 +43,7 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 
 | Name | Default | What it does |
 |---|---|---|
-| `VERA_BACKEND` | saved backend, then API | Selects `potion-code-cpu`, `api`, or `onnx-jina-<provider>`; explicit CLI backend flags take precedence. |
+| `VERA_BACKEND` | saved backend, then API | Selects `potion-code-cpu`, `blink-code-cpu`, `api`, or `onnx-jina-<provider>`; explicit CLI backend flags take precedence. |
 | `VERA_LOCAL` | unset | Legacy `1` or `true` selects ONNX CPU when no explicit or saved backend applies. |
 | `VERA_HOME` | platform default | Overrides Vera's data directory. |
 | `EMBEDDING_MODEL_ID` | unset (required for API) | Selects the embedding model. |

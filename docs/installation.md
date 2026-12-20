@@ -9,6 +9,7 @@ Use whichever package runner you already have:
 ```bash
 bunx @vera-ai/cli install               # Bun
 npx -y @vera-ai/cli install             # npm
+npm install -g @vera-ai/cli && vera-ai install  # global npm wrapper
 uvx vera-ai install                     # uv
 pip install vera-ai && vera-ai install  # pip
 ```

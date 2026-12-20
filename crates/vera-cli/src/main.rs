@@ -518,6 +518,36 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_blink_code_flag_across_commands() {
+        match parse(&["vera", "setup", "--blink-code", "--yes"]) {
+            Commands::Setup { backend, .. } => {
+                assert!(backend.blink_code);
+                assert!(!backend.potion_code);
+                assert_eq!(
+                    backend.resolve(),
+                    vera_core::config::InferenceBackend::BlinkCode
+                );
+            }
+            _ => panic!("expected Setup command"),
+        }
+        match parse(&["vera", "repair", "--blink-cpu"]) {
+            Commands::Repair { backend, .. } => assert!(backend.blink_code),
+            _ => panic!("expected Repair command"),
+        }
+        match parse(&["vera", "search", "test", "--blink-code"]) {
+            Commands::Search { backend, .. } => assert_eq!(
+                backend.explicit_backend(),
+                Some(vera_core::config::InferenceBackend::BlinkCode)
+            ),
+            _ => panic!("expected Search command"),
+        }
+        assert!(
+            Cli::try_parse_from(["vera", "index", ".", "--blink-code", "--potion-code"]).is_err(),
+            "static backends share the exclusive backend group"
+        );
+    }
+
+    #[test]
     fn cli_parses_potion_cpu_alias() {
         match parse(&["vera", "repair", "--potion-cpu"]) {
             Commands::Repair { backend, .. } => assert!(backend.potion_code),

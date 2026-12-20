@@ -14,6 +14,8 @@ Most users should start with one of the first two rows below:
 
 Potion Code ([`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2)) is a static code embedding model from MinishLab. It runs directly on any supported CPU and works offline once cached.
 
+Blink Code ([`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8)) is MinishLab's opt-in int8 successor to Potion Code. Select it with `vera setup --blink-code` (also accepted by `vera backend`, `vera repair`, `vera index`, `vera search`, and `vera update`, or `VERA_BACKEND=blink-code-cpu`). It uses the same CPU-only Model2Vec runtime, a ~17 MB one-time download pinned to revision `fab6ed20c9564d7c2b285cabcb977b21544bcd2c` with SHA-256-verified assets, and 256-dim vectors. Potion Code stays the default. Blink and Potion vectors are not interchangeable, so switching between them requires `vera index --replace .`.
+
 API mode accepts any OpenAI-compatible `/embeddings` endpoint plus optional generic or Voyage-style `/rerank` endpoints. The built-in Qwen preset configures `qwen/qwen3-embedding-8b` and `qwen/qwen3-reranker-8b` through OpenRouter with a single API key, or you can point the embedding and reranker URLs at separate providers (for example, OpenRouter for embeddings and SiliconFlow for lower-cost reranking, or a local [llama.cpp](llama-cpp-setup.md) server). On the 320-task Semble subset, the Qwen pair scored `0.8647` nDCG@10 against `0.8538` for local Potion Code, lifting Recall@1 by three percentage points, and in the 4-arm Flask agent evaluation it cut total prompt tokens by 48% (see [benchmarks](benchmarks.md#evaluations-at-a-glance)).
 
 Local backends download their assets into Vera's data directory (see [Installation](installation.md)). Jina ONNX backends also download the matching ONNX Runtime library into `lib/`, and some GPU providers need drivers or Python packages; see [Troubleshooting](troubleshooting.md#onnx-runtime-or-gpu-backend-fails).
@@ -23,6 +25,7 @@ Local backends download their assets into Vera's data directory (see [Installati
 | Model | Setup command | Notes |
 |---|---|---|
 | Potion Code | `vera setup --potion-code` | Default. CPU only, static embeddings. |
+| Blink Code | `vera setup --blink-code` | Opt-in. CPU only, int8 static embeddings. |
 | Jina embeddings v5 nano retrieval | `vera setup --onnx-jina-cuda` or another `--onnx-jina-*` flag | Opt-in, intended for GPUs. Vera prefixes queries with `Query:` and indexed text with `Document:`, as the model expects. |
 | CodeRankEmbed | `vera setup --onnx-jina-cuda --code-rank-embed` | Optional preset on the Jina ONNX backend. |
 

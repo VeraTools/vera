@@ -70,6 +70,7 @@ Inside a Git repository, Vera automatically adds `.vera/` and its `.vera.*` work
 Two starting points fit most workflows:
 
 - **Local CPU (`vera setup --potion-code`, default):** runs MinishLab's `potion-code-16M-v2` on any CPU with no GPU, ONNX Runtime, or API key, and works offline after a one-time ~32 MB download.
+- **Blink Code (`vera setup --blink-code`):** opt into MinishLab's 16 MB int8 CPU model. Rebuild existing indexes with `vera index --replace .` when switching models.
 - **API mode (`vera setup --api`):** pairs `qwen/qwen3-embedding-8b` and `qwen/qwen3-reranker-8b` via the OpenRouter preset (one paid key) or any OpenAI-compatible embedding endpoint plus optional generic/Voyage reranking (including separate hosts or a local `llama.cpp` server) for maximum retrieval quality.
 
 Local GPU ONNX backends (`vera setup --onnx-jina-cuda` and others) and keyword-only indexes (`--full-text-only`) are also supported; see [Models and backends](https://github.com/VeraTools/Vera/blob/master/docs/models.md).

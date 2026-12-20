@@ -214,6 +214,48 @@ fn potion_code_identity_carries_the_pinned_revision() {
 }
 
 #[test]
+fn blink_code_identity_is_pinned_and_distinct_from_potion() {
+    // Switching between the static backends must trip the re-index guard:
+    // both are 256-dim, so only the stored identity keeps a Potion index from
+    // being queried with Blink vectors (or the reverse).
+    let blink = static_model_name(&BLINK_CODE_MODEL);
+    assert_eq!(
+        blink,
+        "minishlab/blink-code-16M-int8|revision=fab6ed20c9564d7c2b285cabcb977b21544bcd2c"
+    );
+    assert_eq!(
+        potion_code_model_name(),
+        static_model_name(&POTION_CODE_MODEL)
+    );
+    assert!(!crate::config::model_names_match_with_aliases(
+        &blink,
+        &potion_code_model_name(),
+        &[]
+    ));
+    let home = Path::new("/tmp/vera-test-home");
+    assert_ne!(
+        model_cache_dir(home, BLINK_CODE_REPO, Some(BLINK_CODE_REVISION)).unwrap(),
+        model_cache_dir(home, POTION_CODE_REPO, Some(POTION_CODE_REVISION)).unwrap()
+    );
+}
+
+#[test]
+fn blink_code_assets_are_digest_pinned() {
+    // Every Blink asset must be verified against a pinned SHA256 so a
+    // tampered or re-uploaded file is rejected before model2vec parses it.
+    for (_, file) in BLINK_CODE_MODEL.assets {
+        assert!(
+            expected_model_sha256(BLINK_CODE_REPO, Some(BLINK_CODE_REVISION), file).is_some(),
+            "{file} has no pinned digest"
+        );
+        assert_ne!(
+            expected_model_sha256(BLINK_CODE_REPO, Some(BLINK_CODE_REVISION), file),
+            expected_model_sha256(POTION_CODE_REPO, Some(POTION_CODE_REVISION), file)
+        );
+    }
+}
+
+#[test]
 fn potion_code_assets_live_under_the_revision_shard() {
     // Same sharded cache layout the revisioned ONNX lanes use, so a potion
     // re-pin lands beside the old assets instead of overwriting them.

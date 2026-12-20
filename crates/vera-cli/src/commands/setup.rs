@@ -360,16 +360,19 @@ fn configure_backend_with_api_setup(
             }
             local_embedding_summary = Some(local_embedding_model.display_name());
         }
-        InferenceBackend::PotionCode => {
+        InferenceBackend::PotionCode | InferenceBackend::BlinkCode => {
+            let model = effective_backend
+                .static_embedding_model()
+                .ok_or_else(|| anyhow::anyhow!("{effective_backend} has no static model"))?;
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| anyhow::anyhow!("failed to create async runtime: {e}"))?;
-            rt.block_on(vera_core::local_models::ensure_potion_code_assets())?;
-            models_prefetched = vera_core::local_models::inspect_potion_code_model_files()?.len();
+            rt.block_on(vera_core::local_models::ensure_static_model_assets(model))?;
+            models_prefetched = vera_core::local_models::inspect_static_model_files(model)?.len();
             if persist_state {
                 state::save_backend(effective_backend)?;
                 state::clear_reranker_setup()?;
             }
-            local_embedding_summary = Some(vera_core::local_models::potion_code_model_name());
+            local_embedding_summary = Some(vera_core::local_models::static_model_name(model));
         }
         InferenceBackend::Api => {
             let api_setup = match api_setup {
@@ -700,6 +703,7 @@ fn prompt_backend_select() -> anyhow::Result<InferenceBackend> {
         InferenceBackend::OnnxJina(OnnxExecutionProvider::DirectMl) => "DirectX 12 GPU assumed",
         InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu) => "Jina ONNX CPU selected",
         InferenceBackend::PotionCode => "no GPU detected, will use Potion CPU",
+        InferenceBackend::BlinkCode => "Blink Code CPU selected",
         InferenceBackend::Api => "API mode",
     };
 
@@ -708,6 +712,11 @@ fn prompt_backend_select() -> anyhow::Result<InferenceBackend> {
             InferenceBackend::PotionCode,
             "Potion Code CPU",
             "static embeddings, works everywhere (default)",
+        )
+        .item(
+            InferenceBackend::BlinkCode,
+            "Blink Code CPU",
+            "opt-in int8 static embeddings, works everywhere",
         )
         .item(
             InferenceBackend::Api,

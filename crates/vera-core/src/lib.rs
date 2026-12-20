@@ -24,6 +24,10 @@ pub use cancellation::{CancellationToken, Cancelled, is_cancel_error};
 
 /// Install the rustls crypto provider (ring). Safe to call multiple times.
 pub fn init_tls() {
+    #[expect(
+        deprecated,
+        reason = "ring supports our Windows MSVC build; aws-lc broke it (280d89b)"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

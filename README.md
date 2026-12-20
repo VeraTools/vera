@@ -34,9 +34,11 @@ Setup has two parts: configuring Vera once on your machine, then indexing the re
 ```bash
 # Install the native binary (pick npx, bunx, or uvx)
 npx -y @vera-ai/cli install        # or: bunx @vera-ai/cli install / uvx vera-ai install
+# Already ran npm install -g @vera-ai/cli? Use vera-ai install instead.
 
 # Choose your model backend (local CPU or API, plus optional skill setup)
 vera setup
+# Or choose the smaller Blink Code model: vera setup --blink-code
 
 # Install or update the agent skill (if you skipped it during install or setup)
 vera agent install
