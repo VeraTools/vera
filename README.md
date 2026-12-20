@@ -39,6 +39,7 @@ npx -y @vera-ai/cli install        # or: bunx @vera-ai/cli install / uvx vera-ai
 # Choose your model backend (local CPU or API, plus optional skill setup)
 vera setup
 # Or choose the smaller Blink Code model: vera setup --blink-code
+# Switching models? Rebuild each existing index with vera index --replace
 
 # Install or update the agent skill (if you skipped it during install or setup)
 vera agent install

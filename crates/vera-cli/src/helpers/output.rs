@@ -409,14 +409,25 @@ fn json_within_budget_and_repos(
         if budget > 0 && json.len() >= budget {
             json.truncate(start);
             if i == 0 {
-                // Escaping changes the byte count. Measure the encoded prefix.
+                // Search only raw prefixes: adding a marker or backing up to a
+                // newline mid-search would make the encoded size non-monotonic.
+                const MARKER: &str = "\n[...truncated]";
+                let first = content.chars().next().map_or(0, char::len_utf8);
+                encode(&mut json, i, &content[..first]).expect("same metadata already serialized");
+                // JSON escapes the marker's newline as two bytes.
+                let mark = json.len() + MARKER.len() + 1 < budget;
+                let limit = if mark {
+                    budget - MARKER.len() - 1
+                } else {
+                    budget
+                };
                 let (mut low, mut high) = (0, content.len().min(budget));
                 while low <= high {
                     let mid = low + (high - low) / 2;
                     json.truncate(start);
-                    let trimmed = truncate_to_budget(content, mid);
-                    encode(&mut json, i, &trimmed).expect("same metadata already serialized");
-                    if json.len() < budget {
+                    let prefix = &content[..content.floor_char_boundary(mid)];
+                    encode(&mut json, i, prefix).expect("same metadata already serialized");
+                    if json.len() < limit {
                         low = mid + 1;
                     } else if mid == 0 {
                         return "[]".into();
@@ -424,11 +435,12 @@ fn json_within_budget_and_repos(
                         high = mid - 1;
                     }
                 }
-                if json.len() >= budget {
-                    json.truncate(start);
-                    let trimmed = truncate_to_budget(content, high);
-                    encode(&mut json, i, &trimmed).expect("same metadata already serialized");
+                json.truncate(start);
+                let mut prefix = content[..content.floor_char_boundary(high)].to_string();
+                if mark {
+                    prefix.push_str(MARKER);
                 }
+                encode(&mut json, i, &prefix).expect("same metadata already serialized");
             }
             break;
         }
@@ -797,6 +809,19 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&budgeted).expect("budgeted JSON must parse");
         assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn tight_json_budget_keeps_escaped_code_before_a_marker() {
+        let results = two_results();
+        let overhead = json_within_budget(&results[..1], &[""], 0).len();
+        let content = "\"".repeat(100);
+        for bytes in 2..40 {
+            let out = json_within_budget(&results[..1], &[&content], overhead + bytes);
+            assert!(out.len() <= overhead + bytes);
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert!(parsed[0]["content"].as_str().unwrap().starts_with('"'));
+        }
     }
 
     #[test]

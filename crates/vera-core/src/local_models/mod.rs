@@ -48,6 +48,9 @@ pub const BLINK_CODE_REPO: &str = "minishlab/blink-code-16M-int8";
 /// Immutable upstream revision the blink assets are pinned to.
 pub const BLINK_CODE_REVISION: &str = "fab6ed20c9564d7c2b285cabcb977b21544bcd2c";
 pub const BLINK_CODE_DIM: usize = 256;
+const BLINK_CODE_TOKENIZER_FILE: &str = "tokenizer.json";
+const BLINK_CODE_MODEL_FILE: &str = "model.safetensors";
+const BLINK_CODE_CONFIG_FILE: &str = "config.json";
 /// Matches the Potion Code truncation so both static backends embed the same
 /// token window per chunk.
 pub const BLINK_CODE_MAX_LENGTH: usize = 512;
@@ -91,9 +94,9 @@ pub const BLINK_CODE_MODEL: StaticEmbeddingModel = StaticEmbeddingModel {
     dim: BLINK_CODE_DIM,
     max_length: BLINK_CODE_MAX_LENGTH,
     assets: [
-        ("blink-tokenizer", POTION_CODE_TOKENIZER_FILE),
-        ("blink-model", POTION_CODE_MODEL_FILE),
-        ("blink-config", POTION_CODE_CONFIG_FILE),
+        ("blink-tokenizer", BLINK_CODE_TOKENIZER_FILE),
+        ("blink-model", BLINK_CODE_MODEL_FILE),
+        ("blink-config", BLINK_CODE_CONFIG_FILE),
     ],
     probe_check: "probe-blink-code",
     cli_flag: "--blink-code",
@@ -249,13 +252,13 @@ pub(super) fn expected_model_sha256(
         (POTION_CODE_REPO, POTION_CODE_REVISION, POTION_CODE_CONFIG_FILE) => {
             Some("148e5691a6fcc553437156859701fba017a1ba5d340b170f17e0f3668fb861a7")
         }
-        (BLINK_CODE_REPO, BLINK_CODE_REVISION, POTION_CODE_MODEL_FILE) => {
+        (BLINK_CODE_REPO, BLINK_CODE_REVISION, BLINK_CODE_MODEL_FILE) => {
             Some("afaf3ca9c7b23fe7f15f2b815b3c506f2aa2440c0d0482a2d5c2e453c09aa625")
         }
-        (BLINK_CODE_REPO, BLINK_CODE_REVISION, POTION_CODE_TOKENIZER_FILE) => {
+        (BLINK_CODE_REPO, BLINK_CODE_REVISION, BLINK_CODE_TOKENIZER_FILE) => {
             Some("e045b2a8f3fefb32d2a3e3a0b50ef7c9bfa019387513d80cbb17bc4368d964d1")
         }
-        (BLINK_CODE_REPO, BLINK_CODE_REVISION, POTION_CODE_CONFIG_FILE) => {
+        (BLINK_CODE_REPO, BLINK_CODE_REVISION, BLINK_CODE_CONFIG_FILE) => {
             Some("829feadfefd9a20c0b23995cbc0d946b49c9b52f055580576d9f305facc55280")
         }
         _ => None,

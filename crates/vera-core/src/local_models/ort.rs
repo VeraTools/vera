@@ -462,8 +462,9 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
     let is_gpu = ep != OnnxExecutionProvider::Cpu;
     let archive_filename = format!("{archive_name}.{ext}");
     let marker_path = ort_digest_marker_path(&target_path);
-    let expected = expected_ort_archive_sha256(&archive_filename)
-        .context("no pinned checksum for ONNX Runtime archive")?;
+    let expected = expected_ort_archive_sha256(&archive_filename).with_context(|| {
+        format!("no pinned checksum for ONNX Runtime archive {archive_filename}")
+    })?;
     if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
         return Ok(target_path);
     }
@@ -483,9 +484,12 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status);
-    let bytes = download.with_context(|| format!(
-        "Could not download {archive_filename}. To use a trusted local ONNX Runtime, set ORT_DYLIB_PATH to the library file (see docs/manual-install.md)."
-    ))?.bytes().await?;
+    let failure = |e: reqwest::Error| {
+        anyhow::anyhow!(
+            "Could not download {archive_filename}: {e}. To use a trusted local ONNX Runtime, set ORT_DYLIB_PATH to the library file (see docs/manual-install.md)."
+        )
+    };
+    let bytes = download.map_err(failure)?.bytes().await.map_err(failure)?;
     verify_sha256(
         bytes.as_ref(),
         expected,

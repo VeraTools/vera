@@ -144,7 +144,7 @@ async fn create_model2vec_provider(
 ) -> anyhow::Result<(DynamicProvider, String)> {
     let p = Model2VecProvider::new(spec).await.map_err(|e| {
         anyhow::anyhow!(
-            "Failed to initialize {} provider: {e}\nHint: run `vera repair {}` to fetch missing model assets.",
+            "Failed to initialize {} provider: {e:#}\nHint: run `vera repair {}` to fetch missing model assets.",
             spec.label,
             spec.cli_flag
         )

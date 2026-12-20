@@ -18,12 +18,14 @@ For the opt-in Jina ONNX backends, download:
 If GitHub releases are unavailable, you can supply a trusted runtime with `ORT_DYLIB_PATH`. For example, for Linux ARM64 CPU, download [Microsoft.ML.OnnxRuntime 1.24.4](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.24.4) from NuGet, verify the package, then run:
 
 ```bash
+test "$(openssl dgst -sha512 -binary microsoft.ml.onnxruntime.1.24.4.nupkg | openssl base64 -A)" = \
+  '9d1BXfyvyzp0YfEKCPAzfqIsG6j4r4Exbaq/dJYHWt0YGuyw3jyr6+vbn12jr75QdICq80t24RiUCQiMzFwurA==' || exit 1
 unzip microsoft.ml.onnxruntime.1.24.4.nupkg 'runtimes/linux-arm64/native/*' -d "$HOME/ort-1.24.4"
 export ORT_DYLIB_PATH="$HOME/ort-1.24.4/runtimes/linux-arm64/native/libonnxruntime.so"
 vera doctor --probe
 ```
 
-Keep the variable set for setup and subsequent Vera commands. This bypasses Vera's runtime download and checksum verification. No system-wide install is needed.
+Add the `export` line to your shell profile (step 2) so setup and subsequent Vera commands see it in new terminals. This bypasses Vera's runtime download and checksum verification. No system-wide install is needed.
 
 For the CodeRankEmbed preset, download [`Zenabius/CodeRankEmbed-onnx`](https://huggingface.co/Zenabius/CodeRankEmbed-onnx) (`onnx/model_quantized.onnx`, `tokenizer.json`) instead of the Jina embedding model.
 
