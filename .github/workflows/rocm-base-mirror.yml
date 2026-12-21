@@ -48,7 +48,10 @@ jobs:
         env:
           BASE_TAG: ${{ inputs.base_tag }}
         run: |
-          [[ "$BASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]
+          if [[ ! "$BASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::base_tag must match ^[A-Za-z0-9._-]+$: $BASE_TAG" >&2
+            exit 1
+          fi
           SRC=$(crane digest "rocm/dev-ubuntu-24.04:${BASE_TAG}")
           test -n "$SRC"
           echo "SRC=$SRC" >> "$GITHUB_ENV"
@@ -58,7 +61,10 @@ jobs:
         env:
           BASE_TAG: ${{ inputs.base_tag }}
         run: |
-          [[ "$BASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]
+          if [[ ! "$BASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::base_tag must match ^[A-Za-z0-9._-]+$: $BASE_TAG" >&2
+            exit 1
+          fi
           test -n "$SRC"
           DST=$(crane digest "ghcr.io/veratools/vera:rocm-base-${BASE_TAG}-unverified")
           echo "source=$SRC mirror=$DST"

@@ -53,7 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          python3 -c 'import sys; sys.path.insert(0, "scripts"); from release_versions import parse_semver_tag; raise SystemExit(0 if parse_semver_tag(sys.argv[1]) is not None else 1)' "$RELEASE_TAG"
           if [[ "$PUBLISH" == true ]]; then
             COMPLETE=$(python3 scripts/preserve_release_assets.py --check-complete "$RELEASE_TAG" "${{ github.repository }}")
           else
@@ -124,7 +124,7 @@ jobs:
       - name: Verify release tag
         shell: bash
         run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
           if [[ "$PUBLISH" == true ]]; then
             test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
             if [[ "$GITHUB_EVENT_NAME" == push ]]; then

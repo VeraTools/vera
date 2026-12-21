@@ -32,7 +32,19 @@ def _verify_ustar_archive(archive: Path, target: str) -> None:
     while offset + 512 <= len(data):
         header = data[offset:offset + 512]
         if header == b"\0" * 512:
+            if data[offset:].strip(b"\0"):
+                raise ValueError(f"unexpected data after end-of-archive marker in {archive.name}")
             break
+        checksum_field = header[148:156].split(b"\0", 1)[0].strip()
+        if not checksum_field:
+            raise ValueError(f"missing tar header checksum in {archive.name}")
+        expected_checksum = int(checksum_field, 8)
+        actual_checksum = sum(header[:148]) + (8 * 32) + sum(header[156:])
+        if actual_checksum != expected_checksum:
+            raise ValueError(f"invalid tar header checksum in {archive.name}")
+        magic = header[257:263]
+        if magic not in (b"ustar\0", b"ustar "):
+            raise ValueError(f"non-ustar tar magic {magic!r} in {archive.name}")
         typeflag = header[156:157]
         if typeflag not in ALLOWED_USTAR_TYPES:
             raise ValueError(f"unsupported tar header typeflag {typeflag!r} in {archive.name}")
@@ -41,6 +53,9 @@ def _verify_ustar_archive(archive: Path, target: str) -> None:
         name = f"{raw_prefix}/{raw_name}" if raw_prefix else raw_name
         size_field = header[124:136].split(b"\0", 1)[0].strip()
         size = int(size_field, 8) if size_field else 0
+        next_offset = offset + 512 + ((size + 511) // 512) * 512
+        if next_offset > len(data):
+            raise ValueError(f"truncated tar member in {archive.name}")
         if typeflag == b"5":
             if name.rstrip("/") != directory:
                 raise ValueError(f"unexpected directory member {name!r} in {archive.name}")
@@ -48,7 +63,7 @@ def _verify_ustar_archive(archive: Path, target: str) -> None:
             if name != expected or size <= 0 or found_binary:
                 raise ValueError(f"unexpected file member {name!r} in {archive.name}")
             found_binary = True
-        offset += 512 + ((size + 511) // 512) * 512
+        offset = next_offset
     if not found_binary:
         raise ValueError(f"missing binary {expected!r} in {archive.name}")
 
@@ -69,6 +84,9 @@ def _verify_zip_archive(archive: Path, target: str) -> None:
                 raise ValueError(f"symlink member {normalized!r} in {archive.name}")
             if normalized != expected or info.file_size <= 0 or found_binary:
                 raise ValueError(f"unexpected zip member {normalized!r} in {archive.name}")
+            with bundle.open(info, "r") as stream:
+                while stream.read(65536):
+                    pass
             found_binary = True
         if not found_binary:
             raise ValueError(f"missing binary {expected!r} in {archive.name}")

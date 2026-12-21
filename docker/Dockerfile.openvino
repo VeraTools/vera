@@ -16,8 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ocl-icd-libopencl1 intel-opencl-icd && \
     rm -rf /var/lib/apt/lists/* && \
     useradd --system --uid 10001 --create-home --home-dir /home/vera --shell /usr/sbin/nologin vera && \
-    (getent group video >/dev/null && usermod -aG video vera || true) && \
-    (getent group render >/dev/null && usermod -aG render vera || true) && \
+    if getent group video >/dev/null; then usermod -aG video vera; fi && \
+    if getent group render >/dev/null; then usermod -aG render vera; fi && \
     install -d -m 1777 /var/cache/vera && \
     install -d -o vera -g vera /workspace
 

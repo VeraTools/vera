@@ -124,17 +124,17 @@ jobs:
         with:
           toolchain: stable
 
-      # Skip sccache here: wrapping rustc expands Cargo's @response_file onto the
-      # command line and hits Windows' 32 KB CreateProcessW limit (os error 206)
-      # across the workspace's tree-sitter grammars, while direct rustc uses @argfile.
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
       - name: Set MSVC CRT flags
         shell: bash
         run: |
           echo "CFLAGS=/MD" >> "$GITHUB_ENV"
           echo "CXXFLAGS=/MD" >> "$GITHUB_ENV"
+
+      # Skip sccache here: wrapping rustc expands Cargo's @response_file onto the
+      # command line and hits Windows' 32 KB CreateProcessW limit (os error 206)
+      # across the workspace's tree-sitter grammars, while direct rustc uses @argfile.
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check lockfile consistency
         shell: bash
@@ -156,6 +156,7 @@ jobs:
         run: cargo test --locked -p vera-core indexing::lock -- --nocapture
 
       - name: Check Windows uninstall and vector storage behavior
+        shell: bash
         run: |
           cargo test --locked -p vera-cli --bin vera uninstall -- --nocapture
           cargo test --locked -p vera-core storage::vector -- --nocapture

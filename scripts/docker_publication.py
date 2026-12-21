@@ -16,7 +16,7 @@ def cpu_backend_for_tag(tag: str) -> str:
     """Select the CPU Docker image default backend compatible with the release binary."""
     parsed = parse_semver_tag(tag)
     if parsed is None:
-        return "blink-code"
+        raise ValueError(f"invalid SemVer release tag: {tag}")
     major, minor, _patch = parsed[0], parsed[1], parsed[2]
     if (major, minor) < (2, 0):
         return ""

@@ -36,10 +36,12 @@ def release_is_complete(tag: str, repo: str) -> bool:
             "--pattern", "release-manifest.json", "--dir", temporary, "--clobber",
         ], check=True, timeout=120)
         manifest_path = Path(temporary) / "release-manifest.json"
-        existing = json.loads(manifest_path.read_text(encoding="utf-8"))
         try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict):
+                return False
             validate_manifest(existing, tag, repo)
-        except ValueError:
+        except (ValueError, TypeError, AttributeError, KeyError):
             return False
         for asset_spec in existing["assets"].values():
             name = asset_spec["archive"]

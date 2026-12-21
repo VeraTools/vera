@@ -268,6 +268,58 @@ class ReleaseToolsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unsupported tar header typeflag'):
             verify_all_archives(self.root, 'v2.0.0', 'VeraTools/vera')
 
+        # Truncated member, bad checksum, non-ustar magic, and trailing non-zero data must fail.
+        import gzip
+        with tarfile.open(mac_archive, 'w:gz', format=tarfile.USTAR_FORMAT) as bundle:
+            info = tarfile.TarInfo('vera-aarch64-apple-darwin/vera')
+            payload = b'binary-bytes'
+            info.size = len(payload)
+            bundle.addfile(info, io.BytesIO(payload))
+        valid_tar = gzip.decompress(mac_archive.read_bytes())
+
+        # Truncated payload past EOF
+        mac_archive.write_bytes(gzip.compress(valid_tar[:512]))
+        (self.root / 'release-manifest.json').write_text(json.dumps(self.manifest()), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'truncated tar member'):
+            verify_all_archives(self.root, 'v2.0.0', 'VeraTools/vera')
+
+        # Non-zero trailing data after end-of-archive marker
+        trailing = valid_tar + b'X' + b'\0' * 511
+        mac_archive.write_bytes(gzip.compress(trailing))
+        (self.root / 'release-manifest.json').write_text(json.dumps(self.manifest()), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'unexpected data after end-of-archive'):
+            verify_all_archives(self.root, 'v2.0.0', 'VeraTools/vera')
+
+        # Non-ustar magic with recalculated checksum
+        bad_magic = bytearray(valid_tar)
+        bad_magic[257:263] = b'oldgnu'
+        bad_magic[148:156] = b'        '
+        csum = sum(bad_magic[:512])
+        bad_magic[148:156] = f'{csum:06o}\0 '.encode('ascii')
+        mac_archive.write_bytes(gzip.compress(bytes(bad_magic)))
+        (self.root / 'release-manifest.json').write_text(json.dumps(self.manifest()), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'non-ustar tar magic'):
+            verify_all_archives(self.root, 'v2.0.0', 'VeraTools/vera')
+
+        # Corrupted checksum
+        bad_csum = bytearray(valid_tar)
+        bad_csum[100] ^= 0x01
+        mac_archive.write_bytes(gzip.compress(bytes(bad_csum)))
+        (self.root / 'release-manifest.json').write_text(json.dumps(self.manifest()), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'invalid tar header checksum'):
+            verify_all_archives(self.root, 'v2.0.0', 'VeraTools/vera')
+
+        # Restore valid mac archive and test corrupted ZIP payload CRC
+        mac_archive.write_bytes(gzip.compress(valid_tar))
+        win_archive = self.root / 'vera-x86_64-pc-windows-msvc.zip'
+        win_bytes = bytearray(win_archive.read_bytes())
+        idx = win_bytes.index(b'exe-bytes')
+        win_bytes[idx] ^= 0xFF
+        win_archive.write_bytes(bytes(win_bytes))
+        (self.root / 'release-manifest.json').write_text(json.dumps(self.manifest()), encoding='utf-8')
+        with self.assertRaises(zipfile.BadZipFile):
+            verify_all_archives(self.root, 'v2.0.0', 'VeraTools/vera')
+
 
 if __name__ == '__main__':
     unittest.main()

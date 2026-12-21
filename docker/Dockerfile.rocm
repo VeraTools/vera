@@ -6,7 +6,7 @@
 #   ./scripts/bootstrap-vendored-grammars.sh
 #   cargo build --release -p vera-cli && mkdir -p dist && cp target/release/vera dist/
 #   docker build -f docker/Dockerfile.rocm -t vera:rocm .
-# Run:   docker run --device=/dev/kfd --device=/dev/dri -i -v $(pwd):/workspace vera:rocm mcp
+# Run:   docker run --user "$(id -u):$(id -g)" --device=/dev/kfd --device=/dev/dri -i -v $(pwd):/workspace vera:rocm mcp
 
 # Base is our GHCR mirror of rocm/dev-ubuntu-24.04:6.4.4-complete (digest-verified
 # copy). Direct Docker Hub pulls of its 5.5GB layer arrived corrupted on our CI
@@ -18,8 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     useradd --system --uid 10001 --create-home --home-dir /home/vera --shell /usr/sbin/nologin vera && \
-    (getent group video >/dev/null && usermod -aG video vera || true) && \
-    (getent group render >/dev/null && usermod -aG render vera || true) && \
+    if getent group video >/dev/null; then usermod -aG video vera; fi && \
+    if getent group render >/dev/null; then usermod -aG render vera; fi && \
     install -d -m 1777 /var/cache/vera && \
     install -d -o vera -g vera /workspace
 
