@@ -63,7 +63,7 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | `VERA_COMPLETION_MAX_TOKENS` | 16384 | Limits completion output tokens. |
 | `VERA_COMPLETION_MAX_ALTERNATIVES` | 2 | Limits completion alternatives. |
 | `VERA_COMPLETION_TIMEOUT_SECS` | 120 | Sets the completion request timeout. |
-| `VERA_SERVE_KEY` | unset | Authenticates requests to `vera serve`. |
+| `VERA_SERVE_KEY` | unset | Authenticates requests to `vera serve`. An empty value fails at startup; omit it to run without auth. |
 
 ## Retrieval/ranking
 
@@ -91,7 +91,7 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | `retrieval.ranking_filename_stem_skip_symbol_queries` | `false` | Skips filename-stem boosting for symbol queries. |
 | `retrieval.ranking_definition_boost` | `true` | Boosts matching definitions. |
 | `retrieval.ranking_recall_pool_expansion` | `true` | Expands the recall pool before final ranking. |
-| `retrieval.vector_filter_during_scan` | `true` | Applies eligible path and language filters during vector scanning. |
+| `retrieval.vector_filter_during_scan` | `true` | Applies eligible path, language, `scope`, and `include_generated` filters during vector scanning. |
 
 ### Environment variables
 
@@ -134,6 +134,8 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 
 | Name | Default | What it does |
 |---|---:|---|
+| `VERA_MCP_ALLOWED_ROOTS` | workspace only | `PATH`-separated list of directories (or `*`) permitted for `repo`, `repos`, and legacy `path` arguments in `vera mcp`. |
+| `VERA_MCP_IDLE_TIMEOUT_SECS` | 900 | Idle eviction timeout in seconds for cached local inference sessions in `vera mcp`; `0` disables eviction. |
 | `VERA_LOG` | warn | Sets the logging filter. |
 | `VERA_STALE_WARNING_ALWAYS` | unset | Prints the stale-index warning on every run. Otherwise an identical warning is shown at most once per 10 minutes per index; a changed file count warns right away. |
 | `VERA_NO_UPDATE_CHECK` | unset | Disables the daily GitHub update check when set to `1`. |

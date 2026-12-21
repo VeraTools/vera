@@ -8,7 +8,7 @@ vera doctor --probe
 vera doctor --probe --json
 ```
 
-Each of these commands exits with status 1 when a check fails, so `vera doctor && vera index .` stops on a broken setup. Warnings, such as a missing config file or an unindexed directory, leave the exit status at 0.
+Each of these commands exits with status 1 when a check fails, so `vera doctor && vera index .` stops on a broken setup. In API mode (including a fresh install with no saved backend), unset `EMBEDDING_MODEL_*` variables are a failure (exit 1); run `vera setup` or export the variables. Other warnings, such as an unindexed directory, leave the exit status at 0.
 
 If your problem is not listed here, ask in [GitHub Issues](https://github.com/VeraTools/Vera/issues) or on [Discord](https://discord.gg/rXNQXCTWDt).
 
@@ -59,6 +59,14 @@ the index at ... is incomplete because an update stopped before it finished writ
 ```
 
 A `vera update` was interrupted. Vera refuses to read the partial index. Run `vera update .` to repair it or `vera index .` to rebuild.
+
+### Index format version mismatch
+
+```text
+Index format version mismatch. Run `vera index <path>` to rebuild the index.
+```
+
+The index was built by an older Vera release (for example format v2 before v3.0.0 retired `sqlite-vec`). Rebuild it with `vera index <path>` (`--replace` is not required for outdated format indexes).
 
 ### `.vera/` shows up in git
 
@@ -112,7 +120,7 @@ A stderr warning ending in `using BM25-only search` or `falling back to BM25-onl
 
 - The embedding endpoint failed, for example an expired key or a provider outage. See [API mode](#api-mode).
 - The index was built with a different embedding model or document prefix than the active one, or with more dimensions than the active model returns. Rebuild with `vera index . --replace`.
-- The index has no stored vectors, for example because `.vera/vectors.db` was deleted. Run `vera update .` to re-embed the missing files.
+- The index has no stored vectors, for example because `.vera/vectors.db` or the flat vector sidecar files/manifest were deleted. Run `vera update .` to re-embed the missing files.
 
 ### Reranker unavailable
 
@@ -144,7 +152,7 @@ Re-run setup and enter the endpoint URL, model ID, and key:
 vera setup --api
 ```
 
-For `vera setup --api --yes`, all three of `EMBEDDING_MODEL_BASE_URL`, `EMBEDDING_MODEL_ID`, and `EMBEDDING_MODEL_API_KEY` must be set. The reranker variables (`RERANKER_MODEL_BASE_URL`, `RERANKER_MODEL_ID`, `RERANKER_MODEL_API_KEY`) must be all set or all unset.
+For `vera setup --api --yes`, all three of `EMBEDDING_MODEL_BASE_URL`, `EMBEDDING_MODEL_ID`, and `EMBEDDING_MODEL_API_KEY` must be set. The reranker variables (`RERANKER_MODEL_BASE_URL`, `RERANKER_MODEL_ID`, `RERANKER_MODEL_API_KEY`) must be all set or all unset. Saved API keys in `credentials.json` are bound to their saved endpoint origin (`scheme://host:port`), so overriding `EMBEDDING_MODEL_BASE_URL` or `RERANKER_MODEL_BASE_URL` to a different origin will not reuse the saved key (export the matching `*_API_KEY` or re-run `vera setup --api`).
 
 Error messages never contain the endpoint URL or keys. They name the underlying cause, such as `tcp connect error: Connection refused`.
 

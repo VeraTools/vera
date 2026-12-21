@@ -23,7 +23,7 @@ While parsing, Vera also records call sites, type relationships (`implements`, `
 
 **Keyword index (BM25).** A Tantivy full-text index over chunk content, symbol names, and file paths, with identifier-aware tokenization (so `parseConfig` and `parse_config` both match "parse config") and stemming. It is what makes exact names, config keys, and file names easy to find.
 
-**Vector index.** Each chunk is turned into an embedding, a list of numbers that places code with similar meaning close together. The query is embedded the same way, and Vera finds the nearest chunks with an exact scan over a memory-mapped flat vector file using SIMD instructions. This finds "authentication middleware" even when the code never uses those words. By default, `--lang` and `--path` filters skip ineligible chunks as the scan goes rather than filtering afterward (falling back to post-filtering when filter-during-scan is disabled or unavailable).
+**Vector index.** Each chunk is turned into an embedding, a list of numbers that places code with similar meaning close together. The query is embedded the same way, and Vera finds the nearest chunks with an exact scan over a memory-mapped flat vector file using SIMD instructions. This finds "authentication middleware" even when the code never uses those words. By default, `--lang`, `--path`, `--scope`, and `--include-generated` filters skip ineligible chunks as the scan goes rather than filtering afterward (falling back to post-filtering when filter-during-scan is disabled or unavailable).
 
 Neither index is enough alone. Keyword search misses code described in different words; embedding search is weak on exact identifiers. Running both covers each one's blind spots.
 

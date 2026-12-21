@@ -107,7 +107,7 @@ vera doctor           # config, models, index, and version checks
 vera doctor --probe   # also loads the local backend to test it
 ```
 
-`vera doctor` exits with status 1 if a check fails, so `vera doctor && vera index .` stops early on a broken setup. If model files are missing or damaged, it tells you which `vera repair` command to run.
+`vera doctor` exits with status 1 if a check fails (including API mode when no `EMBEDDING_MODEL_*` variables are set), so `vera doctor && vera index .` stops early on a broken setup. If model files are missing or damaged, it tells you which `vera repair` command to run.
 
 ## Set up agent skills
 
@@ -119,7 +119,7 @@ vera agent install --client all                    # install globally across sup
 vera agent install --client claude --scope project # one client, this repository only
 ```
 
-Installing in `global` scope covers future repositories automatically; `vera agent install` writes to the shared `.agents/skills/` convention and client-specific skill directories without building an index. The interactive picker preselects clients where the Vera skill is already installed (Space toggles, Enter confirms) and never removes unselected ones. Use `vera agent status` to inspect installed locations, `vera agent remove` to uninstall, and `vera agent sync` to refresh outdated copies.
+Installing in `global` scope covers future repositories automatically; `vera agent install` writes to the shared `.agents/skills/` convention and client-specific skill directories without building an index. Both `vera agent install` and `vera agent remove` refuse symlinked directories and non-Vera skill directories lacking Vera ownership markers (`.version` / `.vera-manifest.json`). The interactive picker preselects clients where the Vera skill is already installed (Space toggles, Enter confirms) and never removes unselected ones. Use `vera agent status` to inspect installed locations, `vera agent remove` to uninstall, and `vera agent sync` to refresh outdated copies.
 
 In a terminal, the installer (with or without `--client`) also offers to add a short Vera section to your project's `AGENTS.md`, `CLAUDE.md`, `COPILOT.md`, `.cursorrules`, `.clinerules`, or `.windsurfrules`. Vera keeps that section up to date between its `<!-- vera:begin -->` and `<!-- vera:end -->` markers and leaves the rest of the file alone.
 
@@ -140,7 +140,7 @@ vera upgrade --apply   # run it
 
 After an upgrade, Vera refreshes outdated agent skill copies on its own. Set `VERA_NO_UPDATE_CHECK=1` to turn off the daily check.
 
-`vera upgrade --apply` updates the binary installed by the `install` command. It does not touch a global npm or Bun package; update that with your package manager if you use its `vera-ai` command. If an upgrade fails, rerun the installer you used originally:
+`vera upgrade --apply` updates the binary installed by the `install` command when verified `install.json` provenance matches the running binary (manual, prebuilt, and source builds are refused). It does not touch a global npm or Bun package; update that with your package manager if you use its `vera-ai` command. If an upgrade fails, rerun the installer you used originally:
 
 ```bash
 bunx @vera-ai/cli@latest install
@@ -149,7 +149,7 @@ uvx vera-ai@latest install
 pip install --upgrade vera-ai && vera-ai install
 ```
 
-Coming from 1.x? Read the [v2 migration notes](migration-v2.md) first.
+Upgrading from 2.x? Read the [v3 migration notes](migration-v3.md). Coming from 1.x? Read the [v2 migration notes](migration-v2.md) first.
 
 ## Uninstall
 
@@ -157,7 +157,7 @@ Coming from 1.x? Read the [v2 migration notes](migration-v2.md) first.
 vera uninstall
 ```
 
-This removes the Vera binary, downloaded models and runtimes, configuration and saved credentials, installed agent skills, and the `vera` command shim. If the data directory contains files Vera did not create, it is left in place and reported. Project indexes (`.vera/` in each project) are not touched; delete them yourself if you want them gone.
+This removes the Vera binary, downloaded models and runtimes, configuration and saved credentials, installed agent skills, and the `vera` command shim. It requires Vera-specific markers in the data directory (leaving generic `models/` or `venv/` directories and foreign symlink targets untouched). If the data directory contains files Vera did not create, it is left in place and reported. Project indexes (`.vera/` in each project) are not touched; delete them yourself if you want them gone.
 
 ## Where Vera keeps files
 

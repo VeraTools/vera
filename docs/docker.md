@@ -11,7 +11,7 @@ Vera publishes images that run the MCP server, or any other Vera command, in a c
 
 The `cpu`, `cuda`, `rocm`, and `openvino` tags follow the latest stable release. For repeatable deployments, pin a version tag such as `2.1.3-cpu`.
 
-Each image sets `VERA_BACKEND`, which takes priority over a backend saved with `vera setup`. Pass `-e VERA_BACKEND=<backend>` to use a different one. If you have indexes built with a `cpu` image from before v2, rebuild them; see [v2 migration](migration-v2.md#docker-images).
+Each image sets `VERA_BACKEND`, which takes priority over a backend saved with `vera setup`. Pass `-e VERA_BACKEND=<backend>` to use a different one. Indexes built before v3.0.0 must be rebuilt with `index .`; see [v3 migration](migration-v3.md#docker-images) (or [v2 migration](migration-v2.md#docker-images) if upgrading from 1.x).
 
 ## Run the MCP server
 
@@ -71,7 +71,7 @@ For a GPU image, add its device flags to `args` (and on Linux hosts where the mo
 
 ## Keep downloaded models between runs
 
-Starting with 2.6, the CPU image uses Blink Code. To keep an existing Potion index, pass `-e VERA_BACKEND=potion-code` to `docker run`. To switch models, rebuild with `index --replace .` in the mounted repository.
+Starting with 2.6, the CPU image uses Blink Code. To keep using the Potion Code model, pass `-e VERA_BACKEND=potion-code` to `docker run`. Indexes built before v3.0.0 must be rebuilt with `index .` (or `index --replace .` when switching models on an existing v3 index).
 
 On first use, the CPU image downloads the selected model, and the GPU images download their ONNX models and runtime. Images set `VERA_HOME=/var/cache/vera`, so mount a volume there to reuse downloaded models across runs:
 

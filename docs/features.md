@@ -97,7 +97,7 @@ vera references get --receiver app       # only calls written as app.get(...)
 vera references parse_config --path src  # callers under src; also works with --callees
 ```
 
-Call sites are extracted from the syntax tree at index time and matched by name, not resolved by a type checker. When several definitions share a name, the output lists the receivers the calls went through, and `--receiver` keeps just one.
+Call sites are extracted from the syntax tree at index time and matched by name, not resolved by a type checker. When several definitions share a name, the output lists the receivers the calls went through, and `--receiver` keeps just one. `--receiver` cannot be combined with `--callees`.
 
 `--path` uses the same directory and glob rules as search; repeat it to include several patterns.
 
@@ -254,7 +254,7 @@ Details and measurements: [models and backends](models.md).
 vera serve --port 3000
 ```
 
-`vera serve` runs Vera's local models behind an HTTP API so other tools, or other machines, can use them: `POST /v1/embeddings` (OpenAI format), `POST /v1/rerank` (Cohere and Jina format), and `GET /v1/health`. It listens on `127.0.0.1` by default. Use `--host` to bind elsewhere and `--api-key` (or `VERA_SERVE_KEY`) to require a bearer token.
+`vera serve` runs Vera's local models behind an HTTP API so other tools, or other machines, can use them: `POST /v1/embeddings` (OpenAI format), `POST /v1/rerank` (Cohere and Jina format), and `GET /v1/health`. It listens on `127.0.0.1` by default. Use `--host` to bind elsewhere and `--api-key` (or `VERA_SERVE_KEY`) to require a bearer token. Passing an empty `--api-key ""` or `VERA_SERVE_KEY=""` fails at startup instead of disabling auth; omit it to run without auth. Request limits are enforced at `2 MiB` max body size, `2048` embedding inputs, and `1000` rerank documents.
 
 The embedding model loads at startup. The reranker is configured at startup and loads on its first request; a failed load can be retried by a later request. Models unload after 300 seconds without requests; change that with `--idle-timeout`, or pass a negative value to keep them loaded.
 
@@ -264,9 +264,9 @@ Vera itself can be one of those clients. Opening an index takes milliseconds, bu
 
 | Command | What it does |
 |---|---|
-| `vera doctor` | Checks configuration, model files, the index, and whether a newer release exists. `--probe` also loads the backend to test it. Exits 1 on failure. |
+| `vera doctor` | Checks configuration, model files, the index, and whether a newer release exists. `--probe` also loads the backend to test it. Exits 1 on failure (including API mode without `EMBEDDING_MODEL_*` set). |
 | `vera repair` | Re-downloads missing or damaged model files and runtimes. |
-| `vera upgrade` | Shows the update plan; `--apply` runs it. |
+| `vera upgrade` | Shows the update plan; `--apply` runs it when `install.json` provenance matches the running binary. |
 | `vera config` | Shows settings; `vera config get` and `vera config set` read and change them. |
 | `vera uninstall` | Removes Vera's binary, models, config, and agent skills. Project indexes stay. |
 

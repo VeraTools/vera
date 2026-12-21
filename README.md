@@ -200,7 +200,7 @@ Before Vera, I maintained Pampax, my fork of an earlier code search tool called 
 
 - Questions, bug reports, and feature requests: [GitHub Issues](https://github.com/VeraTools/Vera/issues)
 - Chat and help: [Discord](https://discord.gg/rXNQXCTWDt)
-- Release notes: [What's new](docs/whats-new.md) · Upgrading from 1.x: [v2 migration](docs/migration-v2.md)
+- Release notes: [What's new](docs/whats-new.md) · Upgrading: [v3 migration](docs/migration-v3.md) · [v2 migration](docs/migration-v2.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 Vera is MIT licensed.

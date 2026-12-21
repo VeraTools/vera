@@ -47,10 +47,9 @@ Structural search:
 
 ### `storage/`: persistent storage
 
-#### Vector storage
-
 - `metadata.rs`: SQLite with chunk metadata, file paths, content hashes, and per-file index state used for health reporting
 - `bm25.rs`: the Tantivy full-text BM25 index
+- `eligibility.rs`: cached per-generation filter-during-scan eligibility maps (`path`, `language`, `scope`, `include_generated`)
 - `vector.rs`: flat memory-mapped SIMD embedding storage backed by a lightweight
   SQLite rowid mapping (`vectors.db`: `chunk_id_map` and `vector_store_meta`).
   Each committed generation publishes immutable generation-named files
@@ -73,7 +72,7 @@ Everything is stored in `.vera/` at the project root.
 ### Other modules
 
 - `types.rs`: the `Language` enum (65 languages plus `Unknown`), `Chunk`, `SearchResult`, and `SymbolType`
-- `config.rs`: public configuration types and shared environment parsing. `config/` splits out indexing, retrieval, embedding and model identity, backend selection, and hardware detection; callers still import from `config::*`.
+- `config.rs`: public configuration types and shared environment parsing. `config/` splits out indexing, retrieval, embedding and model identity, backend selection, hardware detection, and `store.rs` (unified persistent config and origin-bound credential store shared by CLI and MCP); callers still import from `config::*`.
 - `local_models/`: local embedding presets, custom ONNX embedding configs, and ONNX Runtime and model files under the Vera data directory (XDG paths on Linux)
 - `discovery/`: file discovery with gitignore support and binary and size filtering
 - `git_scope.rs`: turns `--changed`, `--since`, and `--base` into exact paths relative to the indexed directory, which may sit below the git repository root

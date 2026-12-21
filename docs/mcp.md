@@ -24,7 +24,7 @@ A search result can include a second text block with warnings: the index is stal
 
 ### Querying another index
 
-All seven tools accept an optional `repo` string: an indexed repository root or any directory inside one, absolute or relative to the server's working directory. By default, `vera mcp` restricts `repo`, `repos`, and `path` arguments to the server's own workspace (its working directory and ancestor index root, if any). To allow querying external indexed repositories (such as dependency trees or sibling repos), set `VERA_MCP_ALLOWED_ROOTS` in the MCP server environment to a `PATH`-separated list of allowed directories (or `*` to permit any already-indexed directory). Build an external repository's index first with `vera index <repo>`. For example, pass these arguments to `search_code`:
+All seven tools accept an optional `repo` string: an indexed repository root or any directory inside one, absolute or relative to the server's working directory. By default, `vera mcp` restricts `repo`, `repos`, and the legacy `path` repository argument of `get_stats` and `get_overview` to the server's own workspace (its working directory and ancestor index root, if any). To allow querying external indexed repositories (such as dependency trees or sibling repos), set `VERA_MCP_ALLOWED_ROOTS` in the MCP server environment to a `PATH`-separated list of allowed directories (or `*` to permit any already-indexed directory). Build an external repository's index first with `vera index <repo>`. For example, pass these arguments to `search_code`:
 
 ```json
 {"repo":"/home/user/.cargo/registry/src","query":"retry backoff"}
