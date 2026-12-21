@@ -99,7 +99,33 @@ pub(crate) fn container_body_kinds(lang: Language) -> &'static [&'static str] {
         // spanning the file, so recursing into it finds nothing. It is kept
         // because the case this replaced listed it; a test pins that its
         // members are siblings rather than children.
-        Language::CSharp => &["namespace_declaration", "file_scoped_namespace_declaration"],
+        Language::CSharp => &[
+            "namespace_declaration",
+            "file_scoped_namespace_declaration",
+            "class_declaration",
+            "struct_declaration",
+            "interface_declaration",
+            "enum_declaration",
+        ],
+        Language::TypeScript | Language::JavaScript => &[
+            "class_declaration",
+            "interface_declaration",
+            "enum_declaration",
+        ],
+        Language::Java => &[
+            "class_declaration",
+            "interface_declaration",
+            "enum_declaration",
+        ],
+        Language::Php => &["class_declaration", "interface_declaration"],
+        Language::Dart => &["class_declaration", "class_definition", "enum_declaration"],
+        Language::ObjectiveC => &[
+            "class_interface",
+            "class_implementation",
+            "category_interface",
+            "category_implementation",
+        ],
+        Language::Protobuf => &["service", "service_definition"],
         Language::Ruby => &["class", "module"],
         Language::Kotlin => &["class_declaration", "object_declaration"],
         // Swift spells `struct`, `enum` and `extension` as `class_declaration`
@@ -210,6 +236,10 @@ const GRAPHQL_KINDS: &[(&[&str], SymbolType)] = &[
     (&["directive_definition"], SymbolType::Function),
 ];
 
+// Note: `CMAKE_KINDS`, `DOCKERFILE_KINDS`, `MAKEFILE_KINDS`, `INI_KINDS`,
+// `NGINX_KINDS`, and `HASKELL_KINDS` are bypassed during file indexing
+// (whole-file / Tier-0 chunking) but retained for direct `extract_symbols`
+// callers and extractor unit tests.
 const CMAKE_KINDS: &[(&[&str], SymbolType)] = &[
     (&["function_def", "macro_def"], SymbolType::Function),
     (
@@ -249,12 +279,10 @@ const XML_KINDS: &[(&[&str], SymbolType)] = &[(&["element"], SymbolType::Block)]
 
 const OBJECTIVEC_KINDS: &[(&[&str], SymbolType)] = &[
     (&["function_definition"], SymbolType::Function),
+    // "implementation_definition" intentionally unmapped: it wraps the whole
+    // class body and we recurse into it for each `method_definition`.
     (
-        &[
-            "method_declaration",
-            "method_definition",
-            "implementation_definition",
-        ],
+        &["method_declaration", "method_definition"],
         SymbolType::Method,
     ),
     (

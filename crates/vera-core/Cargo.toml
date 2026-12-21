@@ -19,6 +19,7 @@ cap-std = "4.0.3"
 
 # Tree-sitter parsing
 tree-sitter = { workspace = true }
+tree-sitter-language = "0.1"
 
 # Storage backends
 rusqlite = { workspace = true }

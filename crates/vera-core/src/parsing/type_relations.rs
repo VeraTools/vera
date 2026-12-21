@@ -7,12 +7,10 @@
 
 use std::collections::HashSet;
 
-use tree_sitter::Parser;
-
 use crate::types::{Chunk, Language, SymbolType};
 
+use super::extractor::RawSymbol;
 use super::languages::tree_sitter_grammar_for_path;
-use super::signatures;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,105 +66,358 @@ pub fn extract_type_relations(chunks: &[Chunk]) -> Vec<RawTypeRelation> {
     relations
 }
 
-fn extract_chunk_relations(chunk: &Chunk) -> Vec<RawTypeRelation> {
-    if chunk.symbol_type == Some(SymbolType::Block) && chunk.symbol_name.is_none() {
+/// Extract explicit type relations directly from an already-parsed tree and
+/// symbol table (zero extra tree-sitter parses during indexing).
+pub(crate) fn extract_type_relations_from_tree(
+    tree: &tree_sitter::Tree,
+    source: &str,
+    language: Language,
+    symbols: &[RawSymbol],
+) -> Vec<RawTypeRelation> {
+    if !language_has_explicit_type_relations(language) {
         return Vec::new();
     }
 
-    let header = relation_header(chunk);
-    if header.is_empty() {
-        return Vec::new();
-    }
+    let mut relations = Vec::new();
+    let mut seen = HashSet::new();
 
-    match chunk.language {
-        Language::Rust => rust_relations(chunk, &header),
-        Language::ObjectiveC => {
-            let Some(owner) = relation_owner(chunk) else {
-                return Vec::new();
+    for symbol in symbols {
+        if !symbol_may_have_type_relations(
+            language,
+            Some(symbol.symbol_type),
+            symbol.name.as_deref(),
+        ) {
+            continue;
+        }
+        let line_start = symbol.start_row as u32 + 1;
+        let extracted = if language == Language::Python {
+            let Some(owner) = relation_owner_from_name(symbol.name.as_deref()) else {
+                continue;
             };
-            objective_c_relations(chunk, &owner)
+            let Some(node) = tree
+                .root_node()
+                .descendant_for_byte_range(symbol.start_byte, symbol.end_byte)
+            else {
+                continue;
+            };
+            python_relations_from_node(node, source.as_bytes(), line_start, &owner)
+        } else {
+            let Some(slice) = source.get(symbol.start_byte..symbol.end_byte) else {
+                continue;
+            };
+            extract_relations_from_slice(
+                language,
+                Some(symbol.symbol_type),
+                symbol.name.as_deref(),
+                line_start,
+                slice,
+            )
+        };
+
+        for relation in extracted {
+            let key = format!(
+                "{}:{}:{}:{}",
+                relation.line,
+                relation.owner.to_ascii_lowercase(),
+                relation.target.to_ascii_lowercase(),
+                relation.kind.as_str()
+            );
+            if seen.insert(key) {
+                relations.push(relation);
+            }
+        }
+    }
+
+    relations
+}
+
+fn language_has_explicit_type_relations(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Rust
+            | Language::ObjectiveC
+            | Language::Haskell
+            | Language::Ruby
+            | Language::Python
+            | Language::CSharp
+            | Language::Kotlin
+            | Language::Swift
+            | Language::Cpp
+            | Language::Dart
+            | Language::TypeScript
+            | Language::JavaScript
+            | Language::Java
+            | Language::Php
+            | Language::Scala
+            | Language::Groovy
+            | Language::DLang
+            | Language::PowerShell
+            | Language::Matlab
+    )
+}
+
+fn is_rust_impl_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed == "impl"
+        || trimmed.starts_with("impl ")
+        || trimmed.starts_with("impl<")
+        || trimmed.starts_with("unsafe impl ")
+        || trimmed.starts_with("unsafe impl<")
+}
+
+fn symbol_may_have_type_relations(
+    language: Language,
+    symbol_type: Option<SymbolType>,
+    symbol_name: Option<&str>,
+) -> bool {
+    if !language_has_explicit_type_relations(language) {
+        return false;
+    }
+    match language {
+        Language::Rust => {
+            symbol_type == Some(SymbolType::Trait)
+                || (symbol_type == Some(SymbolType::Block)
+                    && symbol_name.is_some_and(is_rust_impl_name))
+        }
+        Language::Python | Language::Ruby => symbol_type == Some(SymbolType::Class),
+        Language::ObjectiveC => {
+            matches!(symbol_type, Some(SymbolType::Class | SymbolType::Interface))
         }
         Language::Haskell => {
-            let Some(owner) = relation_owner(chunk) else {
+            symbol_name.is_some()
+                && matches!(
+                    symbol_type,
+                    Some(SymbolType::Block | SymbolType::Class | SymbolType::Struct)
+                )
+        }
+        _ => matches!(
+            symbol_type,
+            Some(
+                SymbolType::Class
+                    | SymbolType::Struct
+                    | SymbolType::Enum
+                    | SymbolType::Interface
+                    | SymbolType::Trait
+            )
+        ),
+    }
+}
+
+fn extract_chunk_relations(chunk: &Chunk) -> Vec<RawTypeRelation> {
+    if !symbol_may_have_type_relations(
+        chunk.language,
+        chunk.symbol_type,
+        chunk.symbol_name.as_deref(),
+    ) {
+        return Vec::new();
+    }
+
+    if chunk.language == Language::Python {
+        let Some(owner) = relation_owner(chunk) else {
+            return Vec::new();
+        };
+        return python_relations(chunk, &owner);
+    }
+
+    extract_relations_from_slice(
+        chunk.language,
+        chunk.symbol_type,
+        chunk.symbol_name.as_deref(),
+        chunk.line_start,
+        &chunk.content,
+    )
+}
+
+fn extract_relations_from_slice(
+    language: Language,
+    symbol_type: Option<SymbolType>,
+    symbol_name: Option<&str>,
+    line_start: u32,
+    content: &str,
+) -> Vec<RawTypeRelation> {
+    let stripped = strip_leading_comments_and_attrs(content, language);
+    if stripped.is_empty() {
+        return Vec::new();
+    }
+
+    match language {
+        Language::Rust => {
+            let header = declaration_header(stripped, &['{', ';']);
+            rust_relations(symbol_type, symbol_name, line_start, &header)
+        }
+        Language::ObjectiveC => {
+            let Some(owner) = relation_owner_from_name(symbol_name) else {
                 return Vec::new();
             };
-            haskell_relations(chunk, &owner)
+            objective_c_relations(stripped, line_start, &owner)
+        }
+        Language::Haskell => {
+            let Some(owner) = relation_owner_from_name(symbol_name) else {
+                return Vec::new();
+            };
+            haskell_relations(stripped, line_start, &owner)
         }
         Language::Ruby => {
-            let Some(owner) = relation_owner(chunk) else {
+            let Some(owner) = relation_owner_from_name(symbol_name) else {
                 return Vec::new();
             };
-            ruby_relations(chunk, &header, &owner)
-        }
-        Language::Python => {
-            if chunk.symbol_type != Some(SymbolType::Class) {
-                return Vec::new();
-            }
-            let Some(owner) = relation_owner(chunk) else {
-                return Vec::new();
-            };
-            python_relations(chunk, &owner)
+            let header = stripped
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or_default();
+            ruby_relations(line_start, header, &owner)
         }
         Language::CSharp | Language::Kotlin | Language::Swift | Language::Cpp | Language::Dart => {
-            // A colon only denotes inheritance on type declarations. On
-            // functions/methods it introduces a return type, and on C++
-            // constructors a member initializer list.
-            if !matches!(
-                chunk.symbol_type,
-                Some(
-                    SymbolType::Class
-                        | SymbolType::Struct
-                        | SymbolType::Enum
-                        | SymbolType::Interface
-                        | SymbolType::Trait
-                )
-            ) {
-                return Vec::new();
-            }
-            let Some(owner) = relation_owner(chunk) else {
+            let Some(owner) = relation_owner_from_name(symbol_name) else {
                 return Vec::new();
             };
-            colon_relations(chunk, &header, &owner)
+            let header = declaration_header(stripped, &['{', ';']);
+            colon_relations(symbol_type, line_start, &header, &owner)
         }
         _ => {
-            let Some(owner) = relation_owner(chunk) else {
+            let Some(owner) = relation_owner_from_name(symbol_name) else {
                 return Vec::new();
             };
-            generic_relations(chunk, &header, &owner)
+            let header = declaration_header(stripped, &['{', ';']);
+            generic_relations(line_start, &header, &owner)
         }
     }
 }
 
 fn relation_owner(chunk: &Chunk) -> Option<String> {
-    let name = chunk.symbol_name.as_deref()?.trim();
-    if name.is_empty() {
-        return None;
-    }
-    if name.starts_with("impl ") {
+    relation_owner_from_name(chunk.symbol_name.as_deref())
+}
+
+fn relation_owner_from_name(name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    if name.is_empty() || is_rust_impl_name(name) {
         return None;
     }
     simple_name(name)
 }
 
-fn relation_header(chunk: &Chunk) -> String {
-    let raw = if chunk.language == Language::ObjectiveC
-        || (chunk.language == Language::Rust
-            && chunk
-                .symbol_name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("impl ")))
-    {
-        chunk
-            .content
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or_default()
-            .to_string()
-    } else {
-        signatures::extract_signature_for_path(&chunk.content, chunk.language, &chunk.file_path)
-    };
-    normalize_header(&raw)
+/// Skip leading blank lines, doc/block comments, and attribute/decorator lines
+/// so chunk-prefixed doc comments never obscure the declaration header.
+fn strip_leading_comments_and_attrs(content: &str, language: Language) -> &str {
+    let mut rest = content;
+    let mut in_block_comment = false;
+    let hash_comments = matches!(
+        language,
+        Language::Ruby | Language::Python | Language::PowerShell
+    );
+    let dash_comments = language == Language::Haskell;
+    let percent_comments = language == Language::Matlab;
+
+    while !rest.is_empty() {
+        let line_end = rest.find('\n').map_or(rest.len(), |idx| idx + 1);
+        let line = &rest[..line_end];
+        let trimmed = line.trim();
+
+        if in_block_comment {
+            let closer = if dash_comments { "-}" } else { "*/" };
+            if trimmed.contains(closer) {
+                in_block_comment = false;
+            }
+            rest = &rest[line_end..];
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            rest = &rest[line_end..];
+            continue;
+        }
+        if hash_comments && trimmed.starts_with('#') {
+            rest = &rest[line_end..];
+            continue;
+        }
+        if dash_comments {
+            if trimmed.starts_with("--") {
+                rest = &rest[line_end..];
+                continue;
+            }
+            if trimmed.starts_with("{-") {
+                if !trimmed.contains("-}") {
+                    in_block_comment = true;
+                }
+                rest = &rest[line_end..];
+                continue;
+            }
+        }
+        if percent_comments && trimmed.starts_with('%') {
+            rest = &rest[line_end..];
+            continue;
+        }
+        if !hash_comments && !dash_comments && !percent_comments {
+            if trimmed.starts_with("//") {
+                rest = &rest[line_end..];
+                continue;
+            }
+            if trimmed.starts_with("/*") {
+                if let Some(close) = trimmed.find("*/") {
+                    let leading = line.len().saturating_sub(line.trim_start().len());
+                    rest = &rest[leading + close + 2..];
+                } else {
+                    in_block_comment = true;
+                    rest = &rest[line_end..];
+                }
+                continue;
+            }
+        }
+        if is_leading_attribute_line(trimmed, language) {
+            rest = &rest[line_end..];
+            continue;
+        }
+        break;
+    }
+
+    rest
+}
+
+fn is_leading_attribute_line(trimmed: &str, language: Language) -> bool {
+    match language {
+        Language::Rust | Language::Php => trimmed.starts_with("#["),
+        Language::CSharp => trimmed.starts_with('['),
+        Language::Cpp => trimmed.starts_with("[["),
+        Language::Java
+        | Language::Kotlin
+        | Language::TypeScript
+        | Language::JavaScript
+        | Language::Dart
+        | Language::Scala
+        | Language::Groovy => trimmed.starts_with('@'),
+        _ => false,
+    }
+}
+
+/// Extract a declaration header up to the first top-level terminator (`{` or `;`),
+/// stripping inline comments and normalizing whitespace across multi-line headers.
+fn declaration_header(stripped: &str, terminators: &[char]) -> String {
+    let mut header = String::new();
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+
+    for raw_line in stripped.lines() {
+        let line = raw_line.split("//").next().unwrap_or(raw_line);
+        for ch in line.chars() {
+            if angle == 0 && paren == 0 && bracket == 0 && terminators.contains(&ch) {
+                return normalize_header(&header);
+            }
+            match ch {
+                '<' => angle += 1,
+                '>' => angle = (angle - 1).max(0),
+                '(' => paren += 1,
+                ')' => paren = (paren - 1).max(0),
+                '[' => bracket += 1,
+                ']' => bracket = (bracket - 1).max(0),
+                _ => {}
+            }
+            header.push(ch);
+        }
+        header.push(' ');
+    }
+    normalize_header(&header)
 }
 
 fn normalize_header(value: &str) -> String {
@@ -179,22 +430,31 @@ fn normalize_header(value: &str) -> String {
         .join(" ")
 }
 
-fn rust_relations(chunk: &Chunk, header: &str) -> Vec<RawTypeRelation> {
-    // Tolerate visibility/modifiers before `trait` (e.g. `pub trait`,
-    // `pub unsafe trait`) by matching the keyword at a word boundary.
-    let trait_body = header.strip_prefix("trait ").or_else(|| {
-        header
-            .find(" trait ")
-            .map(|idx| &header[idx + " trait ".len()..])
-    });
-    if let Some(body) = trait_body {
-        let Some(owner) = relation_owner(chunk) else {
+fn rust_relations(
+    symbol_type: Option<SymbolType>,
+    symbol_name: Option<&str>,
+    line_start: u32,
+    header: &str,
+) -> Vec<RawTypeRelation> {
+    if symbol_type == Some(SymbolType::Trait) {
+        // Tolerate visibility/modifiers before `trait` (e.g. `pub trait`,
+        // `pub unsafe trait`) by matching the keyword at a word boundary.
+        let trait_body = header.strip_prefix("trait ").or_else(|| {
+            header
+                .find(" trait ")
+                .map(|idx| &header[idx + " trait ".len()..])
+        });
+        let Some(body) = trait_body else {
             return Vec::new();
         };
-        if let Some(idx) = top_level_char_index(body, ':') {
-            let clause = body[idx + 1..].trim();
+        let Some(owner) = relation_owner_from_name(symbol_name) else {
+            return Vec::new();
+        };
+        let before_where = body.split(" where ").next().unwrap_or(body);
+        if let Some(idx) = top_level_single_colon_index(before_where) {
+            let clause = before_where[idx + 1..].trim();
             return build_relations(
-                chunk.line_start,
+                line_start,
                 &owner,
                 split_targets(clause, &['+', ',']),
                 TypeRelationKind::Extends,
@@ -203,11 +463,16 @@ fn rust_relations(chunk: &Chunk, header: &str) -> Vec<RawTypeRelation> {
         return Vec::new();
     }
 
-    if !header.starts_with("impl ") {
+    let header = header.strip_prefix("unsafe ").unwrap_or(header).trim();
+    let Some(rest) = header.strip_prefix("impl ").or_else(|| {
+        header
+            .strip_prefix("impl<")
+            .map(|_| &header["impl".len()..])
+    }) else {
         return Vec::new();
-    }
+    };
 
-    let mut body = header.trim_start_matches("impl").trim();
+    let mut body = rest.trim();
     if body.starts_with('<')
         && let Some(end) = matching_delimiter(body, 0, '<', '>')
     {
@@ -232,17 +497,17 @@ fn rust_relations(chunk: &Chunk, header: &str) -> Vec<RawTypeRelation> {
     vec![RawTypeRelation {
         owner,
         target,
-        line: chunk.line_start,
+        line: line_start,
         kind: TypeRelationKind::Conforms,
     }]
 }
 
-fn generic_relations(chunk: &Chunk, header: &str, owner: &str) -> Vec<RawTypeRelation> {
+fn generic_relations(line_start: u32, header: &str, owner: &str) -> Vec<RawTypeRelation> {
     let mut relations = Vec::new();
 
     if let Some(clause) = clause_after(header, " extends ", &[" implements ", " with "]) {
         relations.extend(build_relations(
-            chunk.line_start,
+            line_start,
             owner,
             split_targets(&clause, &[',']),
             TypeRelationKind::Extends,
@@ -251,7 +516,7 @@ fn generic_relations(chunk: &Chunk, header: &str, owner: &str) -> Vec<RawTypeRel
 
     if let Some(clause) = clause_after(header, " implements ", &[" extends ", " with "]) {
         relations.extend(build_relations(
-            chunk.line_start,
+            line_start,
             owner,
             split_targets(&clause, &[',']),
             TypeRelationKind::Conforms,
@@ -260,7 +525,7 @@ fn generic_relations(chunk: &Chunk, header: &str, owner: &str) -> Vec<RawTypeRel
 
     if let Some(clause) = clause_after(header, " with ", &[" implements "]) {
         relations.extend(build_relations(
-            chunk.line_start,
+            line_start,
             owner,
             split_targets_with_keyword(&clause, " with "),
             TypeRelationKind::Conforms,
@@ -270,35 +535,44 @@ fn generic_relations(chunk: &Chunk, header: &str, owner: &str) -> Vec<RawTypeRel
     relations
 }
 
-fn colon_relations(chunk: &Chunk, header: &str, owner: &str) -> Vec<RawTypeRelation> {
-    let Some(idx) = top_level_char_index(header, ':') else {
-        return generic_relations(chunk, header, owner);
+fn colon_relations(
+    symbol_type: Option<SymbolType>,
+    line_start: u32,
+    header: &str,
+    owner: &str,
+) -> Vec<RawTypeRelation> {
+    let Some(idx) = top_level_single_colon_index(header) else {
+        return generic_relations(line_start, header, owner);
     };
 
-    let clause = header[idx + 1..].trim();
+    let clause = header[idx + 1..]
+        .split(" where ")
+        .next()
+        .unwrap_or("")
+        .trim();
     if clause.is_empty() {
-        return generic_relations(chunk, header, owner);
+        return generic_relations(line_start, header, owner);
     }
 
     let targets = split_targets(clause, &[',']);
     if targets.is_empty() {
-        return generic_relations(chunk, header, owner);
+        return generic_relations(line_start, header, owner);
     }
 
     let mut relations = Vec::new();
     for (index, target) in targets.into_iter().enumerate() {
-        let kind = colon_relation_kind(chunk.symbol_type, index);
+        let kind = colon_relation_kind(symbol_type, index);
         if let Some(target) = simple_name(&target) {
             relations.push(RawTypeRelation {
                 owner: owner.to_string(),
                 target,
-                line: chunk.line_start,
+                line: line_start,
                 kind,
             });
         }
     }
 
-    relations.extend(generic_relations(chunk, header, owner));
+    relations.extend(generic_relations(line_start, header, owner));
     dedupe_relations(relations)
 }
 
@@ -311,26 +585,43 @@ fn colon_relation_kind(symbol_type: Option<SymbolType>, index: usize) -> TypeRel
     }
 }
 
-fn objective_c_relations(chunk: &Chunk, owner: &str) -> Vec<RawTypeRelation> {
-    let header = chunk
-        .content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
+fn objective_c_relations(stripped: &str, line_start: u32, owner: &str) -> Vec<RawTypeRelation> {
+    let mut header_lines = Vec::new();
+    for line in stripped.lines() {
+        let trimmed = line.split("//").next().unwrap_or(line).trim();
+        if trimmed.is_empty() {
+            if !header_lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if !header_lines.is_empty()
+            && (trimmed.starts_with('-')
+                || trimmed.starts_with('+')
+                || trimmed.starts_with('@')
+                || trimmed.starts_with('{'))
+        {
+            break;
+        }
+        header_lines.push(trimmed.split('{').next().unwrap_or(trimmed).trim());
+        if trimmed.contains('{') || trimmed.contains('>') {
+            break;
+        }
+    }
+    let header = header_lines.join(" ");
     if header.is_empty() {
         return Vec::new();
     }
 
     let mut relations = Vec::new();
-    if let Some(idx) = top_level_char_index(header, ':') {
+    if let Some(idx) = top_level_single_colon_index(&header) {
         let rest = header[idx + 1..].trim();
         let base = rest.split('<').next().unwrap_or("").trim();
         if let Some(target) = simple_name(base) {
             relations.push(RawTypeRelation {
                 owner: owner.to_string(),
                 target,
-                line: chunk.line_start,
+                line: line_start,
                 kind: TypeRelationKind::Extends,
             });
         }
@@ -341,7 +632,7 @@ fn objective_c_relations(chunk: &Chunk, owner: &str) -> Vec<RawTypeRelation> {
     {
         let protocols = &header[start + 1..start + 1 + end];
         relations.extend(build_relations(
-            chunk.line_start,
+            line_start,
             owner,
             split_targets(protocols, &[',']),
             TypeRelationKind::Conforms,
@@ -351,12 +642,12 @@ fn objective_c_relations(chunk: &Chunk, owner: &str) -> Vec<RawTypeRelation> {
     relations
 }
 
-fn ruby_relations(chunk: &Chunk, header: &str, owner: &str) -> Vec<RawTypeRelation> {
+fn ruby_relations(line_start: u32, header: &str, owner: &str) -> Vec<RawTypeRelation> {
     let Some(idx) = top_level_keyword_index(header, " < ") else {
         return Vec::new();
     };
     build_relations(
-        chunk.line_start,
+        line_start,
         owner,
         vec![header[idx + " < ".len()..].to_string()],
         TypeRelationKind::Extends,
@@ -368,14 +659,25 @@ fn python_relations(chunk: &Chunk, owner: &str) -> Vec<RawTypeRelation> {
         return Vec::new();
     };
 
-    let mut parser = Parser::new();
-    if parser.set_language(&grammar).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(&chunk.content, None) else {
+    let Ok(Some(tree)) = super::with_parser(&grammar, |parser| parser.parse(&chunk.content, None))
+    else {
         return Vec::new();
     };
-    let Some(class_definition) = find_python_class_definition(tree.root_node()) else {
+    python_relations_from_node(
+        tree.root_node(),
+        chunk.content.as_bytes(),
+        chunk.line_start,
+        owner,
+    )
+}
+
+fn python_relations_from_node(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    line_start: u32,
+    owner: &str,
+) -> Vec<RawTypeRelation> {
+    let Some(class_definition) = find_python_class_definition(root) else {
         return Vec::new();
     };
     let Some(superclasses) = class_definition.child_by_field_name("superclasses") else {
@@ -386,25 +688,31 @@ fn python_relations(chunk: &Chunk, owner: &str) -> Vec<RawTypeRelation> {
     let targets = superclasses
         .named_children(&mut cursor)
         .filter(|base| base.kind() != "keyword_argument")
-        .filter_map(|base| base.utf8_text(chunk.content.as_bytes()).ok())
+        .filter_map(|base| base.utf8_text(source).ok())
         .filter_map(python_superclass_name)
         .collect();
 
-    build_relations(chunk.line_start, owner, targets, TypeRelationKind::Extends)
+    build_relations(line_start, owner, targets, TypeRelationKind::Extends)
 }
 
-fn find_python_class_definition(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    if node.kind() == "class_definition" {
-        return Some(node);
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if let Some(class_definition) = find_python_class_definition(child) {
-            return Some(class_definition);
+/// Iterative single-cursor search for the first `class_definition` node
+/// (avoids unbounded stack recursion on deeply nested decorator expressions).
+fn find_python_class_definition(root: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "class_definition" {
+            return Some(node);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
+            }
         }
     }
-    None
 }
 
 fn python_superclass_name(text: &str) -> Option<String> {
@@ -412,9 +720,8 @@ fn python_superclass_name(text: &str) -> Option<String> {
     simple_name(base)
 }
 
-fn haskell_relations(chunk: &Chunk, owner: &str) -> Vec<RawTypeRelation> {
-    let header = chunk
-        .content
+fn haskell_relations(stripped: &str, line_start: u32, owner: &str) -> Vec<RawTypeRelation> {
+    let header = stripped
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -436,7 +743,7 @@ fn haskell_relations(chunk: &Chunk, owner: &str) -> Vec<RawTypeRelation> {
     vec![RawTypeRelation {
         owner: owner.to_string(),
         target,
-        line: chunk.line_start,
+        line: line_start,
         kind: TypeRelationKind::Conforms,
     }]
 }
@@ -580,6 +887,36 @@ fn top_level_keyword_index(text: &str, keyword: &str) -> Option<usize> {
             return Some(idx);
         }
         idx += 1;
+    }
+    None
+}
+
+/// Find the first top-level single `:` (skipping `::` scope operators).
+fn top_level_single_colon_index(text: &str) -> Option<usize> {
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        if ch == ':' && angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
+            let prev_colon = idx > 0 && bytes[idx - 1] == b':';
+            let next_colon = bytes.get(idx + 1) == Some(&b':');
+            if !prev_colon && !next_colon {
+                return Some(idx);
+            }
+        }
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = (angle - 1).max(0),
+            '(' => paren += 1,
+            ')' => paren = (paren - 1).max(0),
+            '[' => bracket += 1,
+            ']' => bracket = (bracket - 1).max(0),
+            '{' => brace += 1,
+            '}' => brace = (brace - 1).max(0),
+            _ => {}
+        }
     }
     None
 }
@@ -986,5 +1323,121 @@ mod tests {
         let chunk = class_chunk(Language::Python, "User", "class User:\n    pass\n");
 
         assert!(extract_type_relations(&[chunk]).is_empty());
+    }
+
+    #[test]
+    fn documented_generic_unsafe_multiline_rust_impls_extract_relations() {
+        let chunks = vec![
+            Chunk {
+                id: "lib.rs:0".to_string(),
+                file_path: "lib.rs".to_string(),
+                line_start: 1,
+                line_end: 5,
+                content: "/// Formats user.\nimpl<T>\n    std::fmt::Display for User<T>\nwhere T: Clone {\n}\n".to_string(),
+                language: Language::Rust,
+                symbol_type: Some(SymbolType::Block),
+                symbol_name: Some("impl<T> std::fmt::Display for User<T>".to_string()),
+                part_index: None,
+            },
+            Chunk {
+                id: "lib.rs:1".to_string(),
+                file_path: "lib.rs".to_string(),
+                line_start: 6,
+                line_end: 8,
+                content: "/// Marker impl.\nunsafe impl Send for Handle {}\n".to_string(),
+                language: Language::Rust,
+                symbol_type: Some(SymbolType::Block),
+                symbol_name: Some("unsafe impl Send for Handle".to_string()),
+                part_index: None,
+            },
+        ];
+
+        let relations = extract_type_relations(&chunks);
+        assert_eq!(relations.len(), 2, "{relations:?}");
+        assert!(relations.iter().any(|r| {
+            r.owner == "User" && r.target == "Display" && r.kind == TypeRelationKind::Conforms
+        }));
+        assert!(relations.iter().any(|r| {
+            r.owner == "Handle" && r.target == "Send" && r.kind == TypeRelationKind::Conforms
+        }));
+    }
+
+    #[test]
+    fn documented_objc_and_haskell_relations_survive_leading_comments() {
+        let objc = class_chunk(
+            Language::ObjectiveC,
+            "Calculator",
+            "/// Performs arithmetic.\n@interface Calculator : NSObject <NSCopying>\n@end\n",
+        );
+        let objc_rels = extract_type_relations(&[objc]);
+        assert!(
+            objc_rels
+                .iter()
+                .any(|r| r.target == "NSObject" && r.kind == TypeRelationKind::Extends)
+        );
+        assert!(
+            objc_rels
+                .iter()
+                .any(|r| r.target == "NSCopying" && r.kind == TypeRelationKind::Conforms)
+        );
+
+        let hs = Chunk {
+            id: "show.hs:0".to_string(),
+            file_path: "show.hs".to_string(),
+            line_start: 1,
+            line_end: 3,
+            content: "-- Display instance.\ninstance Show Point where\n  show _ = \"Point\"\n"
+                .to_string(),
+            language: Language::Haskell,
+            symbol_type: Some(SymbolType::Block),
+            symbol_name: Some("Point".to_string()),
+            part_index: None,
+        };
+        let hs_rels = extract_type_relations(&[hs]);
+        assert_eq!(hs_rels.len(), 1);
+        assert_eq!(hs_rels[0].target, "Show");
+    }
+
+    #[test]
+    fn comments_functions_and_markdown_do_not_emit_false_relations() {
+        let chunks = vec![
+            Chunk {
+                id: "app.ts:0".to_string(),
+                file_path: "app.ts".to_string(),
+                line_start: 1,
+                line_end: 3,
+                content: "// Helper that implements retry with backoff\nfunction retry() {}\n"
+                    .to_string(),
+                language: Language::TypeScript,
+                symbol_type: Some(SymbolType::Function),
+                symbol_name: Some("retry".to_string()),
+                part_index: None,
+            },
+            Chunk {
+                id: "README.md:0".to_string(),
+                file_path: "README.md".to_string(),
+                line_start: 1,
+                line_end: 2,
+                content: "# Architecture with Plugins\nService extends Base with Logging\n"
+                    .to_string(),
+                language: Language::Markdown,
+                symbol_type: Some(SymbolType::Block),
+                symbol_name: Some("Architecture with Plugins".to_string()),
+                part_index: None,
+            },
+            Chunk {
+                id: "lib.rs:0".to_string(),
+                file_path: "lib.rs".to_string(),
+                line_start: 1,
+                line_end: 2,
+                content: "/// Returns a trait object: dyn Display\nfn render() {}\n".to_string(),
+                language: Language::Rust,
+                symbol_type: Some(SymbolType::Function),
+                symbol_name: Some("render".to_string()),
+                part_index: None,
+            },
+        ];
+
+        assert!(extract_type_relations(&chunks).is_empty());
     }
 }

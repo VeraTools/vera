@@ -120,47 +120,57 @@ pub(crate) fn extract_name(node: &tree_sitter::Node<'_>, source: &[u8]) -> Optio
 }
 
 fn extract_impl_name(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    let text = node.utf8_text(source).ok()?;
-    let header = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    if !header.starts_with("impl") {
-        return None;
-    }
-
-    let mut header = header
-        .trim_end_matches('{')
-        .trim_end_matches("where")
-        .trim();
+    let body = node.child_by_field_name("body");
+    let header_end = body
+        .map(|body| body.start_byte())
+        .unwrap_or_else(|| node.end_byte());
+    let header_bytes = source.get(node.start_byte()..header_end)?;
+    let raw = std::str::from_utf8(header_bytes).ok()?;
+    let raw = if body.is_some() {
+        raw
+    } else {
+        raw.split('{').next().unwrap_or(raw)
+    };
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut header = normalized.as_str();
     if let Some((prefix, _)) = header.split_once(" where ") {
         header = prefix.trim();
     }
-
-    let cleaned = header.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!cleaned.is_empty()).then_some(cleaned)
+    if let Some(prefix) = header.strip_suffix(" where") {
+        header = prefix.trim_end();
+    }
+    if !(header.starts_with("impl") || header.starts_with("unsafe impl")) {
+        return None;
+    }
+    (!header.is_empty()).then_some(header.to_string())
 }
 
-/// Extract a name string from a node, handling nested patterns.
+/// Maximum declarator nesting depth walked iteratively before giving up.
+const MAX_DECLARATOR_DEPTH: usize = 64;
+
+/// Extract a name string from a node, handling nested pointer/reference declarators
+/// iteratively without unbounded stack recursion.
 fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    let kind = node.kind();
-    // Direct identifier nodes
-    if NAME_KINDS.contains(&kind) {
-        return Some(node.utf8_text(source).ok()?.to_string());
-    }
-    // Pointer declarators, reference declarators, etc. (C/C++)
-    if kind.contains("declarator") {
-        if let Some(inner) = node.child_by_field_name("declarator") {
-            return name_from_node(&inner, source);
+    let mut current = *node;
+    for _ in 0..MAX_DECLARATOR_DEPTH {
+        let kind = current.kind();
+        if NAME_KINDS.contains(&kind) {
+            return Some(current.utf8_text(source).ok()?.to_string());
         }
-        // Or a direct identifier child
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
+        if !kind.contains("declarator") {
+            return None;
+        }
+        if let Some(inner) = current.child_by_field_name("declarator") {
+            current = inner;
+            continue;
+        }
+        let mut cursor = current.walk();
+        for child in current.children(&mut cursor) {
             if child.kind() == "identifier" || child.kind() == "field_identifier" {
                 return Some(child.utf8_text(source).ok()?.to_string());
             }
         }
+        return None;
     }
     None
 }

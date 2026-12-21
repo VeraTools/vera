@@ -13,7 +13,7 @@ use crate::config::IndexingConfig;
 use crate::discovery;
 use crate::storage::metadata::{FileFingerprint, MetadataStore, StampedFileHash};
 
-use super::update::{detect_language_for_path, hash_for_indexing_source};
+use super::update::{detect_language_for_path, hash_for_indexing_source_with_config};
 use super::{file_stamp, index_dir};
 
 pub const INDEXING_CONFIG_KEY: &str = "indexing_config";
@@ -213,7 +213,7 @@ pub fn detect_staleness(
         &discovery,
         &stored,
         &repo_root,
-        indexing_config.max_file_size_bytes,
+        &indexing_config,
         false,
         &cancellation,
     )?;
@@ -262,7 +262,7 @@ pub(crate) fn classify_files(
     discovery: &discovery::DiscoveryResult,
     stored: &HashMap<String, FileFingerprint>,
     repo_root: &Path,
-    max_file_size_bytes: u64,
+    indexing_config: &IndexingConfig,
     verify: bool,
     cancellation: &CancellationToken,
 ) -> Result<FileClassification> {
@@ -306,12 +306,12 @@ pub(crate) fn classify_files(
                     return Ok((rel_path.clone(), Status::Unreadable));
                 }
             };
-            let current_hash = hash_for_indexing_source(
+            let current_hash = hash_for_indexing_source_with_config(
                 &content,
                 rel_path,
                 language,
                 repo_root,
-                max_file_size_bytes,
+                indexing_config,
             );
             let status = if current_hash == previous.content_hash {
                 let stamp = stamp.filter(|_| language != crate::types::Language::Rst);
@@ -625,7 +625,7 @@ mod tests {
             &discovery,
             &metadata.file_fingerprints().unwrap(),
             dir.path(),
-            IndexingConfig::default().max_file_size_bytes,
+            &IndexingConfig::default(),
             false,
             &CancellationToken::new(),
         )

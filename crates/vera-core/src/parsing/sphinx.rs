@@ -6,27 +6,27 @@
 //! - Recursively inline ``.. include::`` files (with cycle/depth/size guards)
 //! - Normalize inline role syntax like ``:doc:`...``` into plain text
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
 use regex::Regex;
 
-use crate::path_containment::{self, Containment};
+use crate::config::IndexingConfig;
+use crate::discovery::{IncludePolicy, normalize_relative_include_path};
 
 const MAX_INCLUDE_DEPTH: usize = 16;
 const INCLUDE_OUTPUT_BUDGET_MULTIPLIER: u64 = 4;
+const MAX_EXPANSION_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Preprocess RST text for chunking and embedding.
 pub fn preprocess_rst(source: &str, current_file: &Path, repo_root: &Path) -> Result<String> {
-    preprocess_rst_with_limit(
-        source,
-        current_file,
-        repo_root,
-        crate::config::DEFAULT_MAX_FILE_SIZE_BYTES,
-    )
+    preprocess_rst_with_config(source, current_file, repo_root, &IndexingConfig::default())
 }
 
 /// Preprocess RST text with a configured source and include-size limit.
@@ -34,40 +34,80 @@ pub fn preprocess_rst(source: &str, current_file: &Path, repo_root: &Path) -> Re
 /// Expanded output is capped at four times `max_file_size_bytes`. The input
 /// file is already limited to that size by discovery, so this allows normal
 /// include composition while bounding recursive fan-out.
+#[cfg(test)]
 pub(crate) fn preprocess_rst_with_limit(
     source: &str,
     current_file: &Path,
     repo_root: &Path,
     max_file_size_bytes: u64,
 ) -> Result<String> {
-    // Seed the stack with the canonicalized path: resolve_include_path
-    // returns canonicalized paths (resolve_within), so a non-canonical seed
-    // (macOS /var -> /private/var, symlinked checkouts) never compares equal.
-    // A cycle back to this file is then caught one level late, by the
-    // canonical entry pushed below it: the file's content is expanded twice
-    // and the surviving literal directive names the wrong file.
-    let stack_seed = current_file
-        .canonicalize()
-        .unwrap_or_else(|_| current_file.to_path_buf());
-    let mut stack = vec![stack_seed];
-    let mut expansion_cache = HashMap::new();
+    let config = IndexingConfig {
+        max_file_size_bytes,
+        ..Default::default()
+    };
+    preprocess_rst_with_config(source, current_file, repo_root, &config)
+}
+
+/// Preprocess RST text using full indexing configuration (size caps and
+/// discovery exclusions) and capability-scoped file opens.
+pub(crate) fn preprocess_rst_with_config(
+    source: &str,
+    current_file: &Path,
+    repo_root: &Path,
+    config: &IndexingConfig,
+) -> Result<String> {
     let canonical_repo_root = repo_root
         .canonicalize()
         .with_context(|| format!("failed to canonicalize repo root: {}", repo_root.display()))?;
+    let root_dir = Dir::open_ambient_dir(&canonical_repo_root, ambient_authority())
+        .with_context(|| format!("failed to open repo root: {}", repo_root.display()))?;
+    let policy = IncludePolicy::new(canonical_repo_root.clone(), config)?;
+
+    let current_rel = relative_to_root(current_file, repo_root, &canonical_repo_root)
+        .unwrap_or_else(|| PathBuf::from(current_file.file_name().unwrap_or_default()));
+    let mut stack = vec![current_rel.clone()];
+    let mut expansion_cache = HashMap::new();
     let mut context = IncludeResolutionContext {
         canonical_repo_root: &canonical_repo_root,
+        root_dir: &root_dir,
+        policy: &policy,
         stack: &mut stack,
         expansion_cache: &mut expansion_cache,
-        output_budget: include_output_budget(max_file_size_bytes),
-        max_file_size_bytes,
+        expansion_cache_bytes: 0,
+        output_budget: include_output_budget(config.max_file_size_bytes),
+        max_file_size_bytes: config.max_file_size_bytes,
     };
 
-    let (expanded, _cycle_dependent) =
-        resolve_includes_recursive(source, current_file, 0, context.output_budget, &mut context)?;
+    let (expanded, _guard_dependent) =
+        resolve_includes_recursive(source, &current_rel, 0, context.output_budget, &mut context)?;
 
     let with_toctree = normalize_toctree_blocks(&expanded);
+    let normalized = normalize_roles(&with_toctree);
+    Ok(match normalized {
+        Cow::Owned(s) => s,
+        Cow::Borrowed(_) => match with_toctree {
+            Cow::Owned(s) => s,
+            Cow::Borrowed(_) => expanded,
+        },
+    })
+}
 
-    Ok(normalize_roles(&with_toctree))
+fn relative_to_root(path: &Path, raw_root: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = path.canonicalize()
+        && let Ok(rel) = canonical.strip_prefix(canonical_root)
+    {
+        return normalize_relative_include_path(rel);
+    }
+    if let Ok(rel) = path.strip_prefix(canonical_root) {
+        return normalize_relative_include_path(rel);
+    }
+    if let Ok(rel) = path.strip_prefix(raw_root) {
+        return normalize_relative_include_path(rel);
+    }
+    if !path.is_absolute() {
+        return normalize_relative_include_path(path);
+    }
+    None
 }
 
 fn include_output_budget(max_file_size_bytes: u64) -> usize {
@@ -78,7 +118,9 @@ fn include_output_budget(max_file_size_bytes: u64) -> usize {
 
 fn include_re() -> &'static Regex {
     static INCLUDE_RE: OnceLock<Regex> = OnceLock::new();
-    INCLUDE_RE.get_or_init(|| Regex::new(r"(?m)^[ \t]*\.\.\s+include::\s+(.+?)\s*$").unwrap())
+    INCLUDE_RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*\.\.[ \t]+include::[ \t]+([^\r\n]+?)[ \t]*\r?(?:\n|$)").unwrap()
+    })
 }
 
 fn role_re() -> &'static Regex {
@@ -93,34 +135,41 @@ fn toctree_entry_re() -> &'static Regex {
 
 struct IncludeResolutionContext<'a> {
     canonical_repo_root: &'a Path,
+    root_dir: &'a Dir,
+    policy: &'a IncludePolicy,
     stack: &'a mut Vec<PathBuf>,
-    expansion_cache: &'a mut HashMap<PathBuf, Arc<str>>,
+    /// Keyed by `(canonical_rel_path, depth_key)` where `depth_key` is `None`
+    /// when expansion is independent of depth and `Some(depth)` when truncated
+    /// by `MAX_INCLUDE_DEPTH` at that depth.
+    expansion_cache: &'a mut HashMap<(PathBuf, Option<usize>), Arc<str>>,
+    expansion_cache_bytes: usize,
     output_budget: usize,
     max_file_size_bytes: u64,
 }
 
+#[derive(Default, Clone, Copy)]
+struct GuardState {
+    cycle_dependent: bool,
+    depth_truncated: bool,
+}
+
 /// Expand includes in `text`, returning the expansion plus whether any include
-/// beneath it was suppressed by the cycle guard.
-///
-/// A suppression makes the result depend on which ancestors are on the cycle
-/// stack, so such expansions must never be cached under their path alone (#205):
-/// a sibling branch without those ancestors would replay content that was cut
-/// only because of them. Expansions whose subtree saw no suppression are pure
-/// functions of their file and are safe to cache.
+/// beneath it was suppressed by a cycle or depth guard.
 fn resolve_includes_recursive(
     text: &str,
-    current_file: &Path,
+    current_rel: &Path,
     depth: usize,
     output_budget: usize,
     context: &mut IncludeResolutionContext<'_>,
-) -> Result<(String, bool)> {
+) -> Result<(String, GuardState)> {
     let mut remaining_output_bytes = output_budget;
-    let mut cycle_dependent = false;
+    let mut guards = GuardState::default();
 
     if depth >= MAX_INCLUDE_DEPTH {
         let mut output = String::new();
         append_with_budget(&mut output, text, &mut remaining_output_bytes);
-        return Ok((output, cycle_dependent));
+        guards.depth_truncated = include_re().is_match(text);
+        return Ok((output, guards));
     }
 
     let mut output = String::with_capacity(text.len().min(remaining_output_bytes));
@@ -150,42 +199,79 @@ fn resolve_includes_recursive(
             .as_str();
         let include_ref = strip_wrapping_quotes(raw_ref.trim());
 
-        let replacement =
-            match resolve_include_path(include_ref, current_file, context.canonical_repo_root)? {
-                Some(include_path) => {
-                    if context.stack.contains(&include_path) {
-                        cycle_dependent = true;
-                        None
-                    } else if let Some(cached) = context.expansion_cache.get(&include_path) {
-                        Some(Arc::clone(cached))
-                    } else {
-                        match read_include_file(&include_path, context.max_file_size_bytes)? {
-                            Some(include_text) => {
-                                context.stack.push(include_path.clone());
-                                let (resolved, include_cycle_dependent) =
-                                    resolve_includes_recursive(
-                                        &include_text,
-                                        &include_path,
-                                        depth + 1,
-                                        context.output_budget,
-                                        context,
-                                    )?;
-                                context.stack.pop();
-                                cycle_dependent |= include_cycle_dependent;
-                                let resolved: Arc<str> = Arc::from(resolved);
-                                if !include_cycle_dependent {
-                                    context
-                                        .expansion_cache
-                                        .insert(include_path.clone(), Arc::clone(&resolved));
-                                }
-                                Some(resolved)
+        let replacement = match resolve_include_rel_path(include_ref, current_rel) {
+            Some(include_rel) => {
+                // Canonicalize inside the root if the target is a symlink so
+                // cycles and exclusion checks observe the real target path.
+                let canonical_key = canonical_rel_key(&include_rel, context.canonical_repo_root);
+                let cache_key = canonical_key.as_deref().unwrap_or(&include_rel);
+
+                if context.policy.is_excluded(&include_rel)?
+                    || canonical_key
+                        .as_deref()
+                        .is_some_and(|key| context.policy.is_excluded(key).unwrap_or(true))
+                {
+                    None
+                } else if context.stack.iter().any(|entry| entry == cache_key) {
+                    guards.cycle_dependent = true;
+                    None
+                } else if let Some(cached) = context
+                    .expansion_cache
+                    .get(&(cache_key.to_path_buf(), None))
+                    .or_else(|| {
+                        context
+                            .expansion_cache
+                            .get(&(cache_key.to_path_buf(), Some(depth + 1)))
+                    })
+                {
+                    if context
+                        .expansion_cache
+                        .contains_key(&(cache_key.to_path_buf(), Some(depth + 1)))
+                        && !context
+                            .expansion_cache
+                            .contains_key(&(cache_key.to_path_buf(), None))
+                    {
+                        guards.depth_truncated = true;
+                    }
+                    Some(Arc::clone(cached))
+                } else {
+                    match read_include_file(
+                        context.root_dir,
+                        &include_rel,
+                        context.max_file_size_bytes,
+                    )? {
+                        Some(include_text) => {
+                            let key_owned = cache_key.to_path_buf();
+                            context.stack.push(key_owned.clone());
+                            let (resolved, include_guards) = resolve_includes_recursive(
+                                &include_text,
+                                &key_owned,
+                                depth + 1,
+                                context.output_budget,
+                                context,
+                            )?;
+                            context.stack.pop();
+                            guards.cycle_dependent |= include_guards.cycle_dependent;
+                            guards.depth_truncated |= include_guards.depth_truncated;
+                            let resolved: Arc<str> = Arc::from(resolved);
+                            if !include_guards.cycle_dependent
+                                && context.expansion_cache_bytes.saturating_add(resolved.len())
+                                    <= MAX_EXPANSION_CACHE_BYTES
+                            {
+                                let depth_key = include_guards.depth_truncated.then_some(depth + 1);
+                                context.expansion_cache_bytes += resolved.len();
+                                context
+                                    .expansion_cache
+                                    .insert((key_owned, depth_key), Arc::clone(&resolved));
                             }
-                            None => None,
+                            Some(resolved)
                         }
+                        None => None,
                     }
                 }
-                None => None,
-            };
+            }
+            None => None,
+        };
 
         append_with_budget(
             &mut output,
@@ -196,16 +282,53 @@ fn resolve_includes_recursive(
     }
 
     append_with_budget(&mut output, &text[last_end..], &mut remaining_output_bytes);
-    Ok((output, cycle_dependent))
+    Ok((output, guards))
 }
 
-fn read_include_file(path: &Path, max_file_size_bytes: u64) -> Result<Option<String>> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("failed to read include: {}", path.display()))?;
+fn canonical_rel_key(relative: &Path, canonical_repo_root: &Path) -> Option<PathBuf> {
+    let canonical = canonical_repo_root.join(relative).canonicalize().ok()?;
+    let rel = canonical.strip_prefix(canonical_repo_root).ok()?;
+    normalize_relative_include_path(rel)
+}
+
+fn read_include_file(
+    root_dir: &Dir,
+    relative: &Path,
+    max_file_size_bytes: u64,
+) -> Result<Option<String>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+
+    let file = match root_dir.open_with(relative, &opts) {
+        Ok(file) => file,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Ok(None),
+    };
+
+    let metadata = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return Ok(None),
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+
     let mut bytes = Vec::new();
     file.take(max_file_size_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read include: {}", path.display()))?;
+        .with_context(|| format!("failed to read include: {}", relative.display()))?;
 
     if bytes.len() as u64 > max_file_size_bytes {
         return Ok(None);
@@ -215,55 +338,62 @@ fn read_include_file(path: &Path, max_file_size_bytes: u64) -> Result<Option<Str
 }
 
 fn append_with_budget(output: &mut String, text: &str, remaining: &mut usize) {
-    let byte_count = text.len().min(*remaining);
-    let mut end = byte_count;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    if end == 0 && byte_count > 0 {
-        *remaining = 0;
+    if *remaining == 0 || text.is_empty() {
         return;
     }
+    let byte_count = text.len().min(*remaining);
+    let end = text.floor_char_boundary(byte_count);
     output.push_str(&text[..end]);
-    *remaining -= end;
-}
-
-fn resolve_include_path(
-    include_ref: &str,
-    current_file: &Path,
-    canonical_repo_root: &Path,
-) -> Result<Option<PathBuf>> {
-    let candidate = if include_ref.starts_with('/') {
-        canonical_repo_root.join(include_ref.trim_start_matches('/'))
+    if end < text.len() {
+        // Budget exhausted (including when a multi-byte char cannot fit);
+        // stop appending so later document text is not stitched onto a truncated prefix.
+        *remaining = 0;
     } else {
-        current_file
+        *remaining -= end;
+    }
+}
+
+fn resolve_include_rel_path(include_ref: &str, current_rel: &Path) -> Option<PathBuf> {
+    if include_ref.is_empty() {
+        return None;
+    }
+    let candidate = if include_ref.starts_with('/') {
+        PathBuf::from(include_ref.trim_start_matches('/'))
+    } else {
+        current_rel
             .parent()
-            .unwrap_or(canonical_repo_root)
-            .join(include_ref)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(
+                || PathBuf::from(include_ref),
+                |parent| parent.join(include_ref),
+            )
     };
-
-    Ok(
-        match path_containment::resolve_within(canonical_repo_root, &candidate) {
-            Containment::Inside(path) => Some(path),
-            Containment::Escaped | Containment::Unresolved => None,
-        },
-    )
+    let normalized = normalize_relative_include_path(&candidate)?;
+    if normalized.as_os_str().is_empty() {
+        return None;
+    }
+    Some(normalized)
 }
 
-fn normalize_roles(text: &str) -> String {
-    role_re()
-        .replace_all(text, |caps: &regex::Captures<'_>| {
-            let role = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
-            let body = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
-            normalize_role(role, body)
-        })
-        .into_owned()
+fn normalize_roles(text: &str) -> Cow<'_, str> {
+    if !text.contains(":`") {
+        return Cow::Borrowed(text);
+    }
+    role_re().replace_all(text, |caps: &regex::Captures<'_>| {
+        let role = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+        let body = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
+        normalize_role(role, body)
+    })
 }
 
-fn normalize_toctree_blocks(text: &str) -> String {
+fn normalize_toctree_blocks(text: &str) -> Cow<'_, str> {
+    if !text.contains(".. toctree::") {
+        return Cow::Borrowed(text);
+    }
+
     let lines: Vec<&str> = text.split('\n').collect();
     if lines.is_empty() {
-        return String::new();
+        return Cow::Borrowed(text);
     }
 
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
@@ -331,7 +461,7 @@ fn normalize_toctree_blocks(text: &str) -> String {
         i = j;
     }
 
-    out.join("\n")
+    Cow::Owned(out.join("\n"))
 }
 
 fn toctree_indent(line: &str) -> Option<usize> {
@@ -704,5 +834,93 @@ mod tests {
         assert!(processed.contains("[link type=doc target=/components/config] /components/config"));
         assert!(processed.contains("[link type=doc target=/routing] Routing"));
         assert!(!processed.contains(".. toctree::"));
+    }
+
+    #[test]
+    fn preprocess_blocks_gitignored_and_veraignored_includes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(".gitignore"), ".env\nsecrets/\n").unwrap();
+        fs::write(root.join(".env"), "API_KEY=super-secret\n").unwrap();
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        fs::write(root.join("secrets/key.rst"), "SECRET-TOKEN\n").unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/allowed.rst.inc"), "ALLOWED-FRAGMENT\n").unwrap();
+
+        let source_path = root.join("docs/guide.rst");
+        let source =
+            ".. include:: ../.env\n.. include:: /secrets/key.rst\n.. include:: allowed.rst.inc\n";
+        let processed = preprocess_rst(source, &source_path, root).unwrap();
+
+        assert!(!processed.contains("super-secret"));
+        assert!(!processed.contains("SECRET-TOKEN"));
+        assert!(processed.contains("ALLOWED-FRAGMENT"));
+    }
+
+    #[test]
+    fn preprocess_skips_directory_include_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        let source_path = root.join("guide.rst");
+        let source = "Before\n.. include:: subdir\nAfter\n";
+        let processed = preprocess_rst(source, &source_path, root).unwrap();
+
+        assert!(processed.contains("Before"));
+        assert!(processed.contains(".. include:: subdir"));
+        assert!(processed.contains("After"));
+    }
+
+    #[test]
+    fn preprocess_does_not_cache_depth_truncated_subtrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // Build a chain of depth 15 -> shared.rst -> leaf.rst.
+        // At depth 15, shared.rst includes leaf.rst at depth 16 (MAX_INCLUDE_DEPTH),
+        // which cannot expand leaf.rst's inner include. A subsequent shallow include
+        // of shared.rst must still expand inner.rst instead of replaying a truncated cache.
+        for i in 0..14 {
+            fs::write(
+                root.join(format!("c{i}.rst")),
+                format!(".. include:: c{}.rst\n", i + 1),
+            )
+            .unwrap();
+        }
+        fs::write(root.join("c14.rst"), ".. include:: shared.rst\n").unwrap();
+        fs::write(root.join("shared.rst"), ".. include:: leaf.rst\n").unwrap();
+        fs::write(root.join("leaf.rst"), ".. include:: inner.rst\n").unwrap();
+        fs::write(root.join("inner.rst"), "INNER-LEAF-EXPANDED\n").unwrap();
+
+        let source_path = root.join("root.rst");
+        let source = ".. include:: c0.rst\n.. include:: shared.rst\n";
+        let processed = preprocess_rst(source, &source_path, root).unwrap();
+
+        assert!(
+            processed.contains("INNER-LEAF-EXPANDED"),
+            "shallow branch must expand inner.rst instead of replaying depth-truncated cache: {processed}"
+        );
+    }
+
+    #[test]
+    fn preprocess_utf8_budget_truncation_does_not_stitch_later_text() {
+        let mut out = String::new();
+        let mut remaining = 3usize;
+        super::append_with_budget(&mut out, "a😀", &mut remaining);
+        assert_eq!(out, "a");
+        assert_eq!(remaining, 0);
+        super::append_with_budget(&mut out, "zz", &mut remaining);
+        assert_eq!(out, "a");
+    }
+
+    #[test]
+    fn preprocess_include_regex_does_not_match_across_newlines() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("part.rst"), "SHOULD-NOT-INLINE\n").unwrap();
+        let source_path = root.join("guide.rst");
+        let source = "..\n\ninclude:: part.rst\n.. include::\n   part.rst\n";
+        let processed = preprocess_rst(source, &source_path, root).unwrap();
+
+        assert!(!processed.contains("SHOULD-NOT-INLINE"));
     }
 }

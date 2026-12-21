@@ -179,6 +179,19 @@ pub(crate) fn detect_language_for_path(file_path: impl AsRef<Path>) -> Language 
         })
 }
 
+pub(crate) fn hash_for_indexing_source_with_config(
+    content: &str,
+    rel_path: &str,
+    language: Language,
+    repo_root: &Path,
+    config: &crate::config::IndexingConfig,
+) -> String {
+    content_hash(&source_for_indexing_hash_with_config(
+        content, rel_path, language, repo_root, config,
+    ))
+}
+
+#[cfg(test)]
 pub(crate) fn hash_for_indexing_source(
     content: &str,
     rel_path: &str,
@@ -186,33 +199,26 @@ pub(crate) fn hash_for_indexing_source(
     repo_root: &Path,
     max_file_size_bytes: u64,
 ) -> String {
-    content_hash(&source_for_indexing_hash(
-        content,
-        rel_path,
-        language,
-        repo_root,
+    let config = crate::config::IndexingConfig {
         max_file_size_bytes,
-    ))
+        ..Default::default()
+    };
+    hash_for_indexing_source_with_config(content, rel_path, language, repo_root, &config)
 }
 
-fn source_for_indexing_hash<'a>(
+fn source_for_indexing_hash_with_config<'a>(
     content: &'a str,
     rel_path: &str,
     language: Language,
     repo_root: &Path,
-    max_file_size_bytes: u64,
+    config: &crate::config::IndexingConfig,
 ) -> Cow<'a, str> {
     if language != Language::Rst {
         return Cow::Borrowed(content);
     }
 
     let absolute_path = repo_root.join(rel_path);
-    match parsing::sphinx::preprocess_rst_with_limit(
-        content,
-        &absolute_path,
-        repo_root,
-        max_file_size_bytes,
-    ) {
+    match parsing::sphinx::preprocess_rst_with_config(content, &absolute_path, repo_root, config) {
         Ok(preprocessed) => Cow::Owned(preprocessed),
         Err(err) => {
             warn!(
@@ -503,7 +509,7 @@ where
         &disc,
         &stored,
         &repo_root,
-        config.indexing.max_file_size_bytes,
+        &config.indexing,
         options.verify,
         cancellation,
     )?;
@@ -599,22 +605,23 @@ where
                             return Ok(None);
                         }
                     };
-                    let normalized_source = source_for_indexing_hash(
-                        &content, rel_path, language, &repo_root, config.indexing.max_file_size_bytes,
+                    let normalized_source = source_for_indexing_hash_with_config(
+                        &content,
+                        rel_path,
+                        language,
+                        &repo_root,
+                        &config.indexing,
                     );
                     let hash = content_hash(&normalized_source);
                     let stamp = stamp.filter(|_| language != Language::Rst);
 
-                    // For RST, refs come from raw source; chunks from preprocessed.
-                    // For all other languages, parse once for both.
-                    let (chunks, refs, file_state, parse_error) = if language == Language::Rst {
-                        let refs = parsing::parse_and_extract_references_for_path(&content, rel_path, language);
-                        chunk_file_for_update(&normalized_source, rel_path, language, config, Some(refs))
+                    let src = if language == Language::Rst {
+                        normalized_source.as_ref()
                     } else {
-                        chunk_file_for_update(&content, rel_path, language, config, None)
+                        content.as_str()
                     };
-
-                    let type_relations = parsing::type_relations::extract_type_relations(&chunks);
+                    let (chunks, refs, type_relations, file_state, parse_error) =
+                        chunk_file_for_update(src, rel_path, language, config);
 
                     debug!(
                         file = %rel_path,
@@ -955,10 +962,10 @@ fn chunk_file_for_update(
     rel_path: &str,
     language: Language,
     config: &VeraConfig,
-    refs_override: Option<Vec<parsing::references::RawReference>>,
 ) -> (
     Vec<crate::types::Chunk>,
     Vec<parsing::references::RawReference>,
+    Vec<parsing::type_relations::RawTypeRelation>,
     FileIndexState,
     Option<FileError>,
 ) {
@@ -973,10 +980,14 @@ fn chunk_file_for_update(
                 chunk_count,
             }
         };
-    match parsing::parse_file_with_diagnostics(src, rel_path, language, &config.indexing) {
-        Ok((chunks, parsed_refs, diagnostics)) => {
+    match parsing::parse_file_full(src, rel_path, language, &config.indexing) {
+        Ok(parsing::ParsedFile {
+            chunks,
+            references: refs,
+            type_relations,
+            diagnostics,
+        }) => {
             let chunk_count = chunks.len() as u64;
-            let refs = refs_override.unwrap_or(parsed_refs);
             let mut file_state = state(
                 FileIndexStatus::Indexed,
                 diagnostics.tree_has_error,
@@ -986,23 +997,14 @@ fn chunk_file_for_update(
             if let Some(chunk) = chunks.first() {
                 file_state.language = chunk.language.to_string();
             }
-            (chunks, refs, file_state, None)
+            (chunks, refs, type_relations, file_state, None)
         }
         Err(err) => {
-            let refs = refs_override.unwrap_or_default();
-            if refs.is_empty() {
-                warn!(file = %rel_path, error = %err, "parse error during update");
-            } else {
-                warn!(
-                    file = %rel_path,
-                    error = %err,
-                    refs = refs.len(),
-                    "failed to chunk rst during update; keeping extracted references"
-                );
-            }
+            warn!(file = %rel_path, error = %err, "parse error during update");
             (
                 Vec::new(),
-                refs,
+                Vec::new(),
+                Vec::new(),
                 state(FileIndexStatus::ParseError, false, false, 0),
                 Some(FileError {
                     file_path: rel_path.to_string(),

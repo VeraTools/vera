@@ -4115,6 +4115,7 @@ dependencies = [
  "tree-sitter-javascript",
  "tree-sitter-julia",
  "tree-sitter-kotlin-sg",
+ "tree-sitter-language",
  "tree-sitter-lua",
  "tree-sitter-luau",
  "tree-sitter-make",

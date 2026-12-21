@@ -23,6 +23,8 @@ fn comment_prefixes(language: Language) -> &'static [&'static str] {
         Language::Python
         | Language::Ruby
         | Language::Bash
+        | Language::Fish
+        | Language::Zsh
         | Language::Yaml
         | Language::Toml
         | Language::Perl
@@ -34,25 +36,135 @@ fn comment_prefixes(language: Language) -> &'static [&'static str] {
         | Language::Hcl
         | Language::Makefile
         | Language::CMake
-        | Language::PowerShell => &["#"],
-        Language::Lua | Language::Sql | Language::Haskell => &["--"],
+        | Language::PowerShell
+        | Language::Nginx
+        | Language::Ini
+        | Language::GraphQl => &["#"],
+        Language::Lua | Language::Luau | Language::Sql | Language::Haskell | Language::Elm => {
+            &["--"]
+        }
+        Language::Erlang | Language::Matlab => &["%"],
+        Language::Fortran => &["!"],
+        Language::Clojure | Language::CommonLisp | Language::Scheme | Language::Racket => &[";"],
+        Language::OCaml => &["(*"],
         Language::Html | Language::Vue | Language::Astro | Language::Svelte => &["<!--"],
         _ => &["//"],
     }
 }
 
-/// Is this (trimmed) source line part of a comment in `language`? Block
-/// comment interiors ("* ...") and terminators count for C-family languages.
-fn is_comment_line(line: &str, language: Language) -> bool {
-    if comment_prefixes(language)
+fn block_comment_delimiters(language: Language) -> Option<(&'static str, &'static str)> {
+    if language == Language::OCaml {
+        return Some(("(*", "*)"));
+    }
+    if comment_prefixes(language).first() == Some(&"//") {
+        return Some(("/*", "*/"));
+    }
+    None
+}
+
+/// True if `line` (already trimmed of leading whitespace) is a single-line comment
+/// prefix for `language` (not a C block-comment interior `*`).
+fn is_line_comment(line: &str, language: Language) -> bool {
+    comment_prefixes(language)
         .iter()
         .any(|prefix| line.starts_with(prefix))
-    {
-        return true;
+}
+
+/// True if `line` (trimmed of leading whitespace) is an attribute/decorator/template
+/// header that may sit between a doc comment and its target declaration.
+fn is_attribute_line(line: &str, language: Language) -> bool {
+    match language {
+        Language::Rust => line.starts_with("#["),
+        Language::Python
+        | Language::Java
+        | Language::Kotlin
+        | Language::TypeScript
+        | Language::JavaScript
+        | Language::Dart
+        | Language::Scala => line.starts_with('@'),
+        Language::Php => line.starts_with("#["),
+        Language::CSharp => line.starts_with('['),
+        Language::Cpp => {
+            line.starts_with("[[")
+                || line.starts_with("template<")
+                || line.starts_with("template <")
+        }
+        _ => false,
     }
-    // C-family block comment interior/end lines.
-    comment_prefixes(language).first() == Some(&"//")
-        && (line.starts_with("/*") || line.starts_with('*') || line.starts_with("*/"))
+}
+
+/// Walk upward from `sym_start` (bounded below by `min_row`) to find the first
+/// line of any doc comment attached to this symbol, optionally walking past
+/// intervening attribute/decorator lines only when a comment precedes them.
+fn find_doc_comment_start(lines: &[&str], sym_start: u32, min_row: u32, language: Language) -> u32 {
+    let mut attach_start = sym_start;
+    let mut row = sym_start;
+    let mut in_block_comment = false;
+    let block_delims = block_comment_delimiters(language);
+
+    while row > min_row {
+        let Some(raw_line) = lines.get((row - 1) as usize) else {
+            break;
+        };
+        let line = raw_line.trim();
+        if in_block_comment {
+            if let Some((open, _)) = block_delims
+                && line.contains(open)
+            {
+                in_block_comment = false;
+                attach_start = row - 1;
+            }
+            row -= 1;
+            continue;
+        }
+        if line.is_empty() {
+            break; // blank line: any comment above is not attached
+        }
+        if let Some((open, close)) = block_delims
+            && line.ends_with(close)
+        {
+            if line.contains(open) {
+                attach_start = row - 1;
+            } else {
+                in_block_comment = true;
+            }
+            row -= 1;
+            continue;
+        }
+        if is_line_comment(line, language) {
+            attach_start = row - 1;
+            row -= 1;
+            continue;
+        }
+        if is_attribute_line(line, language) {
+            // Keep scanning upward past attributes, but only pull them into
+            // `attach_start` if an actual doc comment is found above them.
+            row -= 1;
+            continue;
+        }
+        break;
+    }
+
+    attach_start
+}
+
+#[derive(Clone, Copy)]
+struct ActiveContainer {
+    start_byte: usize,
+    end_byte: usize,
+    start_row: u32,
+    end_row: u32,
+    prev_child_end_row: u32,
+}
+
+impl ActiveContainer {
+    fn contains(&self, symbol: &RawSymbol) -> bool {
+        if self.end_byte > 0 && symbol.end_byte > 0 {
+            symbol.start_byte > self.start_byte && symbol.end_byte <= self.end_byte
+        } else {
+            (symbol.start_row as u32) > self.start_row && (symbol.end_row as u32) <= self.end_row
+        }
+    }
 }
 
 /// Create chunks from extracted symbols (Tier 1A: symbol-aware chunking).
@@ -72,32 +184,47 @@ pub fn chunks_from_symbols(
     let mut chunks = Vec::new();
     let mut chunk_index: u32 = 0;
 
-    // Track coverage to identify gaps
-    let mut covered_end_row: u32 = 0;
-
+    // Count how many symbols start or end on each row so symbols sharing a
+    // minified line can slice their exact AST byte span instead of copying the
+    // full line once per symbol.
+    let mut row_symbol_counts: std::collections::HashMap<u32, u32> =
+        std::collections::HashMap::new();
     for symbol in symbols {
-        let mut sym_start = symbol.start_row as u32;
+        let start = symbol.start_row as u32;
+        let end = symbol.end_row as u32;
+        *row_symbol_counts.entry(start).or_insert(0) += 1;
+        if end != start {
+            *row_symbol_counts.entry(end).or_insert(0) += 1;
+        }
+    }
+
+    // Track top-level coverage to identify gaps, plus active containers so
+    // nested methods/items still attach their own doc comments.
+    let mut covered_end_row: u32 = 0;
+    let mut container_stack: Vec<ActiveContainer> = Vec::new();
+
+    for (idx, symbol) in symbols.iter().enumerate() {
+        while let Some(top) = container_stack.last() {
+            if top.contains(symbol) {
+                break;
+            }
+            container_stack.pop();
+        }
+
+        let raw_sym_start = symbol.start_row as u32;
         let sym_end = symbol.end_row as u32;
 
         // A documentation comment documents the symbol below it; attaching it
         // to the symbol chunk keeps the topical prose, the signature, and the
         // symbol metadata in one retrievable unit instead of stranding the
         // doc text in a symbol-less gap chunk.
-        let mut attach_start = sym_start;
-        let mut row = sym_start;
-        while row > covered_end_row {
-            let line = lines[(row - 1) as usize].trim_start();
-            if line.is_empty() {
-                break; // blank line: the comment above is not attached
-            }
-            if is_comment_line(line, language) {
-                attach_start = row - 1;
-                row -= 1;
-            } else {
-                break;
-            }
-        }
-        sym_start = attach_start;
+        let doc_floor = match container_stack.last() {
+            Some(parent) => parent
+                .prev_child_end_row
+                .max(parent.start_row.saturating_add(1)),
+            None => covered_end_row,
+        };
+        let sym_start = find_doc_comment_start(&lines, raw_sym_start, doc_floor, language);
 
         let sym_lines = sym_end.saturating_sub(sym_start) + 1;
 
@@ -120,15 +247,19 @@ pub fn chunks_from_symbols(
             }
         }
 
-        // Split large symbols into sub-chunks
-        let has_nested_symbol = sym_lines > config.max_chunk_lines
+        // Split large symbols into sub-chunks (`max_chunk_lines == 0` disables line-count splitting).
+        let has_nested_symbol = config.max_chunk_lines > 0
+            && sym_lines > config.max_chunk_lines
             && language == Language::Bash
-            && symbols.iter().any(|child| {
-                child.start_byte > symbol.start_byte
-                    && child.end_byte <= symbol.end_byte
-                    && child.end_byte > child.start_byte
-            });
-        if sym_lines > config.max_chunk_lines && !has_nested_symbol {
+            && symbols[idx + 1..]
+                .iter()
+                .take_while(|child| child.start_byte < symbol.end_byte)
+                .any(|child| {
+                    child.start_byte > symbol.start_byte
+                        && child.end_byte <= symbol.end_byte
+                        && child.end_byte > child.start_byte
+                });
+        if config.max_chunk_lines > 0 && sym_lines > config.max_chunk_lines && !has_nested_symbol {
             let sub_chunks = split_large_symbol(
                 symbol,
                 sym_start,
@@ -140,7 +271,19 @@ pub fn chunks_from_symbols(
             );
             chunks.extend(sub_chunks);
         } else {
-            let content = join_lines(&lines, sym_start, sym_end);
+            let shares_line = row_symbol_counts.get(&raw_sym_start).copied().unwrap_or(0) > 1
+                || row_symbol_counts.get(&sym_end).copied().unwrap_or(0) > 1;
+            let content = if shares_line
+                && sym_start == raw_sym_start
+                && symbol.start_byte < symbol.end_byte
+                && symbol.end_byte <= source.len()
+                && source.is_char_boundary(symbol.start_byte)
+                && source.is_char_boundary(symbol.end_byte)
+            {
+                source[symbol.start_byte..symbol.end_byte].to_string()
+            } else {
+                join_lines(&lines, sym_start, sym_end)
+            };
             chunks.push(Chunk {
                 id: format!("{file_path}:{chunk_index}"),
                 file_path: file_path.to_string(),
@@ -153,6 +296,24 @@ pub fn chunks_from_symbols(
                 part_index: None,
             });
             chunk_index += 1;
+        }
+
+        if let Some(parent) = container_stack.last_mut() {
+            parent.prev_child_end_row = parent.prev_child_end_row.max(sym_end.saturating_add(1));
+        }
+
+        let this_container = ActiveContainer {
+            start_byte: symbol.start_byte,
+            end_byte: symbol.end_byte,
+            start_row: raw_sym_start,
+            end_row: sym_end,
+            prev_child_end_row: raw_sym_start.saturating_add(1),
+        };
+        if symbols
+            .get(idx + 1)
+            .is_some_and(|next| this_container.contains(next))
+        {
+            container_stack.push(this_container);
         }
 
         // Extractors emit a parent (impl, class, namespace) alongside its
@@ -220,6 +381,7 @@ fn split_large_symbol(
     max_lines: u32,
     chunk_index: &mut u32,
 ) -> Vec<Chunk> {
+    let max_lines = max_lines.max(1);
     let mut chunks = Vec::new();
     let start = start_row;
     let end = symbol.end_row as u32;
@@ -227,7 +389,7 @@ fn split_large_symbol(
     let mut part = 1u32;
 
     while current <= end {
-        let ideal_end = (current + max_lines - 1).min(end);
+        let ideal_end = current.saturating_add(max_lines - 1).min(end);
         let chunk_end = if ideal_end >= end {
             end
         } else {
@@ -248,7 +410,7 @@ fn split_large_symbol(
 
         *chunk_index += 1;
         part += 1;
-        current = chunk_end + 1;
+        current = chunk_end.saturating_add(1);
     }
 
     chunks
@@ -260,7 +422,9 @@ fn split_large_symbol(
 /// end of line, blank line. Searches up to 30% of `max_lines` backward. If no
 /// good boundary is found, returns `ideal_end` (hard split).
 fn find_split_boundary(lines: &[&str], start: u32, ideal_end: u32, max_lines: u32) -> u32 {
-    let lookback = (max_lines * 3 / 10).max(3).min(ideal_end - start);
+    let lookback = (max_lines * 3 / 10)
+        .max(3)
+        .min(ideal_end.saturating_sub(start));
     let search_start = ideal_end.saturating_sub(lookback);
 
     // Pass 1: closing brace alone on a line (strongest boundary).
@@ -322,11 +486,31 @@ fn markdown_fence_closes(line: &str, fence: MarkdownFence) -> bool {
     marker_count >= fence.length && rest.chars().skip(marker_count).all(char::is_whitespace)
 }
 
+/// Parse a CommonMark ATX heading (`0..=3` leading spaces, `1..=6` `#`s,
+/// followed by space or tab, with non-empty heading text).
+fn parse_atx_heading(line: &str) -> Option<&str> {
+    let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indentation > 3 {
+        return None;
+    }
+    let rest = &line[indentation..];
+    let hashes = rest.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after_hashes = &rest[hashes..];
+    if !after_hashes.starts_with([' ', '\t']) {
+        return None;
+    }
+    let heading = after_hashes.trim();
+    (!heading.is_empty()).then_some(heading)
+}
+
 /// Split a markdown file into section-based chunks.
 ///
-/// Each heading (# through ######) starts a new chunk. Content before the
-/// first heading becomes a chunk named after the file. This produces better
-/// search results than whole-file chunking because each section has a
+/// Each CommonMark ATX heading (# through ######) starts a new chunk. Content
+/// before the first heading becomes a chunk named after the file. This produces
+/// better search results than whole-file chunking because each section has a
 /// focused topic and heading as its symbol name.
 pub fn markdown_section_chunks(source: &str, file_path: &str) -> Vec<Chunk> {
     if source.trim().is_empty() {
@@ -355,15 +539,7 @@ pub fn markdown_section_chunks(source: &str, file_path: &str) -> Vec<Chunk> {
             continue;
         }
 
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
-            // Extract heading text (strip leading #s and whitespace)
-            let heading = trimmed.trim_start_matches('#').trim();
-            if heading.is_empty() && !trimmed.contains(' ') {
-                // Not a real heading (e.g., just "###" with no text)
-                continue;
-            }
-
+        if let Some(heading) = parse_atx_heading(line) {
             // Flush previous section
             if i > section_start {
                 let content = join_lines(&lines, section_start as u32, (i - 1) as u32);
@@ -547,8 +723,7 @@ pub fn tier0_line_chunks(source: &str, file_path: &str, language: Language) -> V
             chunk_index += 1;
         }
 
-        // Avoid infinite loop when step is 0
-        if step == 0 {
+        if end + 1 >= total || step == 0 {
             break;
         }
         start += step;
@@ -557,17 +732,47 @@ pub fn tier0_line_chunks(source: &str, file_path: &str, language: Language) -> V
     chunks
 }
 
-/// Split chunks that exceed `max_bytes` into smaller sub-chunks at line boundaries.
+/// Split a single line exceeding `max_bytes` into UTF-8-valid segments of at
+/// most `max_bytes` bytes (or a single scalar if `max_bytes` is smaller than
+/// one UTF-8 character).
+fn split_long_line(line: &str, max_bytes: usize) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    while start < line.len() {
+        let remaining = &line[start..];
+        if remaining.len() <= max_bytes {
+            segments.push(remaining);
+            break;
+        }
+        let mut end = remaining.floor_char_boundary(max_bytes);
+        if end == 0 {
+            end = remaining
+                .chars()
+                .next()
+                .map_or(remaining.len(), char::len_utf8);
+        }
+        segments.push(&remaining[..end]);
+        start += end;
+    }
+    segments
+}
+
+/// Split chunks that exceed `max_bytes` into smaller sub-chunks at line
+/// boundaries (and at UTF-8 char boundaries when a single line exceeds
+/// `max_bytes`).
 ///
 /// Uses a byte-length pre-filter: chunks already under the limit are passed
-/// through untouched (the common case for ~70-80% of chunks). Oversized chunks
-/// are split at natural boundaries using `find_split_boundary`.
+/// through untouched. When a symbol already split by line count is further
+/// split by byte budget, its `part_index` values are renumbered monotonically
+/// across the resulting sequence so no `(symbol_name, part_index)` collides.
 pub fn split_oversized_chunks(chunks: Vec<Chunk>, max_bytes: usize) -> Vec<Chunk> {
     if max_bytes == 0 {
         return chunks;
     }
 
     let mut result = Vec::with_capacity(chunks.len());
+    let mut needs_renumber = false;
+
     for chunk in chunks {
         if chunk.content.len() <= max_bytes {
             result.push(chunk);
@@ -575,59 +780,94 @@ pub fn split_oversized_chunks(chunks: Vec<Chunk>, max_bytes: usize) -> Vec<Chunk
         }
 
         let lines: Vec<&str> = chunk.content.lines().collect();
-        let total = lines.len() as u32;
-        let mut current: u32 = 0;
-        let mut part = 1u32;
+        let mut pieces: Vec<(u32, u32, String)> = Vec::new();
+        let mut current: usize = 0;
 
-        while current < total {
-            // Binary search for the largest end line that fits within max_bytes.
-            let mut lo = current;
-            let mut hi = (total - 1).min(current + 500); // cap search range
-            while lo < hi {
-                let mid = lo + (hi - lo).div_ceil(2);
-                let candidate: usize = lines[current as usize..=mid as usize]
-                    .iter()
-                    .map(|l| l.len() + 1)
-                    .sum();
-                if candidate <= max_bytes {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
+        while current < lines.len() {
+            if lines[current].len() > max_bytes {
+                let line_num = chunk.line_start + current as u32;
+                for segment in split_long_line(lines[current], max_bytes) {
+                    pieces.push((line_num, line_num, segment.to_string()));
                 }
+                current += 1;
+                continue;
             }
 
-            // Ensure at least one line per sub-chunk.
-            let end = lo.max(current);
-            let sub_content = lines[current as usize..=end as usize].join("\n");
-            let bare_name = chunk.symbol_name.clone();
-            let is_single = part == 1 && end + 1 >= total;
-            let part_index = if bare_name.is_none() || is_single {
-                None
-            } else {
-                Some(part)
-            };
-            let id = if is_single {
-                chunk.id.clone()
-            } else {
-                format!("{}:{part}", chunk.id)
-            };
+            let start = current;
+            let mut byte_len = lines[current].len();
+            current += 1;
+            while current < lines.len() {
+                let added = 1 + lines[current].len(); // '\n' + line
+                if byte_len + added > max_bytes {
+                    break;
+                }
+                byte_len += added;
+                current += 1;
+            }
+            let end = current - 1;
+            pieces.push((
+                chunk.line_start + start as u32,
+                chunk.line_start + end as u32,
+                lines[start..=end].join("\n"),
+            ));
+        }
 
+        if pieces.len() <= 1 {
+            if let Some((line_start, line_end, content)) = pieces.into_iter().next() {
+                result.push(Chunk {
+                    line_start,
+                    line_end,
+                    content,
+                    ..chunk
+                });
+            }
+            continue;
+        }
+
+        if chunk.part_index.is_some() {
+            needs_renumber = true;
+        }
+
+        for (idx, (line_start, line_end, content)) in pieces.into_iter().enumerate() {
+            let part = (idx as u32) + 1;
+            let part_index = chunk.symbol_name.as_ref().map(|_| part);
             result.push(Chunk {
-                id,
+                id: format!("{}:{part}", chunk.id),
                 file_path: chunk.file_path.clone(),
-                line_start: chunk.line_start + current,
-                line_end: chunk.line_start + end,
-                content: sub_content,
+                line_start,
+                line_end,
+                content,
                 language: chunk.language,
                 symbol_type: chunk.symbol_type,
-                symbol_name: bare_name,
+                symbol_name: chunk.symbol_name.clone(),
                 part_index,
             });
-
-            part += 1;
-            current = end + 1;
         }
     }
+
+    if needs_renumber {
+        let mut i = 0;
+        while i < result.len() {
+            if result[i].part_index.is_none() || result[i].symbol_name.is_none() {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < result.len()
+                && result[j].part_index.is_some()
+                && result[j].file_path == result[i].file_path
+                && result[j].symbol_name == result[i].symbol_name
+                && result[j].symbol_type == result[i].symbol_type
+            {
+                j += 1;
+            }
+            for (offset, chunk) in result[i..j].iter_mut().enumerate() {
+                chunk.part_index = Some((offset as u32) + 1);
+            }
+            i = j;
+        }
+    }
+
     result
 }
 
@@ -771,6 +1011,16 @@ mod tests {
         assert!(
             !chunks.iter().any(|c| c.content.trim() == "}"),
             "the parent's closing brace must not become its own chunk"
+        );
+        assert!(
+            chunks[1].content.contains("/// Create a token."),
+            "nested method `new` should attach its leading doc comment: {:?}",
+            chunks[1].content
+        );
+        assert!(
+            chunks[2].content.contains("/// Cancel the token."),
+            "nested method `cancel` should attach its leading doc comment: {:?}",
+            chunks[2].content
         );
     }
 
@@ -1309,6 +1559,160 @@ mod tests {
             assert_eq!(c.symbol_name.as_deref(), Some("ByteProbe"));
             assert_eq!(c.part_index, Some((idx as u32) + 1));
         }
+    }
+
+    #[test]
+    fn max_chunk_lines_zero_disables_line_splitting_without_panic() {
+        let source = "fn a() {\n    let x = 1;\n    let y = 2;\n}\n";
+        let symbols = vec![RawSymbol {
+            name: Some("a".to_string()),
+            symbol_type: SymbolType::Function,
+            start_byte: 0,
+            end_byte: source.len(),
+            start_row: 0,
+            end_row: 3,
+        }];
+        let config = IndexingConfig {
+            max_chunk_lines: 0,
+            ..Default::default()
+        };
+        let chunks = chunks_from_symbols(&symbols, source, "test.rs", Language::Rust, &config);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].part_index, None);
+    }
+
+    #[test]
+    fn shared_minified_line_slices_by_ast_byte_span() {
+        let mut source = String::new();
+        let mut symbols = Vec::new();
+        for i in 0..50 {
+            let start = source.len();
+            let decl = format!("function f{i}(){{return {i};}}");
+            source.push_str(&decl);
+            let end = source.len();
+            symbols.push(RawSymbol {
+                name: Some(format!("f{i}")),
+                symbol_type: SymbolType::Function,
+                start_byte: start,
+                end_byte: end,
+                start_row: 0,
+                end_row: 0,
+            });
+        }
+        let chunks = chunks_from_symbols(
+            &symbols,
+            &source,
+            "bundle.js",
+            Language::JavaScript,
+            &default_config(),
+        );
+        assert_eq!(chunks.len(), 50);
+        let total_bytes: usize = chunks.iter().map(|c| c.content.len()).sum();
+        assert_eq!(total_bytes, source.len());
+    }
+
+    #[test]
+    fn single_oversized_line_is_split_at_utf8_boundaries() {
+        let chunk = Chunk {
+            id: "min.js:0".to_string(),
+            file_path: "min.js".to_string(),
+            line_start: 1,
+            line_end: 1,
+            content: "é".repeat(40), // 80 bytes on one line
+            language: Language::JavaScript,
+            symbol_type: Some(SymbolType::Block),
+            symbol_name: Some("min.js".to_string()),
+            part_index: None,
+        };
+        let split = split_oversized_chunks(vec![chunk], 25);
+        assert!(split.len() >= 4);
+        assert!(split.iter().all(|c| c.content.len() <= 25));
+        let reconstructed: String = split.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(reconstructed, "é".repeat(40));
+    }
+
+    #[test]
+    fn byte_splitting_preserves_monotonic_part_indices_across_line_splits() {
+        let make_part = |part: u32| {
+            Chunk {
+            id: format!("big.rs:{}", part - 1),
+            file_path: "big.rs".to_string(),
+            line_start: (part - 1) * 4 + 1,
+            line_end: part * 4,
+            content: "let value = 1234567890;\nlet next = 1234567890;\nlet third = 1234567890;\nlet fourth = 1234567890;".to_string(),
+            language: Language::Rust,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("huge".to_string()),
+            part_index: Some(part),
+        }
+        };
+        let split = split_oversized_chunks(vec![make_part(1), make_part(2)], 50);
+        assert!(split.len() >= 4);
+        let parts: Vec<_> = split.iter().map(|c| c.part_index).collect();
+        let expected: Vec<_> = (1..=split.len() as u32).map(Some).collect();
+        assert_eq!(parts, expected);
+    }
+
+    #[test]
+    fn doc_comment_attaches_past_attributes_and_ignores_pointer_deref() {
+        let source = "/// Computes the answer.\n#[inline]\nfn answer() -> i32 { 42 }\n";
+        let symbols = vec![RawSymbol {
+            name: Some("answer".to_string()),
+            symbol_type: SymbolType::Function,
+            start_byte: source.find("fn answer").unwrap(),
+            end_byte: source.len(),
+            start_row: 2,
+            end_row: 2,
+        }];
+        let chunks = chunks_from_symbols(
+            &symbols,
+            source,
+            "lib.rs",
+            Language::Rust,
+            &default_config(),
+        );
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].content.contains("/// Computes the answer."));
+        assert!(chunks[0].content.contains("#[inline]"));
+
+        let c_source = "*ptr = 0;\nvoid reset(void) {}\n";
+        let c_symbols = vec![RawSymbol {
+            name: Some("reset".to_string()),
+            symbol_type: SymbolType::Function,
+            start_byte: c_source.find("void reset").unwrap(),
+            end_byte: c_source.len(),
+            start_row: 1,
+            end_row: 1,
+        }];
+        let c_chunks =
+            chunks_from_symbols(&c_symbols, c_source, "a.c", Language::C, &default_config());
+        let reset = c_chunks
+            .iter()
+            .find(|c| c.symbol_name.as_deref() == Some("reset"))
+            .unwrap();
+        assert!(!reset.content.contains("*ptr = 0;"));
+    }
+
+    #[test]
+    fn tier0_does_not_emit_duplicate_tail_chunk_for_50_lines() {
+        let source = (1..=50)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let chunks = tier0_line_chunks(&source, "fifty.xyz", Language::Unknown);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((chunks[0].line_start, chunks[0].line_end), (1, 50));
+    }
+
+    #[test]
+    fn markdown_ignores_indented_code_hashtags_and_empty_headings() {
+        let source = "# Real\n\n    # indented comment\n#hashtag prose\n### \n## Next\nbody\n";
+        let chunks = markdown_section_chunks(source, "README.md");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].symbol_name.as_deref(), Some("Real"));
+        assert!(chunks[0].content.contains("# indented comment"));
+        assert!(chunks[0].content.contains("#hashtag prose"));
+        assert_eq!(chunks[1].symbol_name.as_deref(), Some("Next"));
     }
 
     // ── Issue #196 hypothesis: ~750-char chunks (DEFAULT OFF, byte-identical when off) ──
