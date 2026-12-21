@@ -1030,7 +1030,14 @@ fn load_or_rebuild_disk_snapshot(
             manifest = %manifest_path.display(),
             "flat vector sidecar missing or stale on read-only open; loading in-memory snapshot"
         );
-        return load_memory_snapshot_from_db(&tx, dim, &database_id, max_rowid, generation);
+        return load_memory_snapshot_from_db(
+            &tx,
+            dim,
+            &database_id,
+            max_rowid,
+            generation,
+            manifest_mtime(manifest_path),
+        );
     }
 
     tracing::debug!(
@@ -1056,99 +1063,138 @@ fn load_valid_disk_snapshot(
     sidecar_dir: &Path,
     manifest_path: &Path,
 ) -> Result<Option<FlatSnapshot>> {
-    let manifest_bytes = match fs::read(manifest_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            tracing::debug!(error = %error, "failed to read flat vector manifest");
+    // Retry briefly if a concurrent writer rotates and deletes a superseded
+    // generation between reading `vectors.manifest` and opening its flat files.
+    for attempt in 0..3 {
+        let manifest_bytes = match fs::read(manifest_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                tracing::debug!(error = %error, "failed to read flat vector manifest");
+                return Ok(None);
+            }
+        };
+        let manifest: FlatManifest = match serde_json::from_slice(&manifest_bytes) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                tracing::debug!(error = %error, "failed to parse flat vector manifest");
+                return Ok(None);
+            }
+        };
+        if !is_safe_sidecar_name(&manifest.flat_file)
+            || !is_safe_sidecar_name(&manifest.tombstone_file)
+        {
+            tracing::debug!("flat vector manifest contains unsafe sidecar filename");
             return Ok(None);
         }
-    };
-    let manifest: FlatManifest = match serde_json::from_slice(&manifest_bytes) {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            tracing::debug!(error = %error, "failed to parse flat vector manifest");
+        let flat_path = sidecar_dir.join(&manifest.flat_file);
+        let tombstone_path = sidecar_dir.join(&manifest.tombstone_file);
+        let expected_bytes = expected_flat_bytes(dim, max_rowid)?;
+        let flat_size = match fs::metadata(&flat_path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if attempt < 2 && fs::read(manifest_path).ok().as_deref() != Some(&manifest_bytes) {
+                    continue;
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "failed to stat flat vector file");
+                return Ok(None);
+            }
+        };
+        let tombstone_bytes = match fs::read(&tombstone_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if attempt < 2 && fs::read(manifest_path).ok().as_deref() != Some(&manifest_bytes) {
+                    continue;
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "failed to read flat vector tombstones");
+                return Ok(None);
+            }
+        };
+        let expected_tombstones = bitmap_len(max_rowid);
+        if manifest.version != FLAT_MANIFEST_VERSION
+            || manifest.database_id != database_id
+            || manifest.dim != dim
+            || manifest.max_rowid != max_rowid
+            || manifest.generation != generation
+            || manifest.flat_bytes != expected_bytes
+            || flat_size != expected_bytes
+            || tombstone_bytes.len() != expected_tombstones
+            || !tombstones_are_consistent(&tombstone_bytes, max_rowid)
+            || manifest.tombstone_count != count_tombstones(&tombstone_bytes, max_rowid)
+        {
             return Ok(None);
         }
-    };
-    if !is_safe_sidecar_name(&manifest.flat_file) || !is_safe_sidecar_name(&manifest.tombstone_file)
-    {
-        tracing::debug!("flat vector manifest contains unsafe sidecar filename");
-        return Ok(None);
-    }
-    let flat_path = sidecar_dir.join(&manifest.flat_file);
-    let tombstone_path = sidecar_dir.join(&manifest.tombstone_file);
-    let expected_bytes = expected_flat_bytes(dim, max_rowid)?;
-    let flat_size = match fs::metadata(&flat_path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            tracing::debug!(error = %error, "failed to stat flat vector file");
-            return Ok(None);
-        }
-    };
-    let tombstone_bytes = match fs::read(&tombstone_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            tracing::debug!(error = %error, "failed to read flat vector tombstones");
-            return Ok(None);
-        }
-    };
-    let expected_tombstones = bitmap_len(max_rowid);
-    if manifest.version != FLAT_MANIFEST_VERSION
-        || manifest.database_id != database_id
-        || manifest.dim != dim
-        || manifest.max_rowid != max_rowid
-        || manifest.generation != generation
-        || manifest.flat_bytes != expected_bytes
-        || flat_size != expected_bytes
-        || tombstone_bytes.len() != expected_tombstones
-        || !tombstones_are_consistent(&tombstone_bytes, max_rowid)
-        || manifest.tombstone_count != count_tombstones(&tombstone_bytes, max_rowid)
-    {
-        return Ok(None);
-    }
 
-    let data = if expected_bytes == 0 {
-        FlatData::Empty
-    } else {
-        #[cfg(target_endian = "little")]
-        {
-            let file = File::open(&flat_path).context("failed to open flat vector file")?;
-            // SAFETY: published generation-named flat files are immutable for
-            // their lifetime; writers always publish new generations under new
-            // filenames and never mutate or truncate a live flat file in place.
-            let mmap = unsafe { Mmap::map(&file) }.context("failed to mmap flat vector file")?;
-            if mmap.len() as u64 != expected_bytes || <[f32]>::ref_from_bytes(&mmap).is_err() {
-                tracing::debug!(
-                    expected = expected_bytes,
-                    actual = mmap.len(),
-                    "flat vector mmap size or alignment mismatch"
-                );
-                return Ok(None);
+        let data = if expected_bytes == 0 {
+            FlatData::Empty
+        } else {
+            #[cfg(target_endian = "little")]
+            {
+                let file = match File::open(&flat_path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if attempt < 2
+                            && fs::read(manifest_path).ok().as_deref() != Some(&manifest_bytes)
+                        {
+                            continue;
+                        }
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error).context("failed to open flat vector file"),
+                };
+                // SAFETY: published generation-named flat files are immutable for
+                // their lifetime; writers always publish new generations under new
+                // filenames and never mutate or truncate a live flat file in place.
+                let mmap =
+                    unsafe { Mmap::map(&file) }.context("failed to mmap flat vector file")?;
+                if mmap.len() as u64 != expected_bytes || <[f32]>::ref_from_bytes(&mmap).is_err() {
+                    tracing::debug!(
+                        expected = expected_bytes,
+                        actual = mmap.len(),
+                        "flat vector mmap size or alignment mismatch"
+                    );
+                    return Ok(None);
+                }
+                FlatData::Mmap(mmap)
             }
-            FlatData::Mmap(mmap)
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let raw = fs::read(&flat_path).context("failed to read flat vector file")?;
-            if raw.len() as u64 != expected_bytes {
-                return Ok(None);
+            #[cfg(not(target_endian = "little"))]
+            {
+                let raw = match fs::read(&flat_path) {
+                    Ok(raw) => raw,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if attempt < 2
+                            && fs::read(manifest_path).ok().as_deref() != Some(&manifest_bytes)
+                        {
+                            continue;
+                        }
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error).context("failed to read flat vector file"),
+                };
+                if raw.len() as u64 != expected_bytes {
+                    return Ok(None);
+                }
+                let values: Vec<f32> = raw
+                    .chunks_exact(std::mem::size_of::<f32>())
+                    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    .collect();
+                FlatData::Memory(values)
             }
-            let values: Vec<f32> = raw
-                .chunks_exact(std::mem::size_of::<f32>())
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect();
-            FlatData::Memory(values)
-        }
-    };
-    Ok(Some(FlatSnapshot {
-        manifest,
-        data,
-        tombstones: tombstone_bytes,
-        manifest_mtime: manifest_mtime(manifest_path),
-    }))
+        };
+        return Ok(Some(FlatSnapshot {
+            manifest,
+            data,
+            tombstones: tombstone_bytes,
+            manifest_mtime: manifest_mtime(manifest_path),
+        }));
+    }
+    Ok(None)
 }
 
 fn load_memory_snapshot_from_db(
@@ -1157,6 +1203,7 @@ fn load_memory_snapshot_from_db(
     database_id: &str,
     max_rowid: i64,
     generation: u64,
+    observed_manifest_mtime: Option<SystemTime>,
 ) -> Result<FlatSnapshot> {
     let vec_max: i64 = conn
         .query_row(
@@ -1215,7 +1262,7 @@ fn load_memory_snapshot_from_db(
             FlatData::Memory(values)
         },
         tombstones,
-        manifest_mtime: None,
+        manifest_mtime: observed_manifest_mtime,
     })
 }
 
