@@ -178,10 +178,75 @@ pub(super) const CUDA_RUNTIME_LIBRARY_PREFIXES: [&str; 3] =
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub(super) const ORT_VERSION_MACOS_X86: &str = "1.23.2";
 
-pub(super) static ORT_INIT_RESULT: OnceLock<
-    std::result::Result<::ort::environment::Environment, String>,
-> = OnceLock::new();
+pub(super) static ORT_ENV: OnceLock<::ort::environment::Environment> = OnceLock::new();
+pub(super) static ORT_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(super) static MODEL_DOWNLOAD_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+static DOWNLOAD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static NO_REDIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+pub(super) fn download_client() -> Result<&'static reqwest::Client> {
+    if let Some(client) = DOWNLOAD_CLIENT.get() {
+        return Ok(client);
+    }
+    crate::init_tls();
+    let client = reqwest::Client::builder()
+        .user_agent("vera")
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(120))
+        .build()
+        .context("failed to build model download HTTP client")?;
+    Ok(DOWNLOAD_CLIENT.get_or_init(|| client))
+}
+
+pub(super) fn no_redirect_client() -> Result<&'static reqwest::Client> {
+    if let Some(client) = NO_REDIRECT_CLIENT.get() {
+        return Ok(client);
+    }
+    crate::init_tls();
+    let client = reqwest::Client::builder()
+        .user_agent("vera")
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()
+        .context("failed to build model metadata HTTP client")?;
+    Ok(NO_REDIRECT_CLIENT.get_or_init(|| client))
+}
+
+pub(super) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let attempt = MODEL_DOWNLOAD_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = dest.with_extension(format!("part.{}.{}", std::process::id(), attempt));
+    let result: Result<()> = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        std::fs::rename(&temp_path, dest)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) fn sha256_finalize_hex(hasher: Sha256) -> String {
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 pub(super) fn sha256_hex(reader: impl Read) -> Result<String> {
     let mut hasher = Sha256::new();
@@ -194,11 +259,15 @@ pub(super) fn sha256_hex(reader: impl Read) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(sha256_finalize_hex(hasher))
+}
+
+pub(super) fn is_pinned_preset_external_data(
+    repo: &str,
+    revision: Option<&str>,
+    file: &str,
+) -> bool {
+    expected_model_sha256(repo, revision, file).is_some()
 }
 
 pub(super) fn verify_sha256(reader: impl Read, expected: &str, label: &str) -> Result<()> {
