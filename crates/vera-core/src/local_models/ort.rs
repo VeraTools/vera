@@ -644,10 +644,9 @@ async fn ensure_ort_library_for_ep_inner(
         if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
             return Ok(target_path);
         }
-        let _lock = if lock_held {
-            None
-        } else {
-            Some(acquire_ort_install_lock(&lib_dir).await?)
+        let _lock = match held_lock {
+            Some(lock) => lock,
+            None => std::sync::Arc::new(acquire_ort_install_lock(&lib_dir).await?),
         };
         if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
             return Ok(target_path);

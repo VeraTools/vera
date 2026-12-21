@@ -266,7 +266,7 @@ fn open_regular_file_at(
 
     #[cfg(windows)]
     let file = {
-        use std::os::windows::fs::MetadataExt;
+        use cap_std::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         let file = root_dir.open_with(relative_path, &opts)?;
         let meta = file.metadata()?;
