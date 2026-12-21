@@ -14,18 +14,18 @@ Use MCP only when:
 
 ## Start The Server
 
-Wrapper-based commands:
-
-```sh
-npx -y @vera-ai/cli mcp
-bunx @vera-ai/cli mcp
-uvx vera-ai mcp
-```
-
-If Vera is already installed on `PATH`:
+If Vera is installed on `PATH` (preferred — avoids keeping a Node.js wrapper process resident):
 
 ```sh
 vera mcp
+```
+
+Wrapper-based fallbacks when Vera is not yet installed on `PATH`:
+
+```sh
+uvx vera-ai mcp
+npx -y @vera-ai/cli mcp
+bunx @vera-ai/cli mcp
 ```
 
 The server exposes:
