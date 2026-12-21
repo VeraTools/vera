@@ -127,8 +127,8 @@ jobs:
       - name: Set MSVC CRT flags
         shell: bash
         run: |
-          echo "CFLAGS=/MD" >> "$GITHUB_ENV"
-          echo "CXXFLAGS=/MD" >> "$GITHUB_ENV"
+          echo "CFLAGS=-MD" >> "$GITHUB_ENV"
+          echo "CXXFLAGS=-MD" >> "$GITHUB_ENV"
 
       # Skip sccache here: wrapping rustc expands Cargo's @response_file onto the
       # command line and hits Windows' 32 KB CreateProcessW limit (os error 206)
