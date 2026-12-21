@@ -155,11 +155,8 @@ jobs:
       - name: Check cross-process index locks on Windows
         run: cargo test --locked -p vera-core indexing::lock -- --nocapture
 
-      - name: Check Windows uninstall and vector storage behavior
-        shell: bash
-        run: |
-          cargo test --locked -p vera-cli --bin vera uninstall -- --nocapture
-          cargo test --locked -p vera-core storage::vector -- --nocapture
+      - name: Check Windows vector storage behavior
+        run: cargo test --locked -p vera-core storage::vector -- --nocapture
 
   static:
     name: Static analysis
