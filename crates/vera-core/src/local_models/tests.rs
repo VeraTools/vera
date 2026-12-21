@@ -326,7 +326,9 @@ fn detect_cuda_major_from_cuda_path_env_vars_ignores_unrelated_values() {
 fn detect_cuda_major_from_cuda_path_env_vars_prefers_versioned_cuda_vars() {
     let vars = [
         ("SHLVL", "1"),
+        ("CUDA_PATH_V11_8", "/opt/cuda-11.8"),
         ("CUDA_PATH_V13_2", "/opt/cuda"),
+        ("CUDA_PATH_V12_6", "/opt/cuda-12.6"),
         ("TERM_PROGRAM_VERSION", "3.5.1"),
     ];
     assert_eq!(detect_cuda_major_from_cuda_path_env_vars(vars), Some(13));
@@ -813,6 +815,73 @@ async fn cached_digest_mismatch_forces_redownload() {
             .unwrap()
             .starts_with("GET /org/model/resolve/")
     );
+}
+
+#[tokio::test]
+async fn corrupt_sha256_sidecar_recovers_by_redownloading() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let home = temp_dir.path().join(".vera");
+    let revision = "d59c919d0159aea2c19ed7d04288fcdd048d0f9c";
+    let target = home
+        .join("models")
+        .join("org")
+        .join("model")
+        .join("revisions")
+        .join(revision)
+        .join("model.bin");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"stale").unwrap();
+    std::fs::write(target.with_file_name("model.bin.sha256"), "").unwrap();
+
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(err) => panic!("failed to bind test listener: {err}"),
+    };
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut request = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut request);
+                    let response =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\x08\x01";
+                    let _ = stream.write_all(response);
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for corrupt-sidecar redownload request"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("test listener accept failed: {err}"),
+            }
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let result = ensure_model_file_impl_with_revision(
+        "org/model",
+        "model.bin",
+        LocalModelAssetKind::Other,
+        &base_url,
+        Some(&home),
+        Some(revision),
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+
+    assert_eq!(result, target);
+    assert_eq!(std::fs::read(&target).unwrap(), [0x08, 0x01]);
 }
 
 #[tokio::test]

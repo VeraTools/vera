@@ -3,12 +3,13 @@
 
 use crate::config::OnnxExecutionProvider;
 use anyhow::{Context, Result};
-use reqwest::Client;
+use futures::StreamExt;
 use std::fs::File;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Read, Seek, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 
 use super::cuda::*;
 use super::*;
@@ -20,44 +21,48 @@ use super::*;
 ///
 /// Safe to call multiple times with the same path. A different path after
 /// initialization is rejected because `ort` can load only one global runtime.
+/// Failed initialization attempts are not permanently cached, so callers can
+/// fall back (for example, from a GPU runtime to CPU) within the same process.
 pub fn ensure_ort_runtime(lib_path: Option<&std::path::Path>) -> Result<()> {
     let requested = lib_path
         .map(|path| path.display().to_string())
         .unwrap_or_else(ort_lib_filename);
     if let Some(initialized) = ORT_INIT_LIBRARY_PATH.get() {
         validate_ort_library_path(Some(initialized), &requested)?;
+        if ORT_ENV.get().is_some() {
+            return Ok(());
+        }
     }
 
-    let result = ORT_INIT_RESULT.get_or_init(|| match ::ort::init_from(&requested) {
-        Ok(builder) => {
-            let environment = builder.build().map_err(|error| error.to_string())?;
-            let _ = ORT_INIT_LIBRARY_PATH.set(requested.clone());
-            Ok(environment)
-        }
-        Err(e) => Err(format!(
-            "ONNX Runtime shared library not found.\n\
-                 Run `vera setup` to auto-download it, or use API mode instead.\n\
-                 Original error: {e}"
-        )),
-    });
+    let _guard = ORT_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if let Some(initialized) = ORT_INIT_LIBRARY_PATH.get() {
         validate_ort_library_path(Some(initialized), &requested)?;
+        if ORT_ENV.get().is_some() {
+            return Ok(());
+        }
     }
 
-    match result {
-        Ok(_) => Ok(()),
-        Err(msg) => anyhow::bail!("{msg}"),
-    }
+    let builder = ::ort::init_from(&requested).map_err(|e| {
+        anyhow::anyhow!(
+            "ONNX Runtime shared library not found.\n\
+             Run `vera setup` to auto-download it, or use API mode instead.\n\
+             Original error: {e}"
+        )
+    })?;
+    let environment = builder.build().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _ = ORT_ENV.set(environment);
+    let _ = ORT_INIT_LIBRARY_PATH.set(requested);
+    Ok(())
 }
 
 /// Return the shared environment created by `ensure_ort_runtime`.
 pub(crate) fn ort_environment() -> Result<&'static ::ort::environment::Environment> {
-    ORT_INIT_RESULT
+    ORT_ENV
         .get()
-        .context("ONNX Runtime has not been initialized")?
-        .as_ref()
-        .map_err(|message| anyhow::anyhow!("{message}"))
+        .context("ONNX Runtime has not been initialized")
 }
 
 fn validate_ort_library_path(initialized: Option<&str>, requested: &str) -> Result<()> {
@@ -73,9 +78,7 @@ static ORT_INIT_LIBRARY_PATH: OnceLock<String> = OnceLock::new();
 
 /// Return whether ONNX Runtime has already been initialized successfully.
 pub(crate) fn ort_runtime_initialized() -> bool {
-    ORT_INIT_RESULT
-        .get()
-        .is_some_and(std::result::Result::is_ok)
+    ORT_ENV.get().is_some()
 }
 
 #[cfg(test)]
@@ -106,7 +109,6 @@ mod tests {
         assert!(message.contains("libonnxruntime-cuda.so"));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn extracts_only_wheel_shared_libraries() {
         use std::io::Write;
@@ -163,6 +165,8 @@ pub(super) async fn try_pip_install_ort(
 ) -> Result<()> {
     let pkg = pip_package_for_ep(ep).context("not a pip-based EP")?;
     let vera_home = vera_home_dir()?;
+    fs::create_dir_all(&vera_home).await?;
+    let _venv_lock = acquire_lock_file(&vera_home.join(".venv.install.lock")).await?;
     let venv_dir = vera_home.join("venv");
 
     // Find python3
@@ -236,7 +240,7 @@ pub(super) async fn try_pip_install_ort(
 pub(super) async fn try_wheel_download_ort(
     ep: OnnxExecutionProvider,
     lib_dir: &std::path::Path,
-) -> Result<()> {
+) -> Result<String> {
     let pkg = pip_package_for_ep(ep).context("not a pip-based EP")?;
     if !cfg!(target_arch = "x86_64") {
         anyhow::bail!(
@@ -247,83 +251,105 @@ pub(super) async fn try_wheel_download_ort(
 
     eprintln!("Trying direct wheel download from PyPI...");
 
-    crate::init_tls();
-    let client = Client::new();
+    let client = download_client()?;
 
     // Query PyPI JSON API for the latest version's wheel URLs
     let api_url = format!("https://pypi.org/pypi/{pkg}/json");
     let resp = client
         .get(&api_url)
-        .header("User-Agent", "vera")
         .send()
         .await?
         .error_for_status()
         .context("failed to query PyPI")?;
     let body: serde_json::Value = resp.json().await?;
 
-    // Find a manylinux x86_64 wheel
+    // Find a manylinux x86_64 wheel with a valid SHA-256 digest
     let urls = body["urls"]
         .as_array()
         .context("unexpected PyPI response format")?;
-    let wheel_url = urls
+    let (wheel_url, expected_sha256) = urls
         .iter()
         .filter_map(|entry| {
             let filename = entry["filename"].as_str()?;
-            if filename.contains("linux") && filename.contains("x86_64") {
-                entry["url"].as_str().map(|u| u.to_string())
+            if !(filename.contains("linux") && filename.contains("x86_64")) {
+                return None;
+            }
+            let url = entry["url"].as_str()?;
+            let digest = entry["digests"]["sha256"].as_str()?;
+            if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some((url.to_string(), digest.to_ascii_lowercase()))
             } else {
                 None
             }
         })
         .next()
-        .context("no compatible Linux x86_64 wheel found on PyPI")?;
+        .context("no compatible Linux x86_64 wheel with SHA-256 digest found on PyPI")?;
 
     let version = body["info"]["version"].as_str().unwrap_or("unknown");
     eprintln!("  Downloading {pypi_name} v{version} wheel...");
     eprintln!("  {wheel_url}");
 
-    let res = client
-        .get(&wheel_url)
-        .header("User-Agent", "vera")
-        .send()
-        .await?
-        .error_for_status()?;
-    let bytes = res.bytes().await?;
+    let (temp_file, actual_sha256) =
+        download_to_temp_file_with_sha256(client, &wheel_url, lib_dir, "PyPI wheel").await?;
+    if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+        let _ = fs::remove_file(&temp_file).await;
+        anyhow::bail!(
+            "PyPI wheel SHA-256 mismatch for {pkg}: expected {expected_sha256}, got {actual_sha256}"
+        );
+    }
 
     // Wheels are zip files; extract .so files from onnxruntime/capi/
     let lib_dir_owned = lib_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || extract_wheel_libs(&bytes, &lib_dir_owned)).await??;
+    let temp_for_extract = temp_file.clone();
+    let extract_result = tokio::task::spawn_blocking(move || {
+        let file = File::open(&temp_for_extract)?;
+        extract_wheel_libs_reader(file, &lib_dir_owned)
+    })
+    .await?;
+    let _ = fs::remove_file(&temp_file).await;
+    extract_result?;
 
-    Ok(())
+    Ok(actual_sha256)
+}
+
+/// Validate a zip entry's enclosed path and extract its single normal filename component.
+fn safe_zip_entry_path(entry: &zip::read::ZipFile<'_, impl Read>) -> Option<(PathBuf, String)> {
+    if !entry.is_file() || entry.is_symlink() {
+        return None;
+    }
+    let enclosed = entry.enclosed_name()?;
+    let file_name = enclosed.file_name()?.to_str()?.to_string();
+    let mut components = Path::new(&file_name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) if !file_name.contains('\\') => {
+            Some((enclosed, file_name))
+        }
+        _ => None,
+    }
 }
 
 /// Extract all shared libraries from `onnxruntime/capi/` inside a wheel (zip).
-#[cfg(target_os = "linux")]
-pub(super) fn extract_wheel_libs(data: &[u8], dest_dir: &std::path::Path) -> Result<()> {
-    let cursor = std::io::Cursor::new(data);
-    let mut archive = zip::ZipArchive::new(cursor)?;
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn extract_wheel_libs_reader<R: Read + Seek>(
+    reader: R,
+    dest_dir: &std::path::Path,
+) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(reader)?;
     let mut extracted = 0usize;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let path = entry.name()?.to_string();
-        if !path.starts_with("onnxruntime/capi/") {
+        let Some((enclosed, filename)) = safe_zip_entry_path(&entry) else {
+            continue;
+        };
+        let normalized = enclosed.to_string_lossy().replace('\\', "/");
+        if !normalized.starts_with("onnxruntime/capi/") || !filename.contains(".so") {
             continue;
         }
-        let filename = path.rsplit('/').next().unwrap_or("");
-        if !filename.contains(".so") {
-            continue;
-        }
-        let local_name = strip_so_version(filename);
+        let local_name = strip_so_version(&filename);
         let dest = dest_dir.join(&local_name);
-        let mut out = std::fs::File::create(&dest)?;
-        std::io::copy(&mut entry, &mut out)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
-        }
-        create_versioned_symlink(dest_dir, filename, &local_name);
+        write_lib_file(&mut entry, &dest)?;
+        create_versioned_symlink(dest_dir, &filename, &local_name);
         extracted += 1;
     }
 
@@ -332,6 +358,11 @@ pub(super) fn extract_wheel_libs(data: &[u8], dest_dir: &std::path::Path) -> Res
     }
     eprintln!("  Extracted {extracted} libraries from wheel");
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn extract_wheel_libs(data: &[u8], dest_dir: &std::path::Path) -> Result<()> {
+    extract_wheel_libs_reader(std::io::Cursor::new(data), dest_dir)
 }
 
 /// Find a working python3 binary.
@@ -368,36 +399,148 @@ pub(super) fn find_site_packages(venv_dir: &std::path::Path) -> Result<PathBuf> 
     anyhow::bail!("site-packages not found in venv")
 }
 
-/// Copy all .so files from a directory to the target lib directory.
+/// Copy all regular .so files from a directory to the target lib directory atomically.
 #[cfg(target_os = "linux")]
 pub(super) async fn copy_so_files_from_dir(
     src_dir: &std::path::Path,
     dest_dir: &std::path::Path,
 ) -> Result<()> {
-    let mut extracted = 0usize;
-    let mut entries = fs::read_dir(src_dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
-        if !filename.contains(".so") {
-            continue;
+    let src = src_dir.to_path_buf();
+    let dst = dest_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut extracted = 0usize;
+        for entry in std::fs::read_dir(&src)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+            if !filename.contains(".so") {
+                continue;
+            }
+            let local_name = strip_so_version(filename);
+            let dest = dst.join(&local_name);
+            let mut input = File::open(&path)?;
+            write_lib_file(&mut input, &dest)?;
+            create_versioned_symlink(&dst, filename, &local_name);
+            extracted += 1;
         }
-        let local_name = strip_so_version(filename);
-        let dest = dest_dir.join(&local_name);
-        fs::copy(&path, &dest).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).await?;
+        if extracted == 0 {
+            anyhow::bail!("no .so files found in {}", src.display());
         }
-        create_versioned_symlink(dest_dir, filename, &local_name);
-        extracted += 1;
+        eprintln!("  Copied {extracted} libraries from pip package");
+        Ok(())
+    })
+    .await?
+}
+
+async fn download_to_temp_file_with_sha256(
+    client: &reqwest::Client,
+    url: &str,
+    dir: &Path,
+    label: &str,
+) -> Result<(PathBuf, String)> {
+    let res = client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(|| {
+            format!(
+                "Could not download {label}. To use a trusted local ONNX Runtime, set ORT_DYLIB_PATH to the library file (see docs/manual-install.md)."
+            )
+        })?;
+    let attempt = MODEL_DOWNLOAD_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = dir.join(format!(
+        ".ort-download.{}.{}.tmp",
+        std::process::id(),
+        attempt
+    ));
+    let mut temp_created = false;
+    let stream_result: Result<String> = async {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .await?;
+        temp_created = true;
+        let mut hasher = Sha256::new();
+        let mut stream = res.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.with_context(|| format!("failed while streaming {label}"))?;
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(sha256_finalize_hex(hasher))
     }
-    if extracted == 0 {
-        anyhow::bail!("no .so files found in {}", src_dir.display());
+    .await;
+    match stream_result {
+        Ok(digest) => Ok((temp_path, digest)),
+        Err(error) => {
+            if temp_created {
+                let _ = fs::remove_file(&temp_path).await;
+            }
+            Err(error)
+        }
     }
-    eprintln!("  Copied {extracted} libraries from pip package");
-    Ok(())
+}
+
+async fn acquire_lock_file(lock_path: &Path) -> Result<File> {
+    let lock_path = lock_path.to_path_buf();
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    tokio::task::spawn_blocking(move || -> Result<File> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open ORT install lock {}", lock_path.display()))?;
+        file.lock()
+            .with_context(|| format!("failed to lock {}", lock_path.display()))?;
+        Ok(file)
+    })
+    .await?
+}
+
+fn ort_install_lock_path(lib_dir: &Path) -> PathBuf {
+    let dir_name = lib_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ort");
+    match lib_dir.parent() {
+        Some(parent) => parent.join(format!(".{dir_name}.install.lock")),
+        None => lib_dir.join(".ort-install.lock"),
+    }
+}
+
+async fn acquire_ort_install_lock(lib_dir: &Path) -> Result<File> {
+    acquire_lock_file(&ort_install_lock_path(lib_dir)).await
+}
+
+async fn write_ort_marker(
+    marker_path: &Path,
+    target_path: &Path,
+    archive_digest: Option<&str>,
+) -> Result<()> {
+    let marker = marker_path.to_path_buf();
+    let target = target_path.to_path_buf();
+    let archive = archive_digest.map(str::to_string);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let library_digest = sha256_hex(File::open(&target)?)?;
+        let payload = match archive {
+            Some(expected) => format!("archive={expected}\nlibrary={library_digest}\n"),
+            None => format!("library={library_digest}\n"),
+        };
+        write_file_atomic(&marker, payload.as_bytes())
+    })
+    .await?
 }
 
 /// Ensure the ONNX Runtime shared library is available locally.
@@ -416,7 +559,9 @@ pub async fn ensure_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Path
     }
 
     let detected_cuda_major = match ep {
-        OnnxExecutionProvider::Cuda => detected_cuda_major_for_ep(ep),
+        OnnxExecutionProvider::Cuda => {
+            tokio::task::spawn_blocking(move || detected_cuda_major_for_ep(ep)).await?
+        }
         _ => None,
     };
 
@@ -426,6 +571,14 @@ pub async fn ensure_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Path
 pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
     ep: OnnxExecutionProvider,
     detected_cuda_major: Option<u32>,
+) -> Result<PathBuf> {
+    ensure_ort_library_for_ep_inner(ep, detected_cuda_major, false).await
+}
+
+async fn ensure_ort_library_for_ep_inner(
+    ep: OnnxExecutionProvider,
+    detected_cuda_major: Option<u32>,
+    lock_held: bool,
 ) -> Result<PathBuf> {
     let target_path = ort_library_path_for_ep_with_cuda_major(ep, detected_cuda_major)?;
     if ort_dylib_path_from_env().is_some() {
@@ -437,11 +590,20 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
         .context("failed to determine ONNX Runtime directory")?
         .to_path_buf();
     fs::create_dir_all(&lib_dir).await?;
+    let marker_path = ort_digest_marker_path(&target_path);
 
     // OpenVINO and ROCm: pip-based install with fallback chain
     #[cfg(target_os = "linux")]
     if pip_package_for_ep(ep).is_some() {
-        if target_path.exists() {
+        if target_path.exists() && marker_library_matches(&marker_path, &target_path).await {
+            return Ok(target_path);
+        }
+        let _lock = if lock_held {
+            None
+        } else {
+            Some(acquire_ort_install_lock(&lib_dir).await?)
+        };
+        if target_path.exists() && marker_library_matches(&marker_path, &target_path).await {
             return Ok(target_path);
         }
         return ensure_ort_via_pip_chain(ep, &lib_dir, &target_path).await;
@@ -450,10 +612,22 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
     // DirectML: distributed via NuGet, not GitHub release archives.
     #[cfg(target_os = "windows")]
     if matches!(ep, OnnxExecutionProvider::DirectMl) {
-        if target_path.exists() {
+        let package_name = format!("microsoft.ml.onnxruntime.directml.{ORT_VERSION}.nupkg");
+        let expected = expected_ort_archive_sha256(&package_name).with_context(|| {
+            format!("no pinned checksum for DirectML NuGet package {package_name}")
+        })?;
+        if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
             return Ok(target_path);
         }
-        return ensure_ort_via_nuget_directml(&lib_dir, &target_path).await;
+        let _lock = if lock_held {
+            None
+        } else {
+            Some(acquire_ort_install_lock(&lib_dir).await?)
+        };
+        if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
+            return Ok(target_path);
+        }
+        return ensure_ort_via_nuget_directml(&lib_dir, &target_path, expected).await;
     }
 
     // Standard path: download from GitHub releases
@@ -461,10 +635,18 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
         ort_platform_info_with_cuda_major(ep, detected_cuda_major)?;
     let is_gpu = ep != OnnxExecutionProvider::Cpu;
     let archive_filename = format!("{archive_name}.{ext}");
-    let marker_path = ort_digest_marker_path(&target_path);
     let expected = expected_ort_archive_sha256(&archive_filename).with_context(|| {
         format!("no pinned checksum for ONNX Runtime archive {archive_filename}")
     })?;
+    if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
+        return Ok(target_path);
+    }
+
+    let _lock = if lock_held {
+        None
+    } else {
+        Some(acquire_ort_install_lock(&lib_dir).await?)
+    };
     if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
         return Ok(target_path);
     }
@@ -476,62 +658,51 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
     eprintln!("Downloading ONNX Runtime v{ort_version} ({ep})...");
     eprintln!("  {url}");
 
-    crate::init_tls();
-    let client = Client::new();
-    let download = client
-        .get(&url)
-        .header("User-Agent", "vera")
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status);
-    let failure = |e: reqwest::Error| {
-        anyhow::anyhow!(
-            "Could not download {archive_filename}: {e}. To use a trusted local ONNX Runtime, set ORT_DYLIB_PATH to the library file (see docs/manual-install.md)."
-        )
-    };
-    let bytes = download.map_err(failure)?.bytes().await.map_err(failure)?;
-    verify_sha256(
-        bytes.as_ref(),
-        expected,
-        &format!("ONNX Runtime archive {archive_name}"),
-    )?;
+    let client = download_client()?;
+    let (temp_archive, actual_sha256) =
+        download_to_temp_file_with_sha256(client, &url, &lib_dir, &archive_filename).await?;
+    if !actual_sha256.eq_ignore_ascii_case(expected) {
+        let _ = fs::remove_file(&temp_archive).await;
+        anyhow::bail!(
+            "ONNX Runtime archive {archive_name} SHA-256 mismatch: expected {expected}, got {actual_sha256}"
+        );
+    }
 
     let lib_dir_clone = lib_dir.clone();
     let lib_path_in_archive_clone = lib_path_in_archive.clone();
+    let archive_for_extract = temp_archive.clone();
 
     let extract_result = tokio::task::spawn_blocking(move || -> Result<()> {
         if ext == "tgz" {
             if is_gpu {
-                extract_tgz_all_libs(&bytes, &lib_dir_clone)
+                extract_tgz_all_libs_file(&archive_for_extract, &lib_dir_clone)
             } else {
-                extract_tgz_single(
-                    &bytes,
+                extract_tgz_single_file(
+                    &archive_for_extract,
                     &lib_path_in_archive_clone,
                     &lib_dir_clone.join(local_lib_name),
                 )
             }
         } else if is_gpu {
-            extract_zip_all_libs(&bytes, &archive_name, &lib_dir_clone)
+            let file = File::open(&archive_for_extract)?;
+            extract_zip_all_libs_reader(file, &lib_dir_clone)
         } else {
-            extract_zip(
-                &bytes,
+            let file = File::open(&archive_for_extract)?;
+            extract_zip_reader(
+                file,
                 &lib_path_in_archive_clone,
                 &lib_dir_clone.join(local_lib_name),
             )
         }
     })
     .await?;
+    let _ = fs::remove_file(&temp_archive).await;
 
     if let Err(e) = extract_result {
         return Err(e).context("Failed to extract ONNX Runtime from archive");
     }
 
-    let library_digest = sha256_hex(File::open(&target_path)?)?;
-    fs::write(
-        &marker_path,
-        format!("archive={expected}\nlibrary={library_digest}\n"),
-    )
-    .await?;
+    write_ort_marker(&marker_path, &target_path, Some(expected)).await?;
 
     eprintln!(
         "ONNX Runtime v{ort_version} installed to {}",
@@ -550,28 +721,56 @@ fn ort_digest_marker_path(path: &Path) -> PathBuf {
 }
 
 async fn marker_matches(path: &Path, target: &Path, expected: &str) -> bool {
-    match fs::read_to_string(path).await {
-        Ok(marker) => {
-            let mut archive = None;
-            let mut library = None;
-            for line in marker.lines() {
-                if let Some(value) = line.strip_prefix("archive=") {
-                    archive = Some(value);
-                } else if let Some(value) = line.strip_prefix("library=") {
-                    library = Some(value);
-                }
+    let marker_path = path.to_path_buf();
+    let target_path = target.to_path_buf();
+    let expected = expected.to_string();
+    tokio::task::spawn_blocking(move || {
+        let Ok(marker) = std::fs::read_to_string(&marker_path) else {
+            return false;
+        };
+        let mut archive = None;
+        let mut library = None;
+        for line in marker.lines() {
+            if let Some(value) = line.strip_prefix("archive=") {
+                archive = Some(value);
+            } else if let Some(value) = line.strip_prefix("library=") {
+                library = Some(value);
             }
-            let Some(library) = library else {
-                return false;
-            };
-            let library_matches = File::open(target)
-                .ok()
-                .and_then(|file| sha256_hex(file).ok())
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(library));
-            archive.is_some_and(|value| value.eq_ignore_ascii_case(expected)) && library_matches
         }
-        Err(_) => false,
-    }
+        let Some(library) = library else {
+            return false;
+        };
+        let library_matches = File::open(&target_path)
+            .ok()
+            .and_then(|file| sha256_hex(file).ok())
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(library));
+        archive.is_some_and(|value| value.eq_ignore_ascii_case(&expected)) && library_matches
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+async fn marker_library_matches(path: &Path, target: &Path) -> bool {
+    let marker_path = path.to_path_buf();
+    let target_path = target.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let Ok(marker) = std::fs::read_to_string(&marker_path) else {
+            return false;
+        };
+        let Some(library) = marker
+            .lines()
+            .find_map(|line| line.strip_prefix("library="))
+        else {
+            return false;
+        };
+        File::open(&target_path)
+            .ok()
+            .and_then(|file| sha256_hex(file).ok())
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(library))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Re-fetch the ONNX Runtime library for the selected execution provider.
@@ -585,6 +784,11 @@ pub async fn refresh_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Pat
 
     let detected_cuda_major = detected_cuda_major_for_ep(ep);
     let target_path = preferred_ort_library_path_for_ep_with_cuda_major(ep, detected_cuda_major)?;
+    let lib_dir = target_path
+        .parent()
+        .context("failed to determine ONNX Runtime directory")?
+        .to_path_buf();
+    let _lock = acquire_ort_install_lock(&lib_dir).await?;
     if ep == OnnxExecutionProvider::Cpu {
         if target_path.exists() {
             fs::remove_file(&target_path).await.with_context(|| {
@@ -594,18 +798,16 @@ pub async fn refresh_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Pat
                 )
             })?;
         }
-    } else if let Some(dir) = target_path.parent()
-        && dir.exists()
-    {
-        fs::remove_dir_all(dir).await.with_context(|| {
+    } else if lib_dir.exists() {
+        fs::remove_dir_all(&lib_dir).await.with_context(|| {
             format!(
                 "failed to remove stale ONNX Runtime directory {}",
-                dir.display()
+                lib_dir.display()
             )
         })?;
     }
 
-    ensure_ort_library_for_ep_with_cuda_major(ep, detected_cuda_major).await
+    ensure_ort_library_for_ep_inner(ep, detected_cuda_major, true).await
 }
 
 /// Download ONNX Runtime DirectML from NuGet.
@@ -617,6 +819,7 @@ pub async fn refresh_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Pat
 pub(super) async fn ensure_ort_via_nuget_directml(
     lib_dir: &std::path::Path,
     target_path: &std::path::Path,
+    expected_sha256: &str,
 ) -> Result<PathBuf> {
     let nuget_url = format!(
         "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/{ORT_VERSION}/microsoft.ml.onnxruntime.directml.{ORT_VERSION}.nupkg"
@@ -625,22 +828,29 @@ pub(super) async fn ensure_ort_via_nuget_directml(
     eprintln!("Downloading ONNX Runtime v{ORT_VERSION} (directml) from NuGet...");
     eprintln!("  {nuget_url}");
 
-    crate::init_tls();
-    let client = Client::new();
-    let res = client
-        .get(&nuget_url)
-        .header("User-Agent", "vera")
-        .send()
-        .await?
-        .error_for_status()
-        .context("failed to download DirectML NuGet package")?;
-    let bytes = res.bytes().await?;
+    let client = download_client()?;
+    let (temp_nupkg, actual_sha256) =
+        download_to_temp_file_with_sha256(client, &nuget_url, lib_dir, "DirectML NuGet package")
+            .await?;
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(&temp_nupkg).await;
+        anyhow::bail!(
+            "DirectML NuGet package SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+        );
+    }
 
     let lib_dir_owned = lib_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        extract_nuget_native_dlls(&bytes, "runtimes/win-x64/native/", &lib_dir_owned)
+    let temp_for_extract = temp_nupkg.clone();
+    let extract_result = tokio::task::spawn_blocking(move || {
+        let file = File::open(&temp_for_extract)?;
+        extract_nuget_native_dlls_reader(file, "runtimes/win-x64/native/", &lib_dir_owned)
     })
-    .await??;
+    .await?;
+    let _ = fs::remove_file(&temp_nupkg).await;
+    extract_result?;
+
+    let marker_path = ort_digest_marker_path(target_path);
+    write_ort_marker(&marker_path, target_path, Some(expected_sha256)).await?;
 
     eprintln!(
         "ONNX Runtime v{ORT_VERSION} (directml) installed to {}",
@@ -650,29 +860,37 @@ pub(super) async fn ensure_ort_via_nuget_directml(
 }
 
 /// Extract native DLLs from a NuGet package (zip) at the given prefix.
-#[cfg(target_os = "windows")]
-pub(super) fn extract_nuget_native_dlls(
-    data: &[u8],
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn extract_nuget_native_dlls_reader<R: Read + Seek>(
+    reader: R,
     prefix: &str,
     dest_dir: &std::path::Path,
 ) -> Result<()> {
-    let cursor = std::io::Cursor::new(data);
-    let mut archive = zip::ZipArchive::new(cursor)?;
+    let mut archive = zip::ZipArchive::new(reader)?;
     let mut extracted = 0usize;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let path = entry.name()?.to_string();
-        if !path.starts_with(prefix) {
+        let Some((enclosed, filename)) = safe_zip_entry_path(&entry) else {
+            continue;
+        };
+        let normalized = enclosed.to_string_lossy().replace('\\', "/");
+        if !normalized.starts_with(prefix) {
             continue;
         }
-        let filename = path.rsplit('/').next().unwrap_or("");
-        if !filename.ends_with(".dll") {
+        let Some(relative) = normalized.strip_prefix(prefix) else {
+            continue;
+        };
+        // Only direct children of `prefix` ending in .dll (no nested paths or traversal).
+        if relative != filename
+            || !Path::new(&filename)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
             continue;
         }
-        let dest = dest_dir.join(filename);
-        let mut out = std::fs::File::create(&dest)?;
-        std::io::copy(&mut entry, &mut out)?;
+        let dest = dest_dir.join(&filename);
+        write_lib_file(&mut entry, &dest)?;
         extracted += 1;
     }
 
@@ -683,6 +901,15 @@ pub(super) fn extract_nuget_native_dlls(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn extract_nuget_native_dlls(
+    data: &[u8],
+    prefix: &str,
+    dest_dir: &std::path::Path,
+) -> Result<()> {
+    extract_nuget_native_dlls_reader(std::io::Cursor::new(data), prefix, dest_dir)
+}
+
 /// Pip-based fallback chain for OpenVINO and ROCm.
 #[cfg(target_os = "linux")]
 pub(super) async fn ensure_ort_via_pip_chain(
@@ -691,10 +918,12 @@ pub(super) async fn ensure_ort_via_pip_chain(
     target_path: &std::path::Path,
 ) -> Result<PathBuf> {
     let pkg = pip_package_for_ep(ep).unwrap();
+    let marker_path = ort_digest_marker_path(target_path);
 
     // Option 1: pip install into managed venv
     match try_pip_install_ort(ep, lib_dir).await {
         Ok(()) => {
+            write_ort_marker(&marker_path, target_path, None).await?;
             eprintln!(
                 "ONNX Runtime ({ep}) installed via pip to {}",
                 lib_dir.display()
@@ -709,7 +938,8 @@ pub(super) async fn ensure_ort_via_pip_chain(
 
     // Option 2: download wheel directly from PyPI
     match try_wheel_download_ort(ep, lib_dir).await {
-        Ok(()) => {
+        Ok(wheel_sha256) => {
+            write_ort_marker(&marker_path, target_path, Some(&wheel_sha256)).await?;
             eprintln!(
                 "ONNX Runtime ({ep}) installed via wheel to {}",
                 lib_dir.display()
@@ -1015,7 +1245,10 @@ pub(super) fn inspect_shared_library_deps_impl(
                 .unwrap_or("unknown");
             for line in text.lines() {
                 let dep = line.trim();
-                if dep.ends_with(".dll") && !dep.contains(' ') {
+                let is_dll = Path::new(dep)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+                if is_dll && !dep.contains(' ') {
                     // Check if the DLL can be found by the loader: same dir or system PATH.
                     let in_same_dir = inspected
                         .parent()
@@ -1066,9 +1299,13 @@ pub(super) fn inspect_shared_library_deps_impl(
 #[cfg(target_os = "windows")]
 pub(super) fn which_dll(name: &str) -> Option<std::path::PathBuf> {
     let path_var = std::env::var("PATH").unwrap_or_default();
-    for dir in path_var.split(';') {
+    for raw_dir in path_var.split(';') {
+        let dir = raw_dir.trim().trim_matches('"');
+        if dir.is_empty() {
+            continue;
+        }
         let candidate = std::path::Path::new(dir).join(name);
-        if candidate.exists() {
+        if candidate.is_file() {
             return Some(candidate);
         }
     }
@@ -1228,10 +1465,10 @@ pub(super) fn resolve_macos_rpath(rpath: &str, inspected: &std::path::Path) -> P
 
     if rpath == "@executable_path" || rpath.starts_with("@executable_path/") {
         let rest = rpath.strip_prefix("@executable_path/").unwrap_or("");
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                return parent.join(rest);
-            }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            return parent.join(rest);
         }
     }
 
@@ -1275,19 +1512,40 @@ pub(super) fn platform_ort_lib_name() -> &'static str {
     }
 }
 
-/// Extract a single shared library from a tgz archive (CPU builds).
+/// Extract a single shared library from a tgz archive file (CPU builds).
+pub(super) fn extract_tgz_single_file(
+    archive_path: &Path,
+    entry_path: &str,
+    dest: &std::path::Path,
+) -> Result<()> {
+    let open = || -> Result<BufReader<File>> { Ok(BufReader::new(File::open(archive_path)?)) };
+    extract_tgz_single_with_opener(open, entry_path, dest)
+}
+
+#[cfg(test)]
 pub(super) fn extract_tgz_single(
     data: &[u8],
     entry_path: &str,
     dest: &std::path::Path,
 ) -> Result<()> {
+    extract_tgz_single_with_opener(|| Ok(std::io::Cursor::new(data)), entry_path, dest)
+}
+
+fn extract_tgz_single_with_opener<R: Read>(
+    open: impl Fn() -> Result<R>,
+    entry_path: &str,
+    dest: &std::path::Path,
+) -> Result<()> {
     use flate2::read::GzDecoder;
 
-    let decoder = GzDecoder::new(data);
+    let decoder = GzDecoder::new(open()?);
     let mut archive = tar::Archive::new(decoder);
 
     for entry in archive.entries()? {
         let mut entry = entry?;
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
         let path = entry.path()?;
         if path.to_string_lossy() == entry_path {
             write_lib_file(&mut entry, dest)?;
@@ -1296,12 +1554,15 @@ pub(super) fn extract_tgz_single(
     }
 
     // Suffix fallback (archive structure may vary)
-    let decoder2 = GzDecoder::new(data);
+    let decoder2 = GzDecoder::new(open()?);
     let mut archive2 = tar::Archive::new(decoder2);
     let suffix = entry_path.rsplit('/').next().unwrap_or(entry_path);
 
     for entry in archive2.entries()? {
         let mut entry = entry?;
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
         let path = entry.path()?;
         let path_str = path.to_string_lossy();
         if path_str.ends_with(suffix) && path_str.contains("/lib/") {
@@ -1313,11 +1574,18 @@ pub(super) fn extract_tgz_single(
     anyhow::bail!("Could not find {entry_path} in ORT archive")
 }
 
-/// Extract all shared libraries from a tgz archive (GPU builds need provider libs).
-pub(super) fn extract_tgz_all_libs(data: &[u8], dest_dir: &std::path::Path) -> Result<()> {
+/// Extract all shared libraries from a tgz archive file (GPU builds need provider libs).
+pub(super) fn extract_tgz_all_libs_file(
+    archive_path: &Path,
+    dest_dir: &std::path::Path,
+) -> Result<()> {
+    extract_tgz_all_libs_reader(BufReader::new(File::open(archive_path)?), dest_dir)
+}
+
+fn extract_tgz_all_libs_reader<R: Read>(reader: R, dest_dir: &std::path::Path) -> Result<()> {
     use flate2::read::GzDecoder;
 
-    let decoder = GzDecoder::new(data);
+    let decoder = GzDecoder::new(reader);
     let mut archive = tar::Archive::new(decoder);
     let mut extracted = 0usize;
 
@@ -1414,11 +1682,7 @@ pub(super) fn write_lib_file(
             std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))?;
         }
 
-        #[cfg(windows)]
-        if dest.exists() {
-            std::fs::remove_file(dest)?;
-        }
-        std::fs::rename(&temp_path, dest)?;
+        rename_replace_file(&temp_path, dest)?;
         Ok(())
     })();
 
@@ -1429,134 +1693,96 @@ pub(super) fn write_lib_file(
     Ok(())
 }
 
-pub(super) fn extract_zip(data: &[u8], entry_path: &str, dest: &std::path::Path) -> Result<()> {
-    // Windows .zip extraction using tar crate's zip support is not available,
-    // so we use a minimal zip reader via the `zip` crate. Since we only compile
-    // this path on Windows and want to avoid an extra dependency, we fall back
-    // to extracting via the system `tar` command or manual parsing.
-    //
-    // For simplicity, use the zip crate. But since it's not added as a dep,
-    // we'll use a raw approach: download the tgz variant if available, or
-    // shell out to PowerShell on Windows.
-    #[cfg(target_os = "windows")]
-    {
-        let temp_zip = dest.with_extension("zip");
-        std::fs::write(&temp_zip, data)?;
-        let output = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
-                     $zip = [System.IO.Compression.ZipFile]::OpenRead('{}'); \
-                     $entry = $zip.Entries | Where-Object {{ $_.FullName -eq '{}' }}; \
-                     if ($entry) {{ \
-                         $stream = $entry.Open(); \
-                         $file = [System.IO.File]::Create('{}'); \
-                         $stream.CopyTo($file); \
-                         $file.Close(); $stream.Close(); \
-                     }}; $zip.Dispose()",
-                    temp_zip.display(),
-                    entry_path.replace('/', "\\"),
-                    dest.display()
-                ),
-            ])
-            .output()?;
-        let _ = std::fs::remove_file(&temp_zip);
-        if !output.status.success() {
-            anyhow::bail!(
-                "Failed to extract ORT zip: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+/// Extract a single library entry from a ZIP archive using `zip::ZipArchive`
+/// with path-containment validation and atomic writes.
+pub(super) fn extract_zip_reader<R: Read + Seek>(
+    reader: R,
+    entry_path: &str,
+    dest: &std::path::Path,
+) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(reader)?;
+    let expected = entry_path.replace('\\', "/");
+    let suffix = expected.rsplit('/').next().unwrap_or(&expected);
+
+    let mut fallback_index = None;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some((enclosed, filename)) = safe_zip_entry_path(&entry) else {
+            continue;
+        };
+        let normalized = enclosed.to_string_lossy().replace('\\', "/");
+        if normalized == expected {
+            write_lib_file(&mut entry, dest)?;
+            return Ok(());
         }
-        if !dest.exists() {
-            // Try with forward slashes
-            let temp_zip2 = dest.with_extension("zip2");
-            std::fs::write(&temp_zip2, data)?;
-            let output2 = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!(
-                        "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
-                         $zip = [System.IO.Compression.ZipFile]::OpenRead('{}'); \
-                         $entry = $zip.Entries | Where-Object {{ $_.FullName -eq '{}' }}; \
-                         if ($entry) {{ \
-                             $stream = $entry.Open(); \
-                             $file = [System.IO.File]::Create('{}'); \
-                             $stream.CopyTo($file); \
-                             $file.Close(); $stream.Close(); \
-                         }}; $zip.Dispose()",
-                        temp_zip2.display(),
-                        entry_path,
-                        dest.display()
-                    ),
-                ])
-                .output()?;
-            let _ = std::fs::remove_file(&temp_zip2);
-            if !output2.status.success() || !dest.exists() {
-                anyhow::bail!("Could not find {entry_path} in ORT zip archive");
-            }
+        if fallback_index.is_none()
+            && filename == suffix
+            && normalized.contains("/lib/")
+            && entry.size() > 0
+        {
+            fallback_index = Some(i);
         }
-        Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (data, entry_path, dest);
-        anyhow::bail!("ZIP extraction not expected on this platform")
+
+    if let Some(i) = fallback_index {
+        let mut entry = archive.by_index(i)?;
+        write_lib_file(&mut entry, dest)?;
+        return Ok(());
     }
+
+    anyhow::bail!("Could not find {entry_path} in ORT zip archive")
 }
 
-/// Extract all DLL files from a zip archive's lib/ directory (GPU builds need provider libs).
+/// Extract all DLL files from any `lib/` subdirectory inside a ZIP archive using
+/// `zip::ZipArchive` with path-containment validation and atomic writes.
+pub(super) fn extract_zip_all_libs_reader<R: Read + Seek>(
+    reader: R,
+    dest_dir: &std::path::Path,
+) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(reader)?;
+    let mut extracted = 0usize;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.size() == 0 {
+            continue;
+        }
+        let Some((enclosed, filename)) = safe_zip_entry_path(&entry) else {
+            continue;
+        };
+        let normalized = enclosed.to_string_lossy().replace('\\', "/");
+        let in_lib_dir = normalized
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| parent.ends_with("/lib") || parent == "lib");
+        let is_dll = Path::new(&filename)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+        if !in_lib_dir || !is_dll {
+            continue;
+        }
+        let dest = dest_dir.join(&filename);
+        write_lib_file(&mut entry, &dest)?;
+        extracted += 1;
+    }
+
+    if extracted == 0 {
+        anyhow::bail!("No DLLs found in ORT zip archive");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn extract_zip(data: &[u8], entry_path: &str, dest: &std::path::Path) -> Result<()> {
+    extract_zip_reader(std::io::Cursor::new(data), entry_path, dest)
+}
+
+#[cfg(test)]
 pub(super) fn extract_zip_all_libs(
     data: &[u8],
     _archive_name: &str,
     dest_dir: &std::path::Path,
 ) -> Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        let temp_zip = dest_dir.join("_ort_download.zip");
-        std::fs::write(&temp_zip, data)?;
-        // Extract all .dll files from any lib/ subdirectory inside the archive.
-        // We match loosely because the CUDA 13 archive filename contains `_cuda13`
-        // but the internal directory does not.
-        let script = format!(
-            "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
-             $zip = [System.IO.Compression.ZipFile]::OpenRead('{zip}'); \
-             $count = 0; \
-             foreach ($entry in $zip.Entries) {{ \
-                 if ($entry.FullName -match '/lib/[^/]+\\.dll$' -and $entry.Length -gt 0) {{ \
-                     $name = $entry.Name; \
-                     $dest = Join-Path '{dest}' $name; \
-                     $stream = $entry.Open(); \
-                     $file = [System.IO.File]::Create($dest); \
-                     $stream.CopyTo($file); \
-                     $file.Close(); $stream.Close(); \
-                     $count++; \
-                 }} \
-             }}; \
-             $zip.Dispose(); \
-             if ($count -eq 0) {{ exit 1 }}",
-            zip = temp_zip.display(),
-            dest = dest_dir.display(),
-        );
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .output()?;
-        let _ = std::fs::remove_file(&temp_zip);
-        if !output.status.success() {
-            anyhow::bail!(
-                "Failed to extract DLLs from ORT zip: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (data, _archive_name, dest_dir);
-        anyhow::bail!("ZIP extraction not expected on this platform")
-    }
+    extract_zip_all_libs_reader(std::io::Cursor::new(data), dest_dir)
 }
 
 /// Wrap an ort error with a user-friendly message suggesting alternatives.
@@ -1625,5 +1851,171 @@ mod finding_tests {
         assert!(result.is_err());
         assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
         assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn zip_extractors_handle_quotes_and_reject_zip_slip_and_symlinks() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "onnxruntime-win-x64-1.24.4/lib/onnxruntime.dll",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"real-dll").unwrap();
+        writer
+            .start_file(
+                "onnxruntime-win-x64-1.24.4/lib/onnxruntime_providers_cuda.DLL",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"cuda-dll").unwrap();
+        writer
+            .start_file(
+                "onnxruntime-win-x64-1.24.4/lib/../../escaped.dll",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"evil").unwrap();
+        writer
+            .add_symlink(
+                "onnxruntime-win-x64-1.24.4/lib/link.dll",
+                "/etc/passwd",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        // Include single quote in destination path (previously broke PowerShell extraction).
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest_dir = temp_dir.path().join("O'Connor").join("lib");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        extract_zip(
+            &bytes,
+            "onnxruntime-win-x64-1.24.4/lib/onnxruntime.dll",
+            &dest_dir.join("onnxruntime.dll"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dest_dir.join("onnxruntime.dll")).unwrap(),
+            b"real-dll"
+        );
+
+        let all_dir = temp_dir.path().join("O'Connor").join("all");
+        std::fs::create_dir_all(&all_dir).unwrap();
+        extract_zip_all_libs(&bytes, "onnxruntime-win-x64-1.24.4", &all_dir).unwrap();
+        assert_eq!(
+            std::fs::read(all_dir.join("onnxruntime.dll")).unwrap(),
+            b"real-dll"
+        );
+        assert_eq!(
+            std::fs::read(all_dir.join("onnxruntime_providers_cuda.DLL")).unwrap(),
+            b"cuda-dll"
+        );
+        assert!(!all_dir.join("link.dll").exists());
+        assert!(!temp_dir.path().join("escaped.dll").exists());
+    }
+
+    #[test]
+    fn nuget_extractor_rejects_windows_backslash_zip_slip_and_symlinks() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "runtimes/win-x64/native/onnxruntime.dll",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"dml-dll").unwrap();
+        writer
+            .start_file(
+                "runtimes/win-x64/native/..\\..\\evil.dll",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"evil").unwrap();
+        writer
+            .add_symlink(
+                "runtimes/win-x64/native/sym.dll",
+                "target.dll",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let nested = temp_dir.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        extract_nuget_native_dlls(&bytes, "runtimes/win-x64/native/", &nested).unwrap();
+        assert_eq!(
+            std::fs::read(nested.join("onnxruntime.dll")).unwrap(),
+            b"dml-dll"
+        );
+        assert!(!nested.join("sym.dll").exists());
+        assert!(!temp_dir.path().join("evil.dll").exists());
+    }
+
+    #[test]
+    fn wheel_extractor_ignores_symlink_entries_overwriting_real_so() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "onnxruntime/capi/libonnxruntime.so.1.24.4",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(b"real-so-bytes").unwrap();
+        writer
+            .add_symlink(
+                "onnxruntime/capi/libonnxruntime.so",
+                "libonnxruntime.so.1.24.4",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        extract_wheel_libs(&bytes, temp_dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read(temp_dir.path().join("libonnxruntime.so")).unwrap(),
+            b"real-so-bytes"
+        );
+    }
+
+    #[test]
+    fn tgz_single_ignores_symlink_entries() {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(gz);
+
+        let mut sym = tar::Header::new_gnu();
+        sym.set_entry_type(tar::EntryType::Symlink);
+        sym.set_size(0);
+        sym.set_cksum();
+        builder
+            .append_link(&mut sym, "ort/lib/libonnxruntime.so", "libonnxruntime.so.1")
+            .unwrap();
+
+        let payload = b"real-elf";
+        let mut reg = tar::Header::new_gnu();
+        reg.set_entry_type(tar::EntryType::Regular);
+        reg.set_size(payload.len() as u64);
+        reg.set_mode(0o755);
+        reg.set_cksum();
+        builder
+            .append_data(&mut reg, "ort/lib/libonnxruntime.so.1", &payload[..])
+            .unwrap();
+
+        let gz = builder.into_inner().unwrap();
+        let bytes = gz.finish().unwrap();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest = temp_dir.path().join("libonnxruntime.so");
+        extract_tgz_single(&bytes, "ort/lib/libonnxruntime.so.1", &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        // Requesting only the symlink path must fail instead of writing a 0-byte file.
+        let dest_sym = temp_dir.path().join("sym.so");
+        assert!(extract_tgz_single(&bytes, "ort/lib/libonnxruntime.so", &dest_sym).is_err());
     }
 }

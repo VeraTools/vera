@@ -3,7 +3,7 @@
 use crate::config::OnnxExecutionProvider;
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Response, StatusCode};
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -115,7 +115,10 @@ pub async fn ensure_local_embedding_assets(
                         revision.as_deref(),
                     )
                     .await?;
-                    ensure_external_data_shards(repo, path, revision.as_deref()).await?;
+                    if !is_pinned_preset_external_data(repo, revision.as_deref(), path) {
+                        ensure_external_data_shards(repo, path, &primary, revision.as_deref())
+                            .await?;
+                    }
                     Some(primary)
                 }
                 None => None,
@@ -470,23 +473,44 @@ pub(super) async fn ensure_model_file_impl_with_revision(
     let target_path = models_dir.join(file_path);
     let pinned_digest = expected_model_sha256(repo_id, revision.as_deref(), file_path);
     let sidecar_path = digest_sidecar_path(&target_path);
+    let mut sidecar_corrupt = false;
     let cached_digest = match pinned_digest {
         Some(expected) => Some(expected.to_string()),
-        None if sidecar_path.exists() => {
-            let digest = fs::read_to_string(&sidecar_path).await?.trim().to_string();
-            if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                anyhow::bail!(
-                    "invalid cached SHA-256 digest in {}",
-                    sidecar_path.display()
-                );
+        None if sidecar_path.exists() => match fs::read_to_string(&sidecar_path).await {
+            Ok(raw) => {
+                let digest = raw.trim().to_string();
+                if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    Some(digest)
+                } else {
+                    tracing::warn!(
+                        path = %sidecar_path.display(),
+                        "corrupt cached SHA-256 sidecar; re-downloading"
+                    );
+                    sidecar_corrupt = true;
+                    None
+                }
             }
-            Some(digest)
-        }
+            Err(error) => {
+                tracing::warn!(
+                    path = %sidecar_path.display(),
+                    error = %error,
+                    "failed to read cached SHA-256 sidecar; re-downloading"
+                );
+                sidecar_corrupt = true;
+                None
+            }
+        },
         None => None,
     };
 
-    if target_path.exists() {
-        match validate_cached_model_file(&target_path, asset_kind, cached_digest.as_deref()) {
+    if target_path.exists() && !sidecar_corrupt {
+        let check_path = target_path.clone();
+        let check_digest = cached_digest.clone();
+        let validation = tokio::task::spawn_blocking(move || {
+            validate_cached_model_file(&check_path, asset_kind, check_digest.as_deref())
+        })
+        .await?;
+        match validation {
             Ok(()) => return Ok(target_path),
             Err(error) => {
                 tracing::warn!(
@@ -509,19 +533,11 @@ pub(super) async fn ensure_model_file_impl_with_revision(
     );
     eprintln!("Downloading {}...", url);
 
-    crate::init_tls();
-    let client = Client::new();
+    let client = download_client()?;
     let res = client.get(&url).send().await?.error_for_status()?;
     let mut server_digest = sha256_digest_from_response(&res)?;
     if server_digest.is_none() && base_url.trim_end_matches('/') == HUB_URL {
-        let head_client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let head = head_client
-            .head(&url)
-            .header("User-Agent", "vera")
-            .send()
-            .await?;
+        let head = no_redirect_client()?.head(&url).send().await?;
         server_digest = sha256_digest_from_response(&head)?;
     }
     if let (Some(expected), Some(server)) = (cached_digest.as_deref(), server_digest.as_deref())
@@ -551,9 +567,11 @@ pub(super) async fn ensure_model_file_impl_with_revision(
             .open(&temp_path)
             .await?;
         temp_created = true;
+        let mut hasher = Sha256::new();
         let mut stream = res.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| anyhow::anyhow!("Download error: {}", e))?;
+            hasher.update(&chunk);
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
 
@@ -570,28 +588,37 @@ pub(super) async fn ensure_model_file_impl_with_revision(
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        validate_file(&temp_path, asset_kind)
-            .with_context(|| format!("downloaded model failed integrity check: {file_path}"))?;
-        if let Some(expected) = expected_digest {
-            verify_sha256(
-                File::open(&temp_path)?,
-                expected,
-                &format!("downloaded model {file_path}"),
-            )?;
+        let temp_for_validate = temp_path.clone();
+        let file_label = file_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            validate_file(&temp_for_validate, asset_kind)
+                .with_context(|| format!("downloaded model failed integrity check: {file_label}"))
+        })
+        .await??;
+        let actual_digest = sha256_finalize_hex(hasher);
+        if let Some(expected) = expected_digest
+            && !actual_digest.eq_ignore_ascii_case(expected)
+        {
+            anyhow::bail!(
+                "downloaded model {file_path} SHA-256 mismatch: expected {expected}, got {actual_digest}"
+            );
         }
         eprintln!("\nDownload complete: {}", file_path);
 
-        #[cfg(windows)]
-        if target_path.exists() {
-            fs::remove_file(&target_path).await.with_context(|| {
-                format!("failed to replace cached model {}", target_path.display())
-            })?;
-        }
-        fs::rename(&temp_path, &target_path).await?;
+        let rename_from = temp_path.clone();
+        let rename_to = target_path.clone();
+        tokio::task::spawn_blocking(move || rename_replace_file(&rename_from, &rename_to))
+            .await?
+            .with_context(|| format!("failed to replace cached model {}", target_path.display()))?;
         if let Some(expected) = expected_digest
             && pinned_digest.is_none()
         {
-            fs::write(&sidecar_path, format!("{expected}\n")).await?;
+            let sidecar = sidecar_path.clone();
+            let payload = format!("{expected}\n");
+            tokio::task::spawn_blocking(move || write_file_atomic(&sidecar, payload.as_bytes()))
+                .await??;
+        } else if sidecar_corrupt {
+            let _ = fs::remove_file(&sidecar_path).await;
         }
         Ok(())
     }
@@ -671,14 +698,78 @@ fn existing_external_data_shards(base_dir: &Path, file_path: &str) -> Vec<PathBu
     shards
 }
 
+fn shard_discovery_marker_path(primary_path: &Path) -> PathBuf {
+    let file_name = primary_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("model");
+    primary_path.with_file_name(format!("{file_name}.shards"))
+}
+
+fn cached_shard_count_is_satisfied(primary_path: &Path) -> bool {
+    let marker_path = shard_discovery_marker_path(primary_path);
+    let Ok(raw) = std::fs::read_to_string(&marker_path) else {
+        return false;
+    };
+    let Some(count) = raw
+        .trim()
+        .strip_prefix("count=")
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    let Some(base_dir) = primary_path.parent() else {
+        return false;
+    };
+    let Some(primary_name) = primary_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    for index in 1..=count {
+        let shard = base_dir.join(external_data_shard_name(primary_name, index));
+        let sidecar = digest_sidecar_path(&shard);
+        let expected_digest = if sidecar.exists() {
+            let Ok(raw_sidecar) = std::fs::read_to_string(&sidecar) else {
+                return false;
+            };
+            let trimmed = raw_sidecar.trim();
+            if trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                return false;
+            }
+        } else {
+            None
+        };
+        if validate_cached_model_file(
+            &shard,
+            LocalModelAssetKind::Other,
+            expected_digest.as_deref(),
+        )
+        .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 async fn ensure_external_data_shards(
     repo_id: &str,
     file_path: &str,
+    primary_path: &Path,
     revision: Option<&str>,
 ) -> Result<()> {
+    let check_primary = primary_path.to_path_buf();
+    let satisfied =
+        tokio::task::spawn_blocking(move || cached_shard_count_is_satisfied(&check_primary))
+            .await?;
+    if satisfied {
+        return Ok(());
+    }
+
     let revision = revision.unwrap_or("main");
-    crate::init_tls();
-    let client = Client::new();
+    let client = download_client()?;
+    let mut discovered_shards = 0usize;
     for index in 1.. {
         let shard = external_data_shard_name(file_path, index);
         let url = format!("{}/{}/resolve/{revision}/{shard}", HUB_URL, repo_id);
@@ -694,7 +785,13 @@ async fn ensure_external_data_shards(
             Some(revision),
         )
         .await?;
+        discovered_shards = index;
     }
+
+    let marker_path = shard_discovery_marker_path(primary_path);
+    let payload = format!("count={discovered_shards}\n");
+    tokio::task::spawn_blocking(move || write_file_atomic(&marker_path, payload.as_bytes()))
+        .await??;
     Ok(())
 }
 
@@ -721,5 +818,41 @@ mod finding_tests {
         assert!(validate_relative_model_path("../outside", "asset").is_err());
         assert!(validate_relative_model_path("/outside", "asset").is_err());
         assert!(validate_relative_model_path("", "asset").is_err());
+    }
+
+    #[test]
+    fn pinned_jina_presets_skip_external_shard_network_probing() {
+        assert!(is_pinned_preset_external_data(
+            EMBEDDING_REPO,
+            Some(EMBEDDING_REVISION),
+            EMBEDDING_ONNX_DATA_FILE,
+        ));
+        assert!(is_pinned_preset_external_data(
+            EMBEDDING_REPO,
+            Some(EMBEDDING_REVISION),
+            EMBEDDING_ONNX_GPU_DATA_FILE,
+        ));
+        assert!(!is_pinned_preset_external_data(
+            "custom/repo",
+            Some("main"),
+            "onnx/model.onnx_data",
+        ));
+    }
+
+    #[test]
+    fn cached_shard_marker_satisfies_offline_checks() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let primary = temp_dir.path().join("model.onnx_data");
+        std::fs::write(&primary, b"primary").unwrap();
+        assert!(!cached_shard_count_is_satisfied(&primary));
+
+        write_file_atomic(&shard_discovery_marker_path(&primary), b"count=0\n").unwrap();
+        assert!(cached_shard_count_is_satisfied(&primary));
+
+        write_file_atomic(&shard_discovery_marker_path(&primary), b"count=1\n").unwrap();
+        assert!(!cached_shard_count_is_satisfied(&primary));
+
+        std::fs::write(temp_dir.path().join("model.onnx_data_1"), b"shard").unwrap();
+        assert!(cached_shard_count_is_satisfied(&primary));
     }
 }

@@ -134,12 +134,14 @@ where
     T: AsRef<str>,
     U: AsRef<str>,
 {
-    vars.into_iter().find_map(|(key, value)| {
-        key.as_ref().strip_prefix("CUDA_PATH_V").and_then(|suffix| {
-            parse_cuda_major_version(suffix)
-                .or_else(|| detect_cuda_major_from_cuda_path_value(value.as_ref()))
+    vars.into_iter()
+        .filter_map(|(key, value)| {
+            key.as_ref().strip_prefix("CUDA_PATH_V").and_then(|suffix| {
+                parse_cuda_major_version(suffix)
+                    .or_else(|| detect_cuda_major_from_cuda_path_value(value.as_ref()))
+            })
         })
-    })
+        .max()
 }
 
 pub(super) fn effective_cuda_major(detected_cuda_major: Option<u32>) -> u32 {
@@ -393,12 +395,12 @@ pub(super) fn detected_cuda_major_for_ep(ep: OnnxExecutionProvider) -> Option<u3
         .flatten()
 }
 
-/// Platform-specific ORT archive info: (archive_ext, archive_name, primary_lib_path_inside_archive, local_lib_name, version).
-pub(super) fn ort_platform_info_with_cuda_major(
-    ep: OnnxExecutionProvider,
-    detected_cuda_major: Option<u32>,
-) -> Result<(&'static str, String, String, &'static str, &'static str)> {
-    let gpu_suffix = match ep {
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "windows", target_arch = "x86_64"),
+))]
+fn ort_gpu_suffix(ep: OnnxExecutionProvider, detected_cuda_major: Option<u32>) -> &'static str {
+    match ep {
         OnnxExecutionProvider::Cpu => "",
         OnnxExecutionProvider::Cuda => {
             let cuda_major = effective_cuda_major(detected_cuda_major);
@@ -414,10 +416,19 @@ pub(super) fn ort_platform_info_with_cuda_major(
         OnnxExecutionProvider::DirectMl => "-directml",
         OnnxExecutionProvider::CoreMl => "",
         OnnxExecutionProvider::OpenVino => "-openvino",
-    };
+    }
+}
+
+/// Platform-specific ORT archive info: (archive_ext, archive_name, primary_lib_path_inside_archive, local_lib_name, version).
+pub(super) fn ort_platform_info_with_cuda_major(
+    ep: OnnxExecutionProvider,
+    detected_cuda_major: Option<u32>,
+) -> Result<(&'static str, String, String, &'static str, &'static str)> {
+    let _ = detected_cuda_major;
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        let gpu_suffix = ort_gpu_suffix(ep, detected_cuda_major);
         if matches!(ep, OnnxExecutionProvider::DirectMl) {
             anyhow::bail!("DirectML is only supported on Windows");
         }
@@ -501,6 +512,7 @@ pub(super) fn ort_platform_info_with_cuda_major(
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
+        let gpu_suffix = ort_gpu_suffix(ep, detected_cuda_major);
         if matches!(
             ep,
             OnnxExecutionProvider::Rocm | OnnxExecutionProvider::OpenVino
@@ -528,7 +540,7 @@ pub(super) fn ort_platform_info_with_cuda_major(
         all(target_os = "windows", target_arch = "x86_64"),
     )))]
     {
-        let _ = (ep, gpu_suffix);
+        let _ = ep;
         anyhow::bail!(
             "Unsupported platform for automatic ONNX Runtime download. \
              Install ONNX Runtime manually and set ORT_DYLIB_PATH."
