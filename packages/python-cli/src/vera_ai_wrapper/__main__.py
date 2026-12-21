@@ -25,7 +25,7 @@ DEFAULT_REPO = "VeraTools/Vera"
 MAX_REDIRECTS = 5
 REQUEST_TIMEOUT = 30
 DOWNLOAD_TIMEOUT = 180
-LOCK_WAIT_TIMEOUT = 180.0
+LOCK_WAIT_TIMEOUT = 300.0
 LOCK_STALE_SECONDS = 240.0
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
@@ -520,32 +520,67 @@ def _pid_is_dead(pid: object) -> bool:
         return False
 
 
+def _is_lock_stale(lock_path: Path) -> tuple[bool, str | None]:
+    info = lock_path.stat()
+    token: str | None = None
+    data = None
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("token"), str):
+            token = data["token"]
+    except (OSError, ValueError):
+        pass
+    if (time.time() - info.st_mtime) > LOCK_STALE_SECONDS:
+        return True, token
+    if os.name != "nt" and isinstance(data, dict) and _pid_is_dead(data.get("pid")):
+        return True, token
+    return False, token
+
+
+def _try_reclaim_stale_lock(lock_path: Path, expected_token: str | None) -> None:
+    reclaim_path = lock_path.with_name(f"{lock_path.name}.reclaim")
+    try:
+        rfd = os.open(reclaim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(rfd)
+    except FileExistsError:
+        try:
+            if (time.time() - reclaim_path.stat().st_mtime) > 30.0:
+                reclaim_path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+        return
+    try:
+        try:
+            still_stale, current_token = _is_lock_stale(lock_path)
+        except FileNotFoundError:
+            return
+        if still_stale and current_token == expected_token:
+            lock_path.unlink(missing_ok=True)
+    finally:
+        reclaim_path.unlink(missing_ok=True)
+
+
 @contextmanager
 def acquire_install_lock(install_dir: Path):
     lock_path = install_dir / ".install.lock"
+    token = f"{os.getpid()}-{time.time_ns()}-{os.urandom(8).hex()}"
     deadline = time.monotonic() + LOCK_WAIT_TIMEOUT
     while True:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             try:
-                payload = json.dumps({"pid": os.getpid(), "created_at": time.time()}).encode("utf-8")
+                payload = json.dumps(
+                    {"pid": os.getpid(), "token": token, "created_at": time.time()}
+                ).encode("utf-8")
                 os.write(fd, payload)
             finally:
                 os.close(fd)
             break
         except FileExistsError:
             try:
-                info = lock_path.stat()
-                stale = (time.time() - info.st_mtime) > LOCK_STALE_SECONDS
-                if not stale and os.name != "nt":
-                    try:
-                        data = json.loads(lock_path.read_text(encoding="utf-8"))
-                        if isinstance(data, dict) and _pid_is_dead(data.get("pid")):
-                            stale = True
-                    except (OSError, ValueError):
-                        pass
+                stale, stale_token = _is_lock_stale(lock_path)
                 if stale:
-                    lock_path.unlink(missing_ok=True)
+                    _try_reclaim_stale_lock(lock_path, stale_token)
                     continue
             except FileNotFoundError:
                 continue
@@ -555,7 +590,12 @@ def acquire_install_lock(install_dir: Path):
     try:
         yield
     finally:
-        lock_path.unlink(missing_ok=True)
+        try:
+            data = json.loads(lock_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("token") == token:
+                lock_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
 
 
 def finish_install(binary_path: Path, version_value: str, target: str, install: bool, downloaded: bool = False) -> tuple[Path, str]:

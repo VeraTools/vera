@@ -488,7 +488,7 @@ test("shim publication preserves its target and colocated native binary", { skip
   assert.equal(await fsp.readFile(colocated, "utf8"), "colocated binary");
 });
 
-test("transport validation rejects non-loopback HTTP and HTTPS-to-HTTP downgrades", () => {
+test("transport validation rejects non-loopback HTTP and HTTPS-to-HTTP downgrades", async () => {
   assert.doesNotThrow(() => wrapper.validateUrl("https://github.com/VeraTools/Vera/releases"));
   assert.doesNotThrow(() => wrapper.validateUrl("http://127.0.0.1:8080/manifest.json"));
   assert.doesNotThrow(() => wrapper.validateUrl("http://localhost:8080/manifest.json"));
@@ -496,6 +496,31 @@ test("transport validation rejects non-loopback HTTP and HTTPS-to-HTTP downgrade
   assert.throws(() => wrapper.validateUrl("http://example.com/release-manifest.json"), /require HTTPS/);
   assert.throws(() => wrapper.validateUrl("http://127.0.0.1:8080/archive", "https:"), /downgrade/);
   assert.throws(() => wrapper.validateUrl("file:///etc/passwd"), /HTTP or HTTPS/);
+
+  const sandbox = sandboxWrapper({
+    URL,
+    require(name) {
+      if (name === "node:https") {
+        return {
+          get(_url, _opts, cb) {
+            const callback = typeof _opts === "function" ? _opts : cb;
+            callback({
+              statusCode: 302,
+              headers: { location: "http://127.0.0.1:8080/archive" },
+              resume() {},
+            });
+            return { setTimeout() {}, on() {}, destroy() {} };
+          },
+        };
+      }
+      if (name === "../package.json") return { version: packageVersion };
+      return require(name);
+    },
+  });
+  await assert.rejects(
+    () => sandbox.module.exports.fetchText("https://github.com/VeraTools/Vera/releases/download/v1.0.0/manifest.json", 1024),
+    /downgrade/,
+  );
 });
 
 test("resolveTarget skips ldd on non-x64 Linux targets", () => {
