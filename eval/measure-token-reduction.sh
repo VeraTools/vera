@@ -64,10 +64,10 @@ for query in "${QUERIES[@]}"; do
   echo "$vera_output" > "$vera_tmp"
   vera_tokens=$(estimate_tokens "$vera_tmp")
 
-  # Extract unique file paths from the output
+  # Extract unique file paths from the output (POSIX sed, works on BSD & GNU)
   # Format: ```path/to/file:start-end ...
   files_tmp=$(mktemp)
-  echo "$vera_output" | grep -oP '(?<=^```)([^:]+)' | sort -u > "$files_tmp"
+  printf '%s\n' "$vera_output" | sed -n 's/^```\([^:]*\):.*/\1/p' | sort -u > "$files_tmp"
 
   # Concatenate full file contents
   full_tmp=$(mktemp)

@@ -320,6 +320,26 @@ def environment_for(arm: str, run_dir: Path, model: str, effort: str) -> dict[st
     env["FACTORY_HOME_OVERRIDE"] = str(build_factory_home(run_dir, model, effort))
     path_parts: list[str] = []
     if arm == "with-vera":
+        # Isolate the local arm from operator config.json/credentials.json and
+        # ambient API env vars so apply_saved_env cannot route to a paid API
+        # endpoint; symlink ~/.vera/models when present to reuse cached weights.
+        for api_var in (
+            "EMBEDDING_MODEL_BASE_URL",
+            "EMBEDDING_MODEL_ID",
+            "EMBEDDING_MODEL_API_KEY",
+            "RERANKER_MODEL_BASE_URL",
+            "RERANKER_MODEL_ID",
+            "RERANKER_MODEL_API_KEY",
+        ):
+            env.pop(api_var, None)
+        local_home = run_dir / arm / "vera-home"
+        local_home.mkdir(parents=True, exist_ok=True)
+        operator_models = Path.home() / ".vera" / "models"
+        local_models = local_home / "models"
+        if operator_models.is_dir() and not local_models.exists():
+            local_models.symlink_to(operator_models)
+        env["VERA_HOME"] = str(local_home)
+        env["VERA_BACKEND"] = "potion-code-cpu"
         env["VERA_LOCAL"] = "1"
         path_parts.append(str(VERA_BINARY.parent))
     elif arm == "with-vera-qwen":

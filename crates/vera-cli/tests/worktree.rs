@@ -11,7 +11,9 @@ fn worktree_cli_search_and_lookup_bootstrap_from_indexed_main() {
         eprintln!("skipping worktree CLI test: git is unavailable");
         return;
     }
-    let scratch = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/tmp");
+    let scratch = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/tmp"))
+        .unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::tempdir_in(scratch).unwrap();
     let main = dir.path().join("main");

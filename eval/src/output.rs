@@ -249,6 +249,8 @@ mod tests {
                 latency_ms: 10.0,
                 result_count: 5,
                 results: Vec::new(),
+                semantic_fallback: None,
+                rerank_fallback: None,
             }],
             per_category: HashMap::from([(
                 "symbol_lookup".to_string(),

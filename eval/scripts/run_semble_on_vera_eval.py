@@ -16,7 +16,22 @@ from semble import SembleIndex  # noqa: E402
 
 CLONE_ROOT = Path(".bench/repos")
 TASKS_DIR = Path("eval/tasks")
+CORPUS_FILE = Path("eval/corpus.toml")
 K = 10
+
+
+def load_benchmark_roots():
+    if not CORPUS_FILE.is_file():
+        return {}
+    import tomllib
+
+    with open(CORPUS_FILE, "rb") as f:
+        data = tomllib.load(f)
+    return {
+        repo["name"]: repo["benchmark_root"]
+        for repo in data.get("repos", [])
+        if repo.get("benchmark_root")
+    }
 
 
 def load_tasks():
@@ -30,12 +45,19 @@ def load_tasks():
     return tasks
 
 
-def is_match(result_path, gt):
-    """Check overlap: file path matches AND line ranges overlap."""
+def is_match(result, gt):
+    """Check file path match and line-range overlap when line bounds are present."""
+    result_path, start_line, end_line = result
     gt_path = gt["file_path"]
-    if result_path != gt_path and not result_path.endswith("/" + gt_path) and not gt_path.endswith("/" + result_path):
+    if (
+        result_path != gt_path
+        and not result_path.endswith("/" + gt_path)
+        and not gt_path.endswith("/" + result_path)
+    ):
         return False
-    return True  # file-level match is sufficient for semble (it returns file-level chunks)
+    if start_line is not None and end_line is not None:
+        return start_line <= gt["line_end"] and end_line >= gt["line_start"]
+    return True
 
 
 def recall_at_k(results, ground_truth, k):
@@ -73,6 +95,7 @@ def ndcg_at_k(results, ground_truth, k):
 
 def main():
     tasks = load_tasks()
+    benchmark_roots = load_benchmark_roots()
     print(f"Loaded {len(tasks)} tasks", file=sys.stderr)
 
     by_repo = {}
@@ -90,9 +113,25 @@ def main():
             print(f"  SKIP {repo_name}", file=sys.stderr)
             continue
 
+        # Scope Semble to benchmark_root when declared in corpus.toml. Vera filters
+        # its whole-repo index by the same path scope, so both cover the same files.
+        root_sub = benchmark_roots.get(repo_name)
+        index_target = repo_path
+        if root_sub:
+            repo_root = repo_path.resolve()
+            candidate = (repo_path / root_sub).resolve()
+            if (
+                not candidate.is_dir()
+                or (candidate != repo_root and repo_root not in candidate.parents)
+            ):
+                raise SystemExit(
+                    f"invalid benchmark_root {root_sub!r} for {repo_name}: {candidate}"
+                )
+            index_target = candidate
+
         print(f"  {repo_name}: indexing...", file=sys.stderr, end=" ", flush=True)
         t0 = time.monotonic()
-        se = SembleIndex.from_path(str(repo_path))
+        se = SembleIndex.from_path(str(index_target))
         idx_time = time.monotonic() - t0
         total_index_time += idx_time
         indexes[repo_name] = se
@@ -102,23 +141,30 @@ def main():
             t1 = time.monotonic()
             try:
                 results = se.search(task["query"], top_k=K)
-                result_paths = [r.chunk.file_path for r in results]
+                result_entries = [
+                    (
+                        r.chunk.file_path,
+                        getattr(r.chunk, "start_line", None),
+                        getattr(r.chunk, "end_line", None),
+                    )
+                    for r in results
+                ]
             except Exception as e:
                 print(f"    FAIL {task['id']}: {e}", file=sys.stderr)
-                result_paths = []
+                result_entries = []
             lat = (time.monotonic() - t1) * 1000
 
             gt = task["ground_truth"]
             m = {
                 "task_id": task["id"],
                 "category": task["category"],
-                "recall_at_1": recall_at_k(result_paths, gt, 1),
-                "recall_at_5": recall_at_k(result_paths, gt, 5),
-                "recall_at_10": recall_at_k(result_paths, gt, K),
-                "mrr": mrr(result_paths, gt),
-                "ndcg": ndcg_at_k(result_paths, gt, K),
+                "recall_at_1": recall_at_k(result_entries, gt, 1),
+                "recall_at_5": recall_at_k(result_entries, gt, 5),
+                "recall_at_10": recall_at_k(result_entries, gt, K),
+                "mrr": mrr(result_entries, gt),
+                "ndcg": ndcg_at_k(result_entries, gt, K),
                 "latency_ms": lat,
-                "results": result_paths[:5],
+                "results": [e[0] for e in result_entries[:5]],
                 "gt_files": [g["file_path"] for g in gt],
             }
             all_metrics.append(m)

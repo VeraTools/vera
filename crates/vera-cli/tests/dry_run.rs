@@ -2,7 +2,9 @@ use std::process::Command;
 
 #[test]
 fn dry_run_full_text_only_reports_json_without_writing_an_index() {
-    let scratch = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/tmp");
+    let scratch = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".local/tmp"))
+        .unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::tempdir_in(scratch).unwrap();
     let repo = dir.path().join("repo");

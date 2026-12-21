@@ -25,17 +25,17 @@ if [[ ! -f "$CORPUS_FILE" ]]; then
     exit 1
 fi
 
-# Parse clone_root from corpus.toml
-CLONE_ROOT=$(python3 -c "
-import tomllib, os, sys
-with open('$CORPUS_FILE', 'rb') as f:
+# Parse clone_root from corpus.toml without shell-interpolating into Python code
+CLONE_ROOT=$(python3 - "$CORPUS_FILE" "$REPO_ROOT" <<'PY'
+import os, sys, tomllib
+with open(sys.argv[1], 'rb') as f:
     data = tomllib.load(f)
 root = data.get('corpus', {}).get('clone_root', '.bench/repos')
-# Make absolute relative to repo root
 if not os.path.isabs(root):
-    root = os.path.join('$REPO_ROOT', root)
+    root = os.path.join(sys.argv[2], root)
 print(root)
-")
+PY
+)
 
 echo "=== Vera Corpus Setup ==="
 echo "Corpus file: $CORPUS_FILE"
@@ -45,13 +45,13 @@ echo ""
 mkdir -p "$CLONE_ROOT"
 
 # Parse repos from corpus.toml and clone each
-python3 -c "
-import tomllib, json
-with open('$CORPUS_FILE', 'rb') as f:
+python3 - "$CORPUS_FILE" <<'PY' | while IFS= read -r repo_json; do
+import json, sys, tomllib
+with open(sys.argv[1], 'rb') as f:
     data = tomllib.load(f)
 for repo in data.get('repos', []):
     print(json.dumps(repo))
-" | while IFS= read -r repo_json; do
+PY
     NAME=$(echo "$repo_json" | python3 -c "import json,sys; print(json.load(sys.stdin)['name'])")
     URL=$(echo "$repo_json" | python3 -c "import json,sys; print(json.load(sys.stdin)['url'])")
     COMMIT=$(echo "$repo_json" | python3 -c "import json,sys; print(json.load(sys.stdin)['commit'])")
@@ -99,10 +99,10 @@ echo "=== Corpus setup complete ==="
 # Print summary
 echo ""
 echo "Repos cloned:"
-python3 -c "
-import tomllib
-with open('$CORPUS_FILE', 'rb') as f:
+python3 - "$CORPUS_FILE" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], 'rb') as f:
     data = tomllib.load(f)
 for repo in data.get('repos', []):
-    print(f\"  {repo['name']:15s} {repo['language']:12s} {repo['commit'][:12]}\")
-"
+    print(f"  {repo['name']:15s} {repo['language']:12s} {repo['commit'][:12]}")
+PY

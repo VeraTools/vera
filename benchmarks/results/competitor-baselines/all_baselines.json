@@ -165,7 +165,8 @@
           "recall_at_5": 1.0,
           "recall_at_10": 1.0,
           "mrr": 1.0,
-          "ndcg": 1.4306765580733931
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 1.4306765580733931
         },
         "latency_ms": 18.55921745300293,
         "result_count": 20
@@ -559,7 +560,8 @@
           "recall_at_5": 1.0,
           "recall_at_10": 1.0,
           "mrr": 1.0,
-          "ndcg": 2.48713694067948
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 2.48713694067948
         },
         "latency_ms": 439.84317779541016,
         "result_count": 20
@@ -598,7 +600,8 @@
           "recall_at_5": 1.0,
           "recall_at_10": 1.0,
           "mrr": 1.0,
-          "ndcg": 2.5616063116448506
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 2.5616063116448506
         },
         "latency_ms": 432.80029296875,
         "result_count": 20
@@ -740,7 +743,8 @@
           "recall_at_5": 0.7,
           "recall_at_10": 0.9,
           "mrr": 0.6333333333333333,
-          "ndcg": 1.3832360448289451
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 1.3832360448289451
         },
         "performance": {
           "latency_p50_ms": 439.84317779541016,
@@ -826,7 +830,8 @@
           "recall_at_5": 1.0,
           "recall_at_10": 1.0,
           "mrr": 0.3333333333333333,
-          "ndcg": 1.6737365524159569
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 1.6737365524159569
         },
         "latency_ms": 1547.128438949585,
         "result_count": 20
@@ -852,7 +857,8 @@
           "recall_at_5": 1.0,
           "recall_at_10": 1.0,
           "mrr": 0.25,
-          "ndcg": 1.150862698641268
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 1.150862698641268
         },
         "latency_ms": 1092.3120975494385,
         "result_count": 20
@@ -956,7 +962,8 @@
           "recall_at_5": 1.0,
           "recall_at_10": 1.0,
           "mrr": 1.0,
-          "ndcg": 3.570857278530614
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 3.570857278530614
         },
         "latency_ms": 1035.5536937713623,
         "result_count": 20
@@ -995,7 +1002,8 @@
           "recall_at_5": 1.0,
           "recall_at_10": 1.0,
           "mrr": 1.0,
-          "ndcg": 2.2797279636905197
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 2.2797279636905197
         },
         "latency_ms": 1063.661813735962,
         "result_count": 20
@@ -1137,7 +1145,8 @@
           "recall_at_5": 0.5,
           "recall_at_10": 0.9,
           "mrr": 0.5533333333333333,
-          "ndcg": 1.4680409178142892
+          "ndcg": 1.0,
+          "legacy_unclamped_ndcg": 1.4680409178142892
         },
         "performance": {
           "latency_p50_ms": 1103.7087440490723,

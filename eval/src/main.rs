@@ -66,6 +66,10 @@ enum Commands {
         /// Suppress human-readable summary (JSON only).
         #[arg(long)]
         json_only: bool,
+
+        /// Internal: execute only a single resolved lane by index inside an isolated child process.
+        #[arg(long, hide = true)]
+        lane_index: Option<usize>,
     },
     /// Verify that corpus repos are cloned at correct SHAs.
     VerifyCorpus {
@@ -88,6 +92,7 @@ fn main() -> Result<()> {
             task_ids,
             categories,
             json_only,
+            lane_index,
         } => cmd_run(
             &tasks_dir,
             &corpus,
@@ -97,6 +102,7 @@ fn main() -> Result<()> {
             &task_ids,
             &categories,
             json_only,
+            lane_index,
         ),
         Commands::VerifyCorpus { corpus } => cmd_verify_corpus(&corpus),
     }
@@ -115,6 +121,7 @@ fn cmd_run(
     task_ids: &[String],
     categories: &[String],
     json_only: bool,
+    lane_index: Option<usize>,
 ) -> Result<()> {
     // Load tasks
     let tasks = loader::load_tasks(tasks_dir)
@@ -128,65 +135,77 @@ fn cmd_run(
 
     eprintln!("Loaded {} benchmark tasks", tasks.len());
 
+    let mut failed_lanes: Vec<String> = Vec::new();
+    let isolated_child = std::env::var_os("VERA_EVAL_LANE_ISOLATED").is_some();
+
     let reports = if let Some(path) = lane_spec_path {
         if tool_name != "vera-bm25" {
             anyhow::bail!("--lane-spec cannot be combined with --tool {tool_name}");
         }
         let specs = lanes::load_file(path)?;
         let resolved = lanes::resolve_specs(specs)?;
-        let mut reports = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
-        for lane in &resolved {
-            eprintln!("Running lane '{}'", lane.name());
-            // Isolate failures: one lane's panic must not lose the reports
-            // already produced, so catch and keep going.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_lane(tasks.clone(), corpus_path, lane)
-            }));
-            match result {
-                Ok(Ok(report)) => {
-                    reports.push(report);
-                    if let Some(path) = output_path {
-                        output::write_json_reports(&reports, path)?;
-                        eprintln!(
-                            "JSON report written to {} ({} lane(s) so far)",
-                            path.display(),
-                            reports.len()
-                        );
+        if let Some(index) = lane_index {
+            let lane = resolved
+                .get(index)
+                .ok_or_else(|| anyhow::anyhow!("lane index {index} out of bounds"))?;
+            vec![run_lane_in_process(tasks, corpus_path, lane)?]
+        } else {
+            let mut reports = Vec::new();
+            for (idx, lane) in resolved.iter().enumerate() {
+                eprintln!("Running lane '{}'", lane.name());
+                match run_lane_isolated(
+                    tasks_dir,
+                    corpus_path,
+                    Some((path, idx)),
+                    None,
+                    task_ids,
+                    categories,
+                    lane,
+                    idx,
+                ) {
+                    Ok(report) => {
+                        reports.push(report);
+                        if let Some(path) = output_path {
+                            output::write_json_reports(&reports, path)?;
+                            eprintln!(
+                                "JSON report written to {} ({} lane(s) so far)",
+                                path.display(),
+                                reports.len()
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("lane '{}' failed: {err:#}", lane.name());
+                        failed_lanes.push(lane.name().to_string());
                     }
                 }
-                Ok(Err(err)) => {
-                    eprintln!("lane '{}' failed: {err:#}", lane.name());
-                    failed.push(lane.name().to_string());
-                }
-                Err(_) => {
-                    eprintln!(
-                        "lane '{}' panicked; continuing with remaining lanes",
-                        lane.name()
-                    );
-                    failed.push(lane.name().to_string());
-                }
             }
+            if reports.is_empty() {
+                anyhow::bail!("all lanes failed: {}", failed_lanes.join(", "));
+            }
+            reports
         }
-        if reports.is_empty() {
-            anyhow::bail!("all lanes failed: {}", failed.join(", "));
-        }
-        if !failed.is_empty() {
-            eprintln!(
-                "WARNING: {} lane(s) failed: {}",
-                failed.len(),
-                failed.join(", ")
-            );
-        }
-        reports
     } else if let Some(spec) = lanes::preset(tool_name) {
         let lane = lanes::resolve(spec)?;
-        vec![run_lane(tasks, corpus_path, &lane)?]
+        if isolated_child {
+            vec![run_lane_in_process(tasks, corpus_path, &lane)?]
+        } else {
+            vec![run_lane_isolated(
+                tasks_dir,
+                corpus_path,
+                None,
+                Some(tool_name),
+                task_ids,
+                categories,
+                &lane,
+                0,
+            )?]
+        }
     } else if matches!(tool_name, "mock-perfect" | "mock-partial") {
         vec![run_mock(tasks, tool_name)?]
     } else {
         anyhow::bail!(
-            "Unknown tool '{}'. Available: vera-bm25, vera-cuda, vera-cpu, vera-potion, mock-perfect, mock-partial; or pass --lane-spec.",
+            "Unknown tool '{}'. Available: vera-bm25, vera-cuda, vera-cpu, vera-potion, vera-blink, mock-perfect, mock-partial; or pass --lane-spec.",
             tool_name
         );
     };
@@ -210,7 +229,106 @@ fn cmd_run(
         }
     }
 
+    if !failed_lanes.is_empty() {
+        anyhow::bail!(
+            "{} lane(s) failed: {}",
+            failed_lanes.len(),
+            failed_lanes.join(", ")
+        );
+    }
+
     Ok(())
+}
+
+struct TempReportFile(PathBuf);
+
+impl Drop for TempReportFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Run a single lane in a fresh child process whose environment is configured
+/// via `Command::env` / `Command::env_remove` instead of mutating process-wide
+/// environment variables in a multithreaded runtime.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Forwards exact CLI run arguments to the isolated child process"
+)]
+fn run_lane_isolated(
+    tasks_dir: &Path,
+    corpus_path: &Path,
+    lane_spec_and_index: Option<(&Path, usize)>,
+    preset_tool: Option<&str>,
+    task_ids: &[String],
+    categories: &[String],
+    lane: &lanes::ResolvedLane,
+    seq: usize,
+) -> Result<types::EvalReport> {
+    let exe = std::env::current_exe().context("failed to resolve vera-eval executable")?;
+    let report_file = TempReportFile(
+        std::env::temp_dir().join(format!("vera-eval-lane-{}-{seq}.json", std::process::id())),
+    );
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("run")
+        .arg("--tasks-dir")
+        .arg(tasks_dir)
+        .arg("--corpus")
+        .arg(corpus_path)
+        .arg("--output")
+        .arg(&report_file.0)
+        .arg("--json-only")
+        .env("VERA_EVAL_LANE_ISOLATED", "1");
+
+    if let Some((spec_path, idx)) = lane_spec_and_index {
+        cmd.arg("--lane-spec")
+            .arg(spec_path)
+            .arg("--lane-index")
+            .arg(idx.to_string());
+    } else if let Some(tool) = preset_tool {
+        cmd.arg("--tool").arg(tool);
+    }
+    for id in task_ids {
+        cmd.arg("--task-id").arg(id);
+    }
+    for cat in categories {
+        cmd.arg("--category").arg(cat);
+    }
+
+    let plan = lanes::lane_env_plan(lane);
+    plan.apply_to_command(&mut cmd);
+
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to spawn isolated lane '{}'", lane.name()))?;
+    if !status.success() {
+        anyhow::bail!(
+            "isolated lane '{}' exited with status {}",
+            lane.name(),
+            status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
+        );
+    }
+
+    let json = std::fs::read_to_string(&report_file.0).with_context(|| {
+        format!(
+            "failed to read isolated report for lane '{}' from {}",
+            lane.name(),
+            report_file.0.display()
+        )
+    })?;
+    let mut report: types::EvalReport = serde_json::from_str(&json).with_context(|| {
+        format!(
+            "failed to parse isolated report JSON for lane '{}'",
+            lane.name()
+        )
+    })?;
+    // Record the parent invocation argv rather than the internal child flags.
+    report.version_info.command = std::env::args().collect();
+    Ok(report)
 }
 
 fn cmd_verify_corpus(corpus_path: &Path) -> Result<()> {
@@ -314,16 +432,15 @@ fn filter_tasks_to_corpus(
     Ok(filtered)
 }
 
-fn run_lane(
+fn run_lane_in_process(
     tasks: Vec<types::BenchmarkTask>,
     corpus_path: &Path,
     lane: &lanes::ResolvedLane,
 ) -> Result<types::EvalReport> {
-    let _env = lanes::apply_environment(lane);
     let corpus = load_verified_corpus(corpus_path)?;
     let tasks = filter_tasks_to_corpus(tasks, &corpus.repo_paths)?;
     let (mut report, evaluated_tasks) = if lane.is_bm25() {
-        let vera = vera_adapter::VeraBm25Adapter::new()?;
+        let vera = vera_adapter::VeraBm25Adapter::new_for_lane(&lane.spec)?;
         let report = runner::run_benchmark_scoped(
             &vera,
             &tasks,

@@ -168,12 +168,17 @@ pub fn compute_performance_metrics(
         .iter()
         .flat_map(|r| &r.results)
         .map(|r| {
-            // Estimate tokens from the result content representation
-            let content = format!(
-                "{}:{}:{} score={}",
-                r.file_path, r.line_start, r.line_end, r.score
-            );
-            estimate_tokens(&content)
+            // Estimate tokens from actual returned snippet content when available,
+            // falling back to metadata formatting only for mock/legacy results.
+            if let Some(chars) = r.content_chars {
+                (chars as u64).div_ceil(4)
+            } else {
+                let content = format!(
+                    "{}:{}:{} score={}",
+                    r.file_path, r.line_start, r.line_end, r.score
+                );
+                estimate_tokens(&content)
+            }
         })
         .sum();
 
@@ -201,6 +206,8 @@ pub fn evaluate_tasks(tasks: &[BenchmarkTask], results: &[TaskResult]) -> Vec<Ta
                 latency_ms: task_result.latency_ms,
                 result_count: task_result.results.len(),
                 results: task_result.results.clone(),
+                semantic_fallback: task_result.semantic_fallback.clone(),
+                rerank_fallback: task_result.rerank_fallback.clone(),
             })
         })
         .collect()
@@ -263,6 +270,7 @@ mod tests {
             line_start: start,
             line_end: end,
             score: 0.0,
+            content_chars: None,
         }
     }
 
@@ -449,6 +457,8 @@ mod tests {
                 latency_ms: 10.0,
                 result_count: 5,
                 results: Vec::new(),
+                semantic_fallback: None,
+                rerank_fallback: None,
             },
             TaskEvaluation {
                 task_id: "t2".to_string(),
@@ -463,6 +473,8 @@ mod tests {
                 latency_ms: 20.0,
                 result_count: 10,
                 results: Vec::new(),
+                semantic_fallback: None,
+                rerank_fallback: None,
             },
         ];
         let perf = PerformanceMetrics {
@@ -477,5 +489,33 @@ mod tests {
         assert!((agg.retrieval.recall_at_1 - 0.5).abs() < 1e-10);
         assert!((agg.retrieval.recall_at_5 - 0.75).abs() < 1e-10);
         assert!((agg.retrieval.mrr - 0.75).abs() < 1e-10);
+    }
+
+    #[test]
+    fn performance_metrics_uses_snippet_byte_length_when_present() {
+        let task_results = vec![TaskResult {
+            task_id: "t1".to_string(),
+            results: vec![
+                RetrievalResult {
+                    file_path: "a.rs".to_string(),
+                    line_start: 1,
+                    line_end: 5,
+                    score: 1.0,
+                    content_chars: Some(9), // ceil(9 / 4) = 3
+                },
+                RetrievalResult {
+                    file_path: "b.rs".to_string(),
+                    line_start: 1,
+                    line_end: 5,
+                    score: 0.5,
+                    content_chars: Some(8), // ceil(8 / 4) = 2
+                },
+            ],
+            latency_ms: 12.0,
+            semantic_fallback: None,
+            rerank_fallback: None,
+        }];
+        let perf = compute_performance_metrics(&task_results, 1.0, 512);
+        assert_eq!(perf.total_token_count, 5);
     }
 }

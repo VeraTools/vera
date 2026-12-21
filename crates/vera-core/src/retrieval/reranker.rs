@@ -1018,6 +1018,16 @@ pub(crate) mod test_helpers {
 }
 
 #[cfg(test)]
+struct TestServerGuard(tokio::task::JoinHandle<()>);
+
+#[cfg(test)]
+impl Drop for TestServerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(test)]
 mod cancellation_tests {
     use super::*;
     use std::sync::Arc;
@@ -1051,7 +1061,7 @@ mod cancellation_tests {
         // and must return Cancelled quickly without waiting for server.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let _server = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 tokio::spawn(async move {
@@ -1072,7 +1082,7 @@ mod cancellation_tests {
                         .await;
                 });
             }
-        });
+        }));
         let config =
             RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
                 .with_timeout(Duration::from_secs(5))
@@ -1110,7 +1120,7 @@ mod cancellation_tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let cnt = Arc::clone(&count);
-        tokio::spawn(async move {
+        let _server = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let c = Arc::clone(&cnt);
@@ -1123,7 +1133,7 @@ mod cancellation_tests {
                         .await;
                 });
             }
-        });
+        }));
         let config =
             RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
                 .with_timeout(Duration::from_secs(5))
@@ -1164,7 +1174,7 @@ mod cancellation_tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let cnt = Arc::clone(&count);
-        tokio::spawn(async move {
+        let _server = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let c = Arc::clone(&cnt);
@@ -1214,7 +1224,7 @@ mod cancellation_tests {
                         .await;
                 });
             }
-        });
+        }));
         let config =
             RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
                 .with_timeout(Duration::from_secs(5))
@@ -1260,7 +1270,7 @@ mod cancellation_tests {
         let server_request_count = Arc::clone(&request_count);
         let server_first_response = Arc::clone(&first_response);
 
-        let server = tokio::spawn(async move {
+        let _server = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 server_request_count.fetch_add(1, Ordering::SeqCst);
@@ -1277,7 +1287,7 @@ mod cancellation_tests {
                     response_ready.notify_one();
                 });
             }
-        });
+        }));
 
         let config = RerankerConfig::new(
             format!("http://{address}"),
@@ -1306,7 +1316,6 @@ mod cancellation_tests {
             .expect("reranker task should not panic");
         assert!(matches!(result, Err(RerankerError::Cancelled)));
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
-        server.abort();
     }
 }
 
@@ -1349,12 +1358,12 @@ mod rate_limit_tests {
 
     /// Server that answers the first request with a 429 (`Retry-After: 1`)
     /// and subsequent requests with a valid rerank response.
-    async fn spawn_rate_limit_server() -> (String, Arc<AtomicUsize>) {
+    async fn spawn_rate_limit_server() -> (String, Arc<AtomicUsize>, TestServerGuard) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let request_count = Arc::new(AtomicUsize::new(0));
         let server_count = Arc::clone(&request_count);
-        tokio::spawn(async move {
+        let guard = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let count = Arc::clone(&server_count);
@@ -1371,13 +1380,13 @@ mod rate_limit_tests {
                     stream.write_all(response.as_bytes()).await.unwrap();
                 });
             }
-        });
-        (format!("http://{address}"), request_count)
+        }));
+        (format!("http://{address}"), request_count, guard)
     }
 
     #[tokio::test]
     async fn waits_out_rate_limit_window_when_cap_configured() {
-        let (url, request_count) = spawn_rate_limit_server().await;
+        let (url, request_count, _server) = spawn_rate_limit_server().await;
         let retrieval = RetrievalConfig {
             reranker_timeout_secs: 5,
             reranker_max_retries: 2,
@@ -1401,7 +1410,7 @@ mod rate_limit_tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let cnt = Arc::clone(&count);
-        tokio::spawn(async move {
+        let _server = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let c = Arc::clone(&cnt);
@@ -1430,7 +1439,7 @@ mod rate_limit_tests {
                     }
                 });
             }
-        });
+        }));
         let retrieval = RetrievalConfig {
             reranker_timeout_secs: 5,
             reranker_max_retries: 2,
@@ -1462,7 +1471,7 @@ mod rate_limit_tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let cnt = Arc::clone(&count);
-        tokio::spawn(async move {
+        let _server = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let c = Arc::clone(&cnt);
@@ -1525,7 +1534,7 @@ mod rate_limit_tests {
                     }
                 });
             }
-        });
+        }));
         let retrieval = RetrievalConfig {
             reranker_timeout_secs: 10,
             reranker_max_retries: 2,
@@ -1565,7 +1574,7 @@ mod rate_limit_tests {
         // Without cap, a long OpenRouter reset (30s) must not be waited out; should degrade quickly via generic backoff
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let _server = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 tokio::spawn(async move {
@@ -1611,7 +1620,7 @@ mod rate_limit_tests {
                     let _ = stream.write_all(body.as_bytes()).await;
                 });
             }
-        });
+        }));
         let config =
             RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
                 .with_timeout(Duration::from_secs(5))
@@ -1633,7 +1642,7 @@ mod rate_limit_tests {
         // Server that always answers 429 with a long Retry-After hint.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
+        let _server = TestServerGuard(tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 tokio::spawn(async move {
@@ -1645,7 +1654,7 @@ mod rate_limit_tests {
                         .unwrap();
                 });
             }
-        });
+        }));
         let config = RerankerConfig::new(url, "model".to_string(), "key".to_string())
             .with_timeout(Duration::from_secs(5))
             .with_max_retries(1);

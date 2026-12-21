@@ -79,9 +79,9 @@ How to read it:
 | Task set | Vera 2.0.1 | Semble 0.5.5 |
 |---|---:|---:|
 | 320-task tuning subset (16 Semble repositories) | **0.8538** | 0.8494 |
-| 180-task independent set (10 external repositories) | **0.7674** | 0.7655 |
+| 180-task generalization check (9 external repositories + 1 in-corpus repository check) | **0.7674** | 0.7655 |
 
-Scores are nDCG@10. Because MinishLab published both `potion-code-16M-v2` and the 63-repository Semble suite, the independent set tests generalization on 10 pinned repositories outside Semble's corpus (`celery`, `jinja`, `rayon`, `viper`, `lodash`, `ky`, `sidekiq`, `okhttp`, `zlib`, `nlohmann/json`) using 180 tasks written in the same three categories with verified answers. Both tools stay level on it, showing no sign that either the model or Vera's ranking rules depend on Semble-specific corpus quirks.
+Scores are nDCG@10. Because MinishLab published both `potion-code-16M-v2` and the 63-repository Semble suite, the 180-task set tests generalization on 9 external repositories (`celery`, `jinja`, `rayon`, `viper`, `lodash`, `ky`, `sidekiq`, `okhttp`, `zlib`) plus newly authored tasks on 1 in-corpus repository (`nlohmann/json`), written in the same three categories with verified answers. Both tools stay level on it, showing no sign that either the model or Vera's ranking rules depend on Semble-specific corpus quirks.
 
 ### Qwen3 API backend on the 320-task subset
 
