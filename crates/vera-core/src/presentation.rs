@@ -53,7 +53,10 @@ pub fn truncate_to_budget(content: &str, allowed: usize) -> Cow<'_, str> {
         return Cow::Borrowed(&content[..end]);
     }
 
-    let break_at = if content.as_bytes().get(end) == Some(&b'\n') {
+    let break_at = if content.as_bytes().get(end) == Some(&b'\n')
+        || (content.as_bytes().get(end) == Some(&b'\r')
+            && content.as_bytes().get(end + 1) == Some(&b'\n'))
+    {
         end
     } else {
         content[..end].rfind('\n').unwrap_or(end)

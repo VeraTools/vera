@@ -412,25 +412,26 @@ impl LocalEmbeddingProvider {
             return Ok(Vec::new());
         }
 
-        // Sort ascending by token length so padded sub-batches minimize wasted
-        // attention work and greedy bucket planning uses each sub-batch's real max length.
-        let mut indexed: Vec<(usize, Encoding)> = encodings.into_iter().enumerate().collect();
-        indexed.sort_by_key(|(_, encoding)| encoding.get_ids().len());
-        let sorted_encodings: Vec<Encoding> = indexed.iter().map(|(_, e)| e.clone()).collect();
+        if let Some(scaler) = self.batch_scaler.as_ref() {
+            // Sort ascending by token length so padded sub-batches minimize wasted
+            // attention work and greedy bucket planning uses each sub-batch's real max length.
+            let mut indexed: Vec<(usize, Encoding)> = encodings.into_iter().enumerate().collect();
+            indexed.sort_by_key(|(_, encoding)| encoding.get_ids().len());
+            let (original_indices, sorted_encodings): (Vec<usize>, Vec<Encoding>) =
+                indexed.into_iter().unzip();
 
-        let sorted_results = if let Some(scaler) = self.batch_scaler.as_ref() {
-            let mut results = Vec::with_capacity(sorted_encodings.len());
+            let mut sorted_results = Vec::with_capacity(sorted_encodings.len());
             let mut start = 0;
             while start < sorted_encodings.len() {
                 if cancel.is_cancelled() {
                     return Err(EmbeddingError::Cancelled);
                 }
+                let remaining = sorted_encodings.len() - start;
                 let mut end = start + 1;
                 while end < sorted_encodings.len() {
                     let candidate_len = end - start + 1;
                     let candidate_seq_len = sorted_encodings[end].get_ids().len();
-                    if scaler.recommend_batch_len(candidate_len, candidate_seq_len) >= candidate_len
-                    {
+                    if scaler.recommend_batch_len(remaining, candidate_seq_len) >= candidate_len {
                         end += 1;
                     } else {
                         break;
@@ -438,7 +439,7 @@ impl LocalEmbeddingProvider {
                 }
                 let seq_len = sorted_encodings[end - 1].get_ids().len();
                 tracing::debug!(
-                    requested_batch_size = sorted_encodings.len() - start,
+                    requested_batch_size = remaining,
                     planned_batch_size = end - start,
                     seq_len,
                     "planning local ONNX embedding sub-batch"
@@ -446,22 +447,20 @@ impl LocalEmbeddingProvider {
                 let batch = self
                     .embed_with_adaptive_batching(&sorted_encodings[start..end])
                     .map_err(api_err)?;
-                results.extend(batch);
+                sorted_results.extend(batch);
                 start = end;
             }
-            results
+            let mut results = vec![Vec::new(); original_indices.len()];
+            for (original_idx, vector) in original_indices.into_iter().zip(sorted_results) {
+                results[original_idx] = vector;
+            }
+            Ok(results)
         } else {
             if cancel.is_cancelled() {
                 return Err(EmbeddingError::Cancelled);
             }
-            self.do_embed_once(&sorted_encodings).map_err(api_err)?
-        };
-
-        let mut results = vec![Vec::new(); indexed.len()];
-        for ((original_idx, _), vector) in indexed.into_iter().zip(sorted_results) {
-            results[original_idx] = vector;
+            self.do_embed_once(&encodings).map_err(api_err)
         }
-        Ok(results)
     }
 
     #[allow(
@@ -531,9 +530,10 @@ impl LocalEmbeddingProvider {
 
     fn tokenize_texts(&self, texts: &[String]) -> Result<Vec<Encoding>> {
         if texts.len() > 1 {
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             return self
                 .tokenizer
-                .encode_batch(texts.to_vec(), true)
+                .encode_batch(refs, true)
                 .map_err(|e| anyhow::anyhow!("Tokenizer error: {}", e));
         }
         let mut encodings = Vec::with_capacity(texts.len());
@@ -826,10 +826,6 @@ fn save_persisted_batch_scaler_buckets(
         )
     })?;
     drop(file);
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
     fs::rename(&temp_path, path).with_context(|| {
         format!(
             "failed to replace adaptive batch scaler state {}",
@@ -922,6 +918,7 @@ fn is_retryable_onnx_allocation_error(error: &anyhow::Error) -> bool {
 fn load_tokenizer(tokenizer_path: std::path::PathBuf, max_length: usize) -> Result<Tokenizer> {
     let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
         .map_err(|e| anyhow::anyhow!("Tokenizer init failed: {}", e))?;
+    tokenizer.with_padding(None);
     tokenizer
         .with_truncation(Some(tokenizers::TruncationParams {
             max_length,

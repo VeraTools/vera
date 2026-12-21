@@ -273,7 +273,6 @@ impl EmbeddingCheckpoint {
             for (key, bytes) in vectors {
                 statement.execute(params![key.as_slice(), bytes.as_slice()])?;
             }
-            }
         }
         transaction.commit()?;
         Ok(())

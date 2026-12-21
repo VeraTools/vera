@@ -490,14 +490,20 @@ pub(super) async fn ensure_model_file_impl_with_revision(
                     None
                 }
             }
-            Err(error) => {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                 tracing::warn!(
                     path = %sidecar_path.display(),
                     error = %error,
-                    "failed to read cached SHA-256 sidecar; re-downloading"
+                    "corrupt cached SHA-256 sidecar; re-downloading"
                 );
                 sidecar_corrupt = true;
                 None
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to read cached SHA-256 sidecar {}", sidecar_path.display())
+                });
             }
         },
         None => None,
@@ -610,6 +616,18 @@ pub(super) async fn ensure_model_file_impl_with_revision(
         tokio::task::spawn_blocking(move || rename_replace_file(&rename_from, &rename_to))
             .await?
             .with_context(|| format!("failed to replace cached model {}", target_path.display()))?;
+        let stale_marker = shard_discovery_marker_path(&target_path);
+        match fs::remove_file(&stale_marker).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    path = %stale_marker.display(),
+                    error = %error,
+                    "failed to clear stale shard discovery marker"
+                );
+            }
+        }
         if let Some(expected) = expected_digest
             && pinned_digest.is_none()
         {
@@ -618,7 +636,18 @@ pub(super) async fn ensure_model_file_impl_with_revision(
             tokio::task::spawn_blocking(move || write_file_atomic(&sidecar, payload.as_bytes()))
                 .await??;
         } else if sidecar_corrupt {
-            let _ = fs::remove_file(&sidecar_path).await;
+            match fs::remove_file(&sidecar_path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "failed to remove corrupt cached SHA-256 sidecar {}",
+                            sidecar_path.display()
+                        )
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -790,8 +819,16 @@ async fn ensure_external_data_shards(
 
     let marker_path = shard_discovery_marker_path(primary_path);
     let payload = format!("count={discovered_shards}\n");
-    tokio::task::spawn_blocking(move || write_file_atomic(&marker_path, payload.as_bytes()))
-        .await??;
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        write_file_atomic(&marker_path, payload.as_bytes())
+    })
+    .await?
+    {
+        tracing::warn!(
+            error = %error,
+            "failed to write shard discovery marker; continuing with verified cache"
+        );
+    }
     Ok(())
 }
 

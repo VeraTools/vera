@@ -148,7 +148,10 @@ fn truncate_slice_at_line_boundary(text: &str, max_bytes: usize) -> &str {
         return text;
     }
     let floor = text.floor_char_boundary(max_bytes);
-    let end = if text.as_bytes().get(floor) == Some(&b'\n') {
+    let end = if text.as_bytes().get(floor) == Some(&b'\n')
+        || (text.as_bytes().get(floor) == Some(&b'\r')
+            && text.as_bytes().get(floor + 1) == Some(&b'\n'))
+    {
         floor
     } else {
         text[..floor].rfind('\n').unwrap_or(floor)
@@ -687,6 +690,46 @@ fn collapse_data_lines_cow<'a>(content: &'a str, lines: &[&str]) -> Cow<'a, str>
     Cow::Owned(result)
 }
 
+/// Split a `snake_case`, `camelCase`, or `PascalCase` identifier into lowercase parts.
+pub(crate) fn split_identifier(token: &str) -> Vec<String> {
+    if token.contains('_') {
+        return token
+            .split('_')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+    }
+
+    let chars: Vec<char> = token.chars().collect();
+    let mut parts = Vec::new();
+    let mut start = 0;
+
+    for i in 1..chars.len() {
+        let split = if chars[i].is_uppercase() && chars[i - 1].is_lowercase() {
+            true
+        } else {
+            i + 1 < chars.len()
+                && chars[i].is_uppercase()
+                && chars[i - 1].is_uppercase()
+                && chars[i + 1].is_lowercase()
+        };
+
+        if split {
+            let part: String = chars[start..i].iter().collect();
+            if !part.is_empty() {
+                parts.push(part.to_ascii_lowercase());
+            }
+            start = i;
+        }
+    }
+
+    let last: String = chars[start..].iter().collect();
+    if !last.is_empty() {
+        parts.push(last.to_ascii_lowercase());
+    }
+    parts
+}
+
 #[cfg(test)]
 fn collapse_data_lines(content: &str) -> String {
     let lines: Vec<&str> = content.lines().collect();
@@ -1094,7 +1137,7 @@ pub fn authenticate(user: &str, password: &str) -> Result<Token> {\n\
         assert_eq!(extract_imports(&lines).len(), MAX_IMPORTS_IN_METADATA);
 
         let cjk = (0..6)
-            .map(|_| "这是中文技术文档的说明文字，用于验证不会误判为嵌入式数据表。")
+            .map(|_| "这是中文技术文档的详细说明文字内容，用于严格验证长行中文文本不会被误判为嵌入式数据表或压缩数组。")
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(collapse_data_lines(&cjk), cjk);

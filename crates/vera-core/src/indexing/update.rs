@@ -433,7 +433,7 @@ where
     let (metadata_store, disc, stored, vectorless_files, mut classified) = {
         let idx_dir = idx_dir.clone();
         let repo_root = repo_root.clone();
-        let max_file_size_bytes = config.indexing.max_file_size_bytes;
+        let indexing_config = config.indexing.clone();
         let verify = options.verify;
         let cancellation = cancellation.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
@@ -451,7 +451,7 @@ where
                 &disc,
                 &stored,
                 &repo_root,
-                max_file_size_bytes,
+                &indexing_config,
                 verify,
                 &cancellation,
             )?;

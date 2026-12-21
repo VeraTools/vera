@@ -214,50 +214,20 @@ pub(super) fn no_redirect_client() -> Result<&'static reqwest::Client> {
 }
 
 pub(super) fn rename_replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        let from_wide: Vec<u16> = from
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let to_wide: Vec<u16> = to
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: Both pointers reference null-terminated UTF-16 buffers valid for the call.
-        let ok = unsafe {
-            MoveFileExW(
-                from_wide.as_ptr(),
-                to_wide.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(from, to)
-    }
+    std::fs::rename(from, to)
 }
 
 pub(super) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let attempt = MODEL_DOWNLOAD_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp_path = dest.with_extension(format!("part.{}.{}", std::process::id(), attempt));
+    let mut temp_created = false;
     let result: Result<()> = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp_path)?;
+        temp_created = true;
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -266,7 +236,9 @@ pub(super) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
         Ok(())
     })();
     if let Err(error) = result {
-        let _ = std::fs::remove_file(&temp_path);
+        if temp_created {
+            let _ = std::fs::remove_file(&temp_path);
+        }
         return Err(error);
     }
     Ok(())

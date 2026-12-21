@@ -568,19 +568,45 @@ pub async fn ensure_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Path
     ensure_ort_library_for_ep_with_cuda_major(ep, detected_cuda_major).await
 }
 
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
     ep: OnnxExecutionProvider,
     detected_cuda_major: Option<u32>,
 ) -> Result<PathBuf> {
-    ensure_ort_library_for_ep_inner(ep, detected_cuda_major, false).await
+    ensure_ort_library_for_ep_inner(ep, detected_cuda_major, None, None).await
 }
 
 async fn ensure_ort_library_for_ep_inner(
     ep: OnnxExecutionProvider,
     detected_cuda_major: Option<u32>,
-    lock_held: bool,
+    preferred_target_path: Option<PathBuf>,
+    held_lock: Option<std::sync::Arc<File>>,
 ) -> Result<PathBuf> {
-    let target_path = ort_library_path_for_ep_with_cuda_major(ep, detected_cuda_major)?;
+    let target_path = match preferred_target_path {
+        Some(path) => path,
+        None => ort_library_path_for_ep_with_cuda_major(ep, detected_cuda_major)?,
+    };
     if ort_dylib_path_from_env().is_some() {
         return Ok(target_path);
     }
@@ -598,10 +624,9 @@ async fn ensure_ort_library_for_ep_inner(
         if target_path.exists() && marker_library_matches(&marker_path, &target_path).await {
             return Ok(target_path);
         }
-        let _lock = if lock_held {
-            None
-        } else {
-            Some(acquire_ort_install_lock(&lib_dir).await?)
+        let _lock = match held_lock {
+            Some(lock) => lock,
+            None => std::sync::Arc::new(acquire_ort_install_lock(&lib_dir).await?),
         };
         if target_path.exists() && marker_library_matches(&marker_path, &target_path).await {
             return Ok(target_path);
@@ -642,10 +667,9 @@ async fn ensure_ort_library_for_ep_inner(
         return Ok(target_path);
     }
 
-    let _lock = if lock_held {
-        None
-    } else {
-        Some(acquire_ort_install_lock(&lib_dir).await?)
+    let lock = match held_lock {
+        Some(lock) => lock,
+        None => std::sync::Arc::new(acquire_ort_install_lock(&lib_dir).await?),
     };
     if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
         return Ok(target_path);
@@ -661,8 +685,8 @@ async fn ensure_ort_library_for_ep_inner(
     let client = download_client()?;
     let (temp_archive, actual_sha256) =
         download_to_temp_file_with_sha256(client, &url, &lib_dir, &archive_filename).await?;
+    let mut temp_guard = TempFileGuard::new(temp_archive.clone());
     if !actual_sha256.eq_ignore_ascii_case(expected) {
-        let _ = fs::remove_file(&temp_archive).await;
         anyhow::bail!(
             "ONNX Runtime archive {archive_name} SHA-256 mismatch: expected {expected}, got {actual_sha256}"
         );
@@ -671,8 +695,14 @@ async fn ensure_ort_library_for_ep_inner(
     let lib_dir_clone = lib_dir.clone();
     let lib_path_in_archive_clone = lib_path_in_archive.clone();
     let archive_for_extract = temp_archive.clone();
+    let lock_for_extract = std::sync::Arc::clone(&lock);
 
+    let primary_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
     let extract_result = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _held_lock = lock_for_extract;
         if ext == "tgz" {
             if is_gpu {
                 extract_tgz_all_libs_file(&archive_for_extract, &lib_dir_clone)
@@ -693,10 +723,17 @@ async fn ensure_ort_library_for_ep_inner(
                 &lib_path_in_archive_clone,
                 &lib_dir_clone.join(local_lib_name),
             )
+        }?;
+        if let Some(name) = primary_name
+            && !lib_dir_clone.join(&name).is_file()
+        {
+            anyhow::bail!("ONNX Runtime archive did not extract expected library {name}");
         }
+        Ok(())
     })
     .await?;
     let _ = fs::remove_file(&temp_archive).await;
+    temp_guard.disarm();
 
     if let Err(e) = extract_result {
         return Err(e).context("Failed to extract ONNX Runtime from archive");
@@ -782,13 +819,18 @@ pub async fn refresh_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Pat
         return Ok(path);
     }
 
-    let detected_cuda_major = detected_cuda_major_for_ep(ep);
+    let detected_cuda_major = match ep {
+        OnnxExecutionProvider::Cuda => {
+            tokio::task::spawn_blocking(move || detected_cuda_major_for_ep(ep)).await?
+        }
+        _ => None,
+    };
     let target_path = preferred_ort_library_path_for_ep_with_cuda_major(ep, detected_cuda_major)?;
     let lib_dir = target_path
         .parent()
         .context("failed to determine ONNX Runtime directory")?
         .to_path_buf();
-    let _lock = acquire_ort_install_lock(&lib_dir).await?;
+    let lock = std::sync::Arc::new(acquire_ort_install_lock(&lib_dir).await?);
     if ep == OnnxExecutionProvider::Cpu {
         if target_path.exists() {
             fs::remove_file(&target_path).await.with_context(|| {
@@ -807,7 +849,7 @@ pub async fn refresh_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Pat
         })?;
     }
 
-    ensure_ort_library_for_ep_inner(ep, detected_cuda_major, true).await
+    ensure_ort_library_for_ep_inner(ep, detected_cuda_major, Some(target_path), Some(lock)).await
 }
 
 /// Download ONNX Runtime DirectML from NuGet.
@@ -839,11 +881,21 @@ pub(super) async fn ensure_ort_via_nuget_directml(
         );
     }
 
+    let primary_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
     let lib_dir_owned = lib_dir.to_path_buf();
     let temp_for_extract = temp_nupkg.clone();
-    let extract_result = tokio::task::spawn_blocking(move || {
+    let extract_result = tokio::task::spawn_blocking(move || -> Result<()> {
         let file = File::open(&temp_for_extract)?;
-        extract_nuget_native_dlls_reader(file, "runtimes/win-x64/native/", &lib_dir_owned)
+        extract_nuget_native_dlls_reader(file, "runtimes/win-x64/native/", &lib_dir_owned)?;
+        if let Some(name) = primary_name
+            && !lib_dir_owned.join(&name).is_file()
+        {
+            anyhow::bail!("DirectML NuGet package did not extract expected library {name}");
+        }
+        Ok(())
     })
     .await?;
     let _ = fs::remove_file(&temp_nupkg).await;
@@ -1667,10 +1719,12 @@ pub(super) fn write_lib_file(
     let attempt = MODEL_DOWNLOAD_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp_path = dest.with_extension(format!("part.{}.{}", std::process::id(), attempt));
 
+    let mut temp_created = false;
     let result: Result<()> = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         let mut out = options.open(&temp_path)?;
+        temp_created = true;
         std::io::copy(reader, &mut out)?;
         out.flush()?;
         out.sync_all()?;
@@ -1687,7 +1741,9 @@ pub(super) fn write_lib_file(
     })();
 
     if let Err(error) = result {
-        let _ = std::fs::remove_file(&temp_path);
+        if temp_created {
+            let _ = std::fs::remove_file(&temp_path);
+        }
         return Err(error);
     }
     Ok(())

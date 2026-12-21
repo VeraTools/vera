@@ -397,7 +397,7 @@ fn fetch_query_prefix_from_hf(model_id: &str) -> Option<String> {
         .send()
         .ok()?;
     let status = response.status();
-    if status.is_server_error() || status.as_u16() == 429 {
+    if !status.is_success() && !matches!(status.as_u16(), 401 | 403 | 404 | 410) {
         return None;
     }
     let result = if status.is_success() {
@@ -427,19 +427,21 @@ async fn fetch_query_prefix_from_hf_async(model_id: &str) -> Option<String> {
         return cached;
     }
 
-    static HF_PREFIX_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    let client = HF_PREFIX_CLIENT.get_or_init(|| {
-        crate::init_tls();
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .expect("failed to construct HuggingFace prefix HTTP client")
-    });
+    static HF_PREFIX_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    let client = HF_PREFIX_CLIENT
+        .get_or_init(|| {
+            crate::init_tls();
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .ok()
+        })
+        .as_ref()?;
     let url = format!("https://huggingface.co/{model_id}/resolve/main/tokenizer_config.json");
     debug!(model_id, url = %url, "fetching query prefix from HuggingFace");
     let response = client.get(&url).send().await.ok()?;
     let status = response.status();
-    if status.is_server_error() || status.as_u16() == 429 {
+    if !status.is_success() && !matches!(status.as_u16(), 401 | 403 | 404 | 410) {
         return None;
     }
     let result = if status.is_success() {
@@ -874,10 +876,13 @@ impl OpenAiProvider {
 /// Caches `query_text → embedding_vector` so that repeated identical queries
 /// (common during interactive search sessions) skip the API call entirely.
 /// Concurrent cold misses for the same key coalesce behind a single provider call.
+type InFlightResult = Result<Vec<f32>, String>;
+type InFlightMap = HashMap<String, tokio::sync::watch::Sender<Option<InFlightResult>>>;
+
 pub struct CachedEmbeddingProvider<P> {
     inner: P,
     cache: Mutex<LruCache>,
-    in_flight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    in_flight: Mutex<InFlightMap>,
     /// Namespace prefix for cache keys (typically the model id or provider URL).
     /// Prevents cross-model cache poisoning when the same query text is embedded
     /// by different models producing incompatible vectors.
@@ -947,18 +952,32 @@ impl LruCache {
 }
 
 struct InFlightGuard<'a> {
-    map: &'a Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    map: &'a Mutex<InFlightMap>,
     key: String,
-    notify: Arc<tokio::sync::Notify>,
+    tx: tokio::sync::watch::Sender<Option<InFlightResult>>,
+    finished: bool,
 }
 
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
+impl InFlightGuard<'_> {
+    fn complete(mut self, outcome: InFlightResult) {
+        self.finished = true;
+        let _ = self.tx.send(Some(outcome));
         self.map
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
-        self.notify.notify_waiters();
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.tx.send(None);
+            self.map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+        }
     }
 }
 
@@ -1028,34 +1047,52 @@ impl<P: EmbeddingProvider> CachedEmbeddingProvider<P> {
             let wait_or_lead = {
                 let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = map.get(&key) {
-                    // Register waiter while still holding the in_flight lock so a
-                    // racing leader's `notify_waiters()` cannot be missed.
-                    Err(Arc::clone(existing).notified_owned())
+                    // `watch::Sender::subscribe` records the current generation
+                    // while the mutex is held, so a racing leader completion
+                    // can never lose the wakeup.
+                    Err(existing.subscribe())
                 } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    map.insert(key.clone(), Arc::clone(&notify));
+                    let (tx, _rx) = tokio::sync::watch::channel(None);
+                    map.insert(key.clone(), tx.clone());
                     Ok(InFlightGuard {
                         map: &self.in_flight,
                         key: key.clone(),
-                        notify,
+                        tx,
+                        finished: false,
                     })
                 }
             };
 
             match wait_or_lead {
-                Err(notified) => {
-                    if let Some(token) = cancel {
+                Err(mut rx) => {
+                    let wait = async {
+                        loop {
+                            if let Some(outcome) = rx.borrow().clone() {
+                                return Some(outcome);
+                            }
+                            if rx.changed().await.is_err() {
+                                return rx.borrow().clone();
+                            }
+                        }
+                    };
+                    let outcome = if let Some(token) = cancel {
                         tokio::select! {
                             biased;
                             _ = token.cancelled() => return Err(EmbeddingError::Cancelled),
-                            _ = notified => {}
+                            outcome = wait => outcome,
                         }
                     } else {
-                        notified.await;
+                        wait.await
+                    };
+                    match outcome {
+                        Some(Ok(vector)) => return Ok(vec![vector]),
+                        Some(Err(message)) => {
+                            return Err(EmbeddingError::ResponseError { message });
+                        }
+                        None => continue,
                     }
-                    continue;
                 }
-                Ok(_guard) => {
+                Ok(guard) => {
                     // Re-check cache after winning leadership to close the narrow window.
                     if let Some(cached) = self
                         .cache
@@ -1064,20 +1101,32 @@ impl<P: EmbeddingProvider> CachedEmbeddingProvider<P> {
                         .get(&key)
                     {
                         debug!("embedding cache hit for query");
+                        guard.complete(Ok(cached.clone()));
                         return Ok(vec![cached]);
                     }
-                    let vectors = match cancel {
-                        Some(token) => self.inner.embed_batch_cancellable(texts, token).await?,
-                        None => self.inner.embed_batch(texts).await?,
+                    let result = match cancel {
+                        Some(token) => self.inner.embed_batch_cancellable(texts, token).await,
+                        None => self.inner.embed_batch(texts).await,
                     };
-                    if vectors.len() == 1 {
-                        self.cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(key, vectors[0].clone());
-                        debug!("embedding cached for query");
+                    match result {
+                        Ok(vectors) => {
+                            if vectors.len() == 1 {
+                                self.cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(key, vectors[0].clone());
+                                debug!("embedding cached for query");
+                                guard.complete(Ok(vectors[0].clone()));
+                            }
+                            return Ok(vectors);
+                        }
+                        Err(err) => {
+                            if !matches!(err, EmbeddingError::Cancelled) {
+                                guard.complete(Err(err.to_string()));
+                            }
+                            return Err(err);
+                        }
                     }
-                    return Ok(vectors);
                 }
             }
         }
@@ -1461,6 +1510,7 @@ async fn embed_batch_resilient<P: EmbeddingProvider>(
 ) -> Result<(), EmbeddingError> {
     let mut pending = vec![std::mem::take(items)];
 
+    let mut seen_dim = completed.first().map(|(_, _, v)| v.len());
     while let Some(batch) = pending.pop() {
         let error = if cancel.is_cancelled() {
             EmbeddingError::Cancelled
@@ -1476,6 +1526,21 @@ async fn embed_batch_resilient<P: EmbeddingProvider>(
                     message: format!("expected {} embeddings, got {}", batch.len(), vectors.len()),
                 },
                 Ok(vectors) => {
+                    let dim_mismatch = vectors.iter().find_map(|v| match seen_dim {
+                        Some(expected) if v.len() != expected => Some((expected, v.len())),
+                        None => {
+                            seen_dim = Some(v.len());
+                            None
+                        }
+                        _ => None,
+                    });
+                    if let Some((expected, got)) = dim_mismatch {
+                        return Err(EmbeddingError::ResponseError {
+                            message: format!(
+                                "embedding dimension mismatch across split batches: expected {expected}, got {got}"
+                            ),
+                        });
+                    }
                     completed.extend(
                         batch
                             .into_iter()

@@ -121,15 +121,22 @@ fn find_doc_comment_start(lines: &[&str], sym_start: u32, min_row: u32, language
             break; // blank line: any comment above is not attached
         }
         if let Some((open, close)) = block_delims
+            && !is_line_comment(line, language)
             && line.ends_with(close)
         {
-            if line.contains(open) {
+            if line.starts_with(open) {
                 attach_start = row - 1;
-            } else {
-                in_block_comment = true;
+                row -= 1;
+                continue;
             }
-            row -= 1;
-            continue;
+            if !line.contains(open) {
+                in_block_comment = true;
+                row -= 1;
+                continue;
+            }
+            // A trailing block comment on a code line (e.g. `const X = 1; /* note */`)
+            // is not a doc comment for the following item.
+            break;
         }
         if is_line_comment(line, language) {
             attach_start = row - 1;
@@ -852,12 +859,23 @@ pub fn split_oversized_chunks(chunks: Vec<Chunk>, max_bytes: usize) -> Vec<Chunk
                 i += 1;
                 continue;
             }
+            fn base_id(id: &str) -> &str {
+                // Line-split chunks use `{file}:{idx}:{part}` and byte-split
+                // sub-chunks append another `:{sub}`, so compare logical symbol
+                // groups without merging adjacent overloaded methods that start
+                // fresh at a different `{idx}`.
+                let mut parts = id.rsplitn(3, ':');
+                let _ = parts.next();
+                parts.next().unwrap_or(id)
+            }
+            let group_id = base_id(&result[i].id).to_string();
             let mut j = i + 1;
             while j < result.len()
                 && result[j].part_index.is_some()
                 && result[j].file_path == result[i].file_path
                 && result[j].symbol_name == result[i].symbol_name
                 && result[j].symbol_type == result[i].symbol_type
+                && (result[j].part_index != Some(1) || base_id(&result[j].id) == group_id)
             {
                 j += 1;
             }

@@ -150,11 +150,7 @@ pub fn is_minified_content(content: &str) -> bool {
         if !has_source_map && has_source_map_directive(line) {
             has_source_map = true;
         }
-        if !has_webpack
-            && (line.contains("__webpack_require__(")
-                || line.contains("__webpack_require__.")
-                || line.contains("function __webpack_require__"))
-        {
+        if !has_webpack && has_webpack_require(line) {
             has_webpack = true;
         }
     }
@@ -170,6 +166,27 @@ pub fn is_minified_content(content: &str) -> bool {
     long_lines * 2 >= line_count || (avg_line_len >= 180 && long_lines * 3 >= line_count)
 }
 
+fn is_unquoted_pos(line: &str, pos: usize) -> bool {
+    let prefix = &line[..pos];
+    prefix.bytes().filter(|&b| b == b'"').count() % 2 == 0
+        && prefix.bytes().filter(|&b| b == b'\'').count() % 2 == 0
+}
+
+fn has_webpack_require(line: &str) -> bool {
+    for marker in [
+        "__webpack_require__(",
+        "__webpack_require__.",
+        "function __webpack_require__",
+    ] {
+        if let Some(pos) = line.find(marker)
+            && is_unquoted_pos(line, pos)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_source_map_directive(line: &str) -> bool {
     for marker in [
         "//# sourceMappingURL=",
@@ -178,11 +195,10 @@ fn has_source_map_directive(line: &str) -> bool {
         "/*@ sourceMappingURL=",
     ] {
         if let Some(pos) = line.find(marker) {
-            let prefix = &line[..pos];
             // Accept directives at line start or after whitespace/semicolon,
             // avoiding quoted string literals mentioning the directive text.
-            let unquoted = prefix.bytes().filter(|&b| b == b'"').count() % 2 == 0
-                && prefix.bytes().filter(|&b| b == b'\'').count() % 2 == 0;
+            let prefix = &line[..pos];
+            let unquoted = is_unquoted_pos(line, pos);
             let at_boundary = prefix.is_empty()
                 || prefix.ends_with(|c: char| c.is_ascii_whitespace() || c == ';');
             if unquoted && at_boundary {

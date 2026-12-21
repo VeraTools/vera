@@ -15,9 +15,10 @@ use tracing::warn;
 use crate::config::IndexingConfig;
 
 use super::{
-    IgnoreDecision, IgnoreMatchExplanation, PathDecision, PathExplanation, PathReason,
-    determine_ignore_strategy, is_binary_content, is_binary_extension, is_rst_include_fragment,
-    override_matches_path_or_any_parents, override_specs, strip_root_prefix,
+    IgnoreDecision, IgnoreMatchExplanation, IgnoreStrategy, PathDecision, PathExplanation,
+    PathReason, determine_ignore_strategy, is_binary_content, is_binary_extension,
+    is_rst_include_fragment, override_matches_path_or_any_parents, override_specs,
+    strip_root_prefix,
 };
 
 /// Explain why a path would or would not be indexed.
@@ -364,7 +365,7 @@ fn normalized_relative_path(
     Some((relative, normalized))
 }
 
-fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
+pub(super) fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -493,6 +494,103 @@ fn find_git_worktree_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Evaluate ignore rules (`.veraignore`, `.ignore`, `.gitignore`,
+/// `.git/info/exclude`, global gitignore) with `WalkBuilder`-compatible
+/// top-down directory pruning for `IncludePolicy`.
+pub(super) fn is_excluded_by_ignore_rules(
+    canonical_root: &Path,
+    relative: &Path,
+    candidate: &Path,
+    strategy: &IgnoreStrategy,
+) -> Result<bool> {
+    let mut parents = Vec::new();
+    let mut current = relative.parent();
+    while let Some(parent) = current {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        parents.push(parent);
+        current = parent.parent();
+    }
+
+    for parent in parents.into_iter().rev() {
+        let parent_abs = canonical_root.join(parent);
+        if eval_ignore_decision(canonical_root, parent, &parent_abs, strategy, true)?
+            == Some(true)
+        {
+            return Ok(true);
+        }
+    }
+
+    Ok(
+        eval_ignore_decision(canonical_root, relative, candidate, strategy, false)?
+            .unwrap_or(false),
+    )
+}
+
+fn eval_ignore_decision(
+    canonical_root: &Path,
+    relative: &Path,
+    candidate: &Path,
+    strategy: &IgnoreStrategy,
+    is_dir: bool,
+) -> Result<Option<bool>> {
+    for decision in [
+        explain_custom_ignore_match(canonical_root, relative, strategy.use_veraignore)?,
+        explain_named_ignore_match(canonical_root, relative, ".ignore", PathReason::DotIgnore, is_dir)?,
+        if strategy.use_gitignore {
+            explain_named_ignore_match(
+                canonical_root,
+                relative,
+                ".gitignore",
+                PathReason::Gitignore,
+                is_dir,
+            )?
+        } else {
+            IgnoreDecision::None
+        },
+        if strategy.use_gitignore {
+            explain_git_exclude_match(canonical_root, candidate)?
+        } else {
+            IgnoreDecision::None
+        },
+        if strategy.use_gitignore {
+            explain_git_global_match(candidate)?
+        } else {
+            IgnoreDecision::None
+        },
+    ] {
+        match decision {
+            IgnoreDecision::Ignore(_) => return Ok(Some(true)),
+            IgnoreDecision::Whitelist(_) => return Ok(Some(false)),
+            IgnoreDecision::None => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Read a small regular text file without blocking on FIFOs.
+fn read_small_regular_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.by_ref().take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Resolve `<git-common-dir>/info/exclude` for normal checkouts, subdirectories,
 /// and linked worktrees where `.git` is a `gitdir:` pointer file.
 fn find_git_info_exclude(start: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -501,7 +599,7 @@ fn find_git_info_exclude(start: &Path) -> Option<(PathBuf, PathBuf)> {
     let git_dir = if dot_git.is_dir() {
         dot_git
     } else if dot_git.is_file() {
-        let contents = std::fs::read_to_string(&dot_git).ok()?;
+        let contents = read_small_regular_file(&dot_git)?;
         let raw = contents.trim().strip_prefix("gitdir:")?.trim();
         let path = Path::new(raw);
         if path.is_absolute() {
@@ -513,7 +611,7 @@ fn find_git_info_exclude(start: &Path) -> Option<(PathBuf, PathBuf)> {
         return None;
     };
 
-    let common_dir = if let Ok(common_rel) = std::fs::read_to_string(git_dir.join("commondir")) {
+    let common_dir = if let Some(common_rel) = read_small_regular_file(&git_dir.join("commondir")) {
         let trimmed = common_rel.trim();
         if trimmed.is_empty() {
             git_dir.clone()
@@ -669,7 +767,7 @@ fn gitignore_matches_path_or_any_parents<'a>(
     }
 
     match matcher.matched(path, is_dir) {
-        Match::None => ancestor_whitelist,
+        Match::None if is_dir => ancestor_whitelist,
         decision => decision,
     }
 }

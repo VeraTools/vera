@@ -1434,7 +1434,7 @@ fn discovery_error_prefix_defers_deletions_for_affected_subtree() {
         &discovery,
         &stored,
         dir.path(),
-        crate::config::IndexingConfig::default().max_file_size_bytes,
+        &crate::config::IndexingConfig::default(),
         false,
         &CancellationToken::new(),
     )

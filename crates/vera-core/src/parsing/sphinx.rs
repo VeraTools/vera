@@ -201,35 +201,37 @@ fn resolve_includes_recursive(
 
         let replacement = match resolve_include_rel_path(include_ref, current_rel) {
             Some(include_rel) => {
-                // Canonicalize inside the root if the target is a symlink so
-                // cycles and exclusion checks observe the real target path.
-                let canonical_key = canonical_rel_key(&include_rel, context.canonical_repo_root);
-                let cache_key = canonical_key.as_deref().unwrap_or(&include_rel);
+                // Canonicalize inside the root first: missing targets and
+                // symlinks escaping the repository must never probe ignore files.
+                let Some(cache_key) = canonical_rel_key(&include_rel, context.canonical_repo_root)
+                else {
+                    append_with_budget(&mut output, full_match.as_str(), &mut remaining_output_bytes);
+                    last_end = full_match.end();
+                    continue;
+                };
 
-                if context.policy.is_excluded(&include_rel)?
-                    || canonical_key
-                        .as_deref()
-                        .is_some_and(|key| context.policy.is_excluded(key).unwrap_or(true))
-                {
+                let excluded = context.policy.is_excluded(&include_rel)?
+                    || (cache_key != include_rel && context.policy.is_excluded(&cache_key)?);
+                if excluded {
                     None
-                } else if context.stack.iter().any(|entry| entry == cache_key) {
+                } else if context.stack.iter().any(|entry| entry == &cache_key) {
                     guards.cycle_dependent = true;
                     None
                 } else if let Some(cached) = context
                     .expansion_cache
-                    .get(&(cache_key.to_path_buf(), None))
+                    .get(&(cache_key.clone(), None))
                     .or_else(|| {
                         context
                             .expansion_cache
-                            .get(&(cache_key.to_path_buf(), Some(depth + 1)))
+                            .get(&(cache_key.clone(), Some(depth + 1)))
                     })
                 {
                     if context
                         .expansion_cache
-                        .contains_key(&(cache_key.to_path_buf(), Some(depth + 1)))
+                        .contains_key(&(cache_key.clone(), Some(depth + 1)))
                         && !context
                             .expansion_cache
-                            .contains_key(&(cache_key.to_path_buf(), None))
+                            .contains_key(&(cache_key.clone(), None))
                     {
                         guards.depth_truncated = true;
                     }
@@ -237,11 +239,11 @@ fn resolve_includes_recursive(
                 } else {
                     match read_include_file(
                         context.root_dir,
-                        &include_rel,
+                        &cache_key,
                         context.max_file_size_bytes,
                     )? {
                         Some(include_text) => {
-                            let key_owned = cache_key.to_path_buf();
+                            let key_owned = cache_key.clone();
                             context.stack.push(key_owned.clone());
                             let (resolved, include_guards) = resolve_includes_recursive(
                                 &include_text,
@@ -273,11 +275,14 @@ fn resolve_includes_recursive(
             None => None,
         };
 
-        append_with_budget(
-            &mut output,
-            replacement.as_deref().unwrap_or(full_match.as_str()),
-            &mut remaining_output_bytes,
-        );
+        let text = replacement.as_deref().unwrap_or(full_match.as_str());
+        append_with_budget(&mut output, text, &mut remaining_output_bytes);
+        if replacement.is_some()
+            && full_match.as_str().ends_with('\n')
+            && !text.ends_with('\n')
+        {
+            append_with_budget(&mut output, "\n", &mut remaining_output_bytes);
+        }
         last_end = full_match.end();
     }
 

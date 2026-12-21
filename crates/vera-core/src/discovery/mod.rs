@@ -264,6 +264,26 @@ fn open_regular_file_at(
     #[cfg(not(any(unix, windows)))]
     let _ = nofollow;
 
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let file = root_dir.open_with(relative_path, &opts)?;
+        let meta = file.metadata()?;
+        if nofollow
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && !meta.file_type().is_symlink()
+        {
+            // Non-symlink reparse points (e.g. OneDrive cloud placeholders or
+            // NTFS Dedup files) should be opened normally so we read real content.
+            let mut plain = CapOpenOptions::new();
+            plain.read(true);
+            root_dir.open_with(relative_path, &plain)?
+        } else {
+            file
+        }
+    };
+    #[cfg(not(windows))]
     let file = root_dir.open_with(relative_path, &opts)?;
     let meta = file.metadata()?;
     if (nofollow && meta.file_type().is_symlink()) || !meta.is_file() {
@@ -475,51 +495,17 @@ impl IncludePolicy {
         }
 
         let candidate = self.canonical_root.join(relative);
-        for decision in [
-            explain_custom_ignore_match(
-                &self.canonical_root,
-                relative,
-                self.strategy.use_veraignore,
-            )?,
-            explain_named_ignore_match(
-                &self.canonical_root,
-                relative,
-                ".ignore",
-                PathReason::DotIgnore,
-            )?,
-            if self.strategy.use_gitignore {
-                explain_named_ignore_match(
-                    &self.canonical_root,
-                    relative,
-                    ".gitignore",
-                    PathReason::Gitignore,
-                )?
-            } else {
-                IgnoreDecision::None
-            },
-            if self.strategy.use_gitignore {
-                explain_git_exclude_match(&self.canonical_root, &candidate)?
-            } else {
-                IgnoreDecision::None
-            },
-            if self.strategy.use_gitignore {
-                explain_git_global_match(&candidate)?
-            } else {
-                IgnoreDecision::None
-            },
-        ] {
-            match decision {
-                IgnoreDecision::Ignore(_) => return Ok(true),
-                IgnoreDecision::Whitelist(_) => return Ok(false),
-                IgnoreDecision::None => {}
-            }
-        }
-        Ok(false)
+        explain::is_excluded_by_ignore_rules(
+            &self.canonical_root,
+            relative,
+            &candidate,
+            &self.strategy,
+        )
     }
 }
 
 pub(crate) fn normalize_relative_include_path(path: &Path) -> Option<PathBuf> {
-    normalize_relative_path(path)
+    explain::normalize_relative_path(path)
 }
 
 /// Discover source files in a directory tree.
@@ -657,6 +643,7 @@ where
 
     let collected = Mutex::new((Vec::new(), 0usize, Vec::<String>::new()));
     walker.build_parallel().run(|| {
+        let root_for_worker = root.clone();
         let mut local = WorkerCollector {
             shared: &collected,
             files: Vec::new(),
@@ -682,7 +669,7 @@ where
                     local.errors += 1;
                     local
                         .error_prefixes
-                        .push(relative_error_prefix(ignore_error_path(&err), &root));
+                        .push(relative_error_prefix(ignore_error_path(&err), &root_for_worker));
                 }
             }
             WalkState::Continue
@@ -2333,13 +2320,13 @@ mod tests {
 
         // Parity check with discover_files.
         let discovered = discover_files(dir.path(), &default_config()).unwrap();
-        let rels: Vec<&str> = discovered
+        let rels: Vec<String> = discovered
             .files
             .iter()
-            .map(|f| f.relative_path.as_str())
+            .map(|f| f.relative_path.replace('\\', "/"))
             .collect();
-        assert!(rels.contains(&"important.log"), "{rels:?}");
-        assert!(!rels.contains(&"out/keep.rs"), "{rels:?}");
+        assert!(rels.iter().any(|r| r == "important.log"), "{rels:?}");
+        assert!(!rels.iter().any(|r| r == "out/keep.rs"), "{rels:?}");
     }
 
     #[cfg(unix)]

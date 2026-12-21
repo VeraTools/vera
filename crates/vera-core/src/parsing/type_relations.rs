@@ -365,6 +365,12 @@ fn strip_leading_comments_and_attrs(content: &str, language: Language) -> &str {
             }
         }
         if is_leading_attribute_line(trimmed, language) {
+            let leading = line.len().saturating_sub(line.trim_start().len());
+            if let Some(after_attr) = strip_leading_attribute_prefix(trimmed, language) {
+                let consumed = leading + (trimmed.len() - after_attr.len());
+                rest = &rest[consumed..];
+                continue;
+            }
             rest = &rest[line_end..];
             continue;
         }
@@ -372,6 +378,84 @@ fn strip_leading_comments_and_attrs(content: &str, language: Language) -> &str {
     }
 
     rest
+}
+
+/// Strip a single leading balanced attribute/annotation token on a line
+/// (e.g. `#[...]`, `[[...]]`, `[...]`, `@Ident(...)`), returning the remainder
+/// of the line so same-line declarations like `@Deprecated class Child` or
+/// `[Serializable] class Child` keep their declaration header.
+fn strip_leading_attribute_prefix(trimmed: &str, language: Language) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    let (open_idx, open, close) = match language {
+        Language::Rust | Language::Php if trimmed.starts_with("#[") => (1, b'[', b']'),
+        Language::Cpp if trimmed.starts_with("[[") => {
+            let mut depth = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(&trimmed[i + 1..]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        Language::CSharp if trimmed.starts_with('[') => (0, b'[', b']'),
+        Language::Java
+        | Language::Kotlin
+        | Language::TypeScript
+        | Language::JavaScript
+        | Language::Dart
+        | Language::Scala
+        | Language::Groovy
+            if trimmed.starts_with('@') =>
+        {
+            let mut i = 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+            {
+                i += 1;
+            }
+            if i == 1 {
+                return None;
+            }
+            if bytes.get(i) == Some(&b'(') {
+                let mut depth = 0usize;
+                for (j, &b) in bytes[i..].iter().enumerate() {
+                    match b {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return Some(&trimmed[i + j + 1..]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return None;
+            }
+            return Some(&trimmed[i..]);
+        }
+        _ => return None,
+    };
+
+    let mut depth = 0usize;
+    for (offset, &b) in bytes[open_idx..].iter().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(&trimmed[open_idx + offset + 1..]);
+            }
+        }
+    }
+    None
 }
 
 fn is_leading_attribute_line(trimmed: &str, language: Language) -> bool {

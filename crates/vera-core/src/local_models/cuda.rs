@@ -259,7 +259,12 @@ pub(super) fn detect_cuda_major_from_cuda_path() -> Option<u32> {
     std::env::var("CUDA_PATH")
         .ok()
         .and_then(|value| detect_cuda_major_from_cuda_path_value(&value))
-        .or_else(|| detect_cuda_major_from_cuda_path_env_vars(std::env::vars()))
+        .or_else(|| {
+            detect_cuda_major_from_cuda_path_env_vars(
+                std::env::vars_os()
+                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+            )
+        })
 }
 
 pub(super) fn detect_cuda_major_from_nvcc() -> Option<u32> {
