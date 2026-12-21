@@ -118,7 +118,7 @@ pub fn url_origin(raw: &str) -> Option<String> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
     if authority.is_empty() {
         return None;
     }
@@ -237,33 +237,117 @@ pub fn load_saved_runtime_config_or_default() -> VeraConfig {
 }
 
 pub fn load_runtime_config_from_path_or_default(config_path: &Path) -> VeraConfig {
-    match load_saved_config_from_path(config_path) {
-        Ok(stored) => stored.core_config.unwrap_or_default().with_env_overrides(),
+    load_runtime_state_lenient_from_path(config_path).1
+}
+
+/// Read `config.json` once and extract saved backend + `core_config` leniently
+/// so an unrecognized `backend` or malformed `local_embedding_model` does not
+/// discard valid `core_config` settings for long-lived MCP/watcher readers.
+fn load_runtime_state_lenient_from_path(
+    config_path: &Path,
+) -> (Option<InferenceBackend>, VeraConfig) {
+    let contents = match fs::read(config_path) {
+        Ok(contents) if !contents.is_empty() => contents,
+        Ok(_) => return (None, VeraConfig::default().with_env_overrides()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (None, VeraConfig::default().with_env_overrides());
+        }
         Err(error) => {
             tracing::warn!(
                 path = %config_path.display(),
                 error = %error,
-                "failed to load saved Vera config; falling back to defaults"
+                "failed to read saved Vera config; falling back to defaults"
             );
-            VeraConfig::default().with_env_overrides()
+            return (None, VeraConfig::default().with_env_overrides());
         }
-    }
+    };
+
+    let root: serde_json::Value = match serde_json::from_slice(&contents) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(
+                path = %config_path.display(),
+                error = %error,
+                "failed to parse saved Vera config; falling back to defaults"
+            );
+            return (None, VeraConfig::default().with_env_overrides());
+        }
+    };
+
+    let config_format = root
+        .get("config_format")
+        .and_then(|v| serde_json::from_value::<u32>(v.clone()).ok());
+
+    let core_config = match root.get("core_config") {
+        Some(value) if !value.is_null() => {
+            match serde_json::from_value::<VeraConfig>(value.clone()) {
+                Ok(mut cfg) => {
+                    cfg.embedding.upgrade_saved_defaults(config_format);
+                    cfg
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %config_path.display(),
+                        error = %error,
+                        "failed to parse core_config in saved Vera config; falling back to defaults"
+                    );
+                    VeraConfig::default()
+                }
+            }
+        }
+        _ => VeraConfig::default(),
+    };
+
+    let backend = match root.get("backend") {
+        Some(value) if !value.is_null() => {
+            match serde_json::from_value::<InferenceBackend>(value.clone()) {
+                Ok(backend) => Some(backend),
+                Err(error) => {
+                    tracing::warn!(
+                        path = %config_path.display(),
+                        error = %error,
+                        "failed to parse backend in saved Vera config; ignoring saved backend"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let local_mode = root
+        .get("local_mode")
+        .and_then(|v| serde_json::from_value::<bool>(v.clone()).ok());
+    let saved_backend = backend.or(match local_mode {
+        Some(true) => Some(InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu)),
+        Some(false) => Some(InferenceBackend::Api),
+        None => None,
+    });
+
+    (saved_backend, core_config.with_env_overrides())
+}
+
+/// Resolve the effective backend and runtime config from a single lenient read
+/// of `config.json` (used by MCP and file watchers).
+pub fn resolve_runtime_backend_and_config(
+    cli_backend: Option<InferenceBackend>,
+) -> (InferenceBackend, VeraConfig) {
+    let (saved_backend, config) = match config_path() {
+        Ok(path) => load_runtime_state_lenient_from_path(&path),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not resolve Vera config path; using defaults");
+            (None, VeraConfig::default().with_env_overrides())
+        }
+    };
+    (
+        super::resolve_backend_with_saved(cli_backend, saved_backend),
+        config,
+    )
 }
 
 /// Resolve the effective backend for processes (such as MCP) that do not mutate
 /// `std::env` at startup: `VERA_BACKEND` > `VERA_LOCAL=1` > saved `config.json` > `Api`.
 pub fn resolve_runtime_backend(cli_backend: Option<InferenceBackend>) -> InferenceBackend {
-    let saved = match load_saved_config() {
-        Ok(cfg) => saved_backend_from_config(&cfg),
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "failed to read saved backend from config.json; using env/default backend"
-            );
-            None
-        }
-    };
-    super::resolve_backend_with_saved(cli_backend, saved)
+    resolve_runtime_backend_and_config(cli_backend).0
 }
 
 /// Serialize read-modify-write state mutations under `<vera_dir>/.state.lock`.
@@ -332,7 +416,8 @@ pub fn save_api_setup(
 ) -> Result<()> {
     with_state_lock(|| {
         let mut config = load_saved_config()?;
-        let mut secrets = load_saved_secrets()?;
+        let previous_secrets = load_saved_secrets()?;
+        let mut secrets = previous_secrets.clone();
 
         secrets.embedding_api_key = Some(embedding.api_key.clone());
         secrets.embedding_api_origin = url_origin(&embedding.base_url);
@@ -351,7 +436,11 @@ pub fn save_api_setup(
             base_url: cfg.base_url.clone(),
             model_id: cfg.model_id.clone(),
         });
-        save_config(&config)
+        if let Err(err) = save_config(&config) {
+            let _ = save_secrets(&previous_secrets);
+            return Err(err);
+        }
+        Ok(())
     })
 }
 
@@ -533,89 +622,109 @@ where
     let mut clears: Vec<&'static str> = Vec::new();
     let mut reranker_populated = previous_reranker.clone();
 
-    let mut push_set = |key: &'static str, value: &str| {
-        if force || current_env(key).is_none() {
+    let mut push_set_if = |key: &'static str, value: &str, force_key: bool| {
+        if force || force_key || current_env(key).is_none() {
             sets.push((key, value.to_string()));
         }
     };
 
     // Backend & VERA_LOCAL precedence: when `!force` and the shell explicitly
-    // set `VERA_LOCAL` (e.g. `VERA_LOCAL=1`) without `VERA_BACKEND`, do not
-    // inject saved `VERA_BACKEND` over the shell's explicit local-mode request.
+    // set a truthy `VERA_LOCAL` (`1` or `true`) without a valid `VERA_BACKEND`,
+    // do not inject saved `VERA_BACKEND` over the shell's local-mode request.
+    let shell_backend_valid = current_env("VERA_BACKEND")
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<InferenceBackend>().ok())
+        .is_some();
     let shell_local_override = !force
-        && current_env("VERA_BACKEND").is_none()
+        && !shell_backend_valid
         && current_env("VERA_LOCAL")
             .as_deref()
-            .is_some_and(|v| !v.trim().is_empty());
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
 
     if let Some(backend) = config.backend {
         if !shell_local_override {
-            push_set("VERA_BACKEND", &backend.to_string());
+            push_set_if("VERA_BACKEND", &backend.to_string(), !shell_backend_valid);
         }
-        push_set("VERA_LOCAL", if backend.is_local() { "1" } else { "0" });
+        push_set_if(
+            "VERA_LOCAL",
+            if backend.is_local() { "1" } else { "0" },
+            false,
+        );
     } else if let Some(local_mode) = config.local_mode {
-        push_set("VERA_LOCAL", if local_mode { "1" } else { "0" });
+        push_set_if("VERA_LOCAL", if local_mode { "1" } else { "0" }, false);
     }
 
     // Embedding endpoint & origin-bound API key.
     if let Some(embedding) = config.embedding_api.as_ref() {
-        push_set("EMBEDDING_MODEL_BASE_URL", &embedding.base_url);
-        push_set("EMBEDDING_MODEL_ID", &embedding.model_id);
+        push_set_if("EMBEDDING_MODEL_BASE_URL", &embedding.base_url, false);
+        push_set_if("EMBEDDING_MODEL_ID", &embedding.model_id, false);
     }
     if let Some(api_key) = secrets.embedding_api_key.as_deref() {
         let shell_url = current_env("EMBEDDING_MODEL_BASE_URL");
-        let saved_origin_src = secrets
-            .embedding_api_origin
-            .as_deref()
-            .or_else(|| config.embedding_api.as_ref().map(|e| e.base_url.as_str()));
-        let key_allowed = if force || shell_url.is_none() {
-            true
-        } else if let (Some(shell_url), Some(saved_src)) = (shell_url.as_deref(), saved_origin_src)
-        {
-            if origins_match(shell_url, saved_src) {
-                true
-            } else {
+        let saved_url = config.embedding_api.as_ref().map(|e| e.base_url.as_str());
+        let effective_url = if force {
+            saved_url
+        } else {
+            shell_url.as_deref().or(saved_url)
+        };
+        let saved_origin_src = secrets.embedding_api_origin.as_deref().or(saved_url);
+        let key_allowed = match (effective_url, saved_origin_src) {
+            (Some(eff_url), Some(saved_src)) => {
+                if origins_match(eff_url, saved_src) {
+                    true
+                } else {
+                    tracing::warn!(
+                        "EMBEDDING_MODEL_BASE_URL origin differs from saved credential origin; refusing to reuse saved EMBEDDING_MODEL_API_KEY"
+                    );
+                    false
+                }
+            }
+            (None, None) => true,
+            _ => {
                 tracing::warn!(
-                    "EMBEDDING_MODEL_BASE_URL origin differs from saved credential origin; refusing to reuse saved EMBEDDING_MODEL_API_KEY"
+                    "EMBEDDING_MODEL_BASE_URL has no verifiable matching saved credential origin; refusing to reuse saved EMBEDDING_MODEL_API_KEY"
                 );
                 false
             }
-        } else {
-            tracing::warn!(
-                "EMBEDDING_MODEL_BASE_URL overridden without a verifiable saved credential origin; refusing to reuse saved EMBEDDING_MODEL_API_KEY"
-            );
-            false
         };
         if key_allowed {
-            push_set("EMBEDDING_MODEL_API_KEY", api_key);
+            push_set_if("EMBEDDING_MODEL_API_KEY", api_key, false);
         }
     }
 
     // Reranker endpoint & origin-bound API key.
     let reranker_shell_url = current_env("RERANKER_MODEL_BASE_URL");
+    let reranker_saved_url = config.reranker_api.as_ref().map(|e| e.base_url.as_str());
+    let reranker_effective_url = if force {
+        reranker_saved_url
+    } else {
+        reranker_shell_url.as_deref().or(reranker_saved_url)
+    };
     let reranker_saved_origin_src = secrets
         .reranker_api_origin
         .as_deref()
-        .or_else(|| config.reranker_api.as_ref().map(|e| e.base_url.as_str()));
+        .or(reranker_saved_url);
     let reranker_key = secrets.reranker_api_key.as_deref().filter(|_| {
-        if force || reranker_shell_url.is_none() {
-            true
-        } else if let (Some(shell_url), Some(saved_src)) =
-            (reranker_shell_url.as_deref(), reranker_saved_origin_src)
-        {
-            if origins_match(shell_url, saved_src) {
-                true
-            } else {
+        match (reranker_effective_url, reranker_saved_origin_src) {
+            (Some(eff_url), Some(saved_src)) => {
+                if origins_match(eff_url, saved_src) {
+                    true
+                } else {
+                    tracing::warn!(
+                        "RERANKER_MODEL_BASE_URL origin differs from saved credential origin; refusing to reuse saved RERANKER_MODEL_API_KEY"
+                    );
+                    false
+                }
+            }
+            (None, None) => true,
+            _ => {
                 tracing::warn!(
-                    "RERANKER_MODEL_BASE_URL origin differs from saved credential origin; refusing to reuse saved RERANKER_MODEL_API_KEY"
+                    "RERANKER_MODEL_BASE_URL has no verifiable matching saved credential origin; refusing to reuse saved RERANKER_MODEL_API_KEY"
                 );
                 false
             }
-        } else {
-            tracing::warn!(
-                "RERANKER_MODEL_BASE_URL overridden without a verifiable saved credential origin; refusing to reuse saved RERANKER_MODEL_API_KEY"
-            );
-            false
         }
     });
 
@@ -844,6 +953,35 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == "EMBEDDING_MODEL_API_KEY" && v == "sk-secret-a")
         );
+
+        // Backslash authority smuggling must not match the trusted origin.
+        assert_ne!(
+            url_origin("https://evil.example\\@provider-a.example/v1"),
+            url_origin("https://provider-a.example/v1")
+        );
+
+        // Mismatched saved credential origin vs saved endpoint must be rejected even without shell URL or with force=true.
+        let mismatched_secrets = StoredSecrets {
+            embedding_api_key: Some("sk-secret-b".into()),
+            embedding_api_origin: url_origin("https://provider-b.example/v1"),
+            reranker_api_key: Some("sk-rerank-b".into()),
+            reranker_api_origin: url_origin("https://rerank-b.example/v1"),
+        };
+        for force in [false, true] {
+            let plan_mismatch = resolve_saved_env_plan(
+                &config,
+                &mismatched_secrets,
+                |_| None,
+                &[None, None, None],
+                force,
+            );
+            assert!(
+                !plan_mismatch.sets.iter().any(|(k, _)| {
+                    *k == "EMBEDDING_MODEL_API_KEY" || *k == "RERANKER_MODEL_API_KEY"
+                }),
+                "mismatched saved origin must not attach saved key (force={force}): {plan_mismatch:?}"
+            );
+        }
     }
 
     #[test]
