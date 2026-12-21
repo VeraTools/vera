@@ -427,14 +427,53 @@ impl MetadataStore {
         Ok(())
     }
 
+    /// Run a closure inside a single SQLite transaction, joining any
+    /// already-active transaction on this connection.
+    pub(crate) fn in_transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        if self.conn.is_autocommit() {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .context("failed to begin metadata transaction")?;
+            let result = f(self)?;
+            tx.commit()
+                .context("failed to commit metadata transaction")?;
+            Ok(result)
+        } else {
+            f(self)
+        }
+    }
+
+    /// Open an existing metadata store read-only and verify index completeness.
+    #[allow(
+        dead_code,
+        reason = "Used by public read paths across storage and retrieval"
+    )]
+    pub(crate) fn open_validated_readonly(idx_dir: &std::path::Path) -> Result<Self> {
+        let store = Self::open_existing(&idx_dir.join("metadata.db"))?;
+        crate::indexing::freshness::ensure_index_complete_with_store(idx_dir, &store)?;
+        Ok(store)
+    }
+
+    /// Return any tracked paths still marked dirty (`content_hash = ''`) by an
+    /// interrupted incremental update.
+    pub(crate) fn dirty_file_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT file_path FROM file_hashes WHERE content_hash = '' ORDER BY file_path",
+            )
+            .context("failed to prepare dirty file paths query")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .context("failed to query dirty file paths")?;
+        collect_rows(rows)
+    }
+
     /// Insert a batch of chunks into the store.
     pub fn insert_chunks(&self, chunks: &[Chunk]) -> Result<()> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin transaction")?;
-        {
-            let mut stmt = self
+        self.in_transaction(|store| {
+            let mut stmt = store
                 .conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO chunks
@@ -458,9 +497,8 @@ impl MetadataStore {
                 ])
                 .with_context(|| format!("failed to insert chunk: {}", chunk.id))?;
             }
-        }
-        tx.commit().context("failed to commit chunk inserts")?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Get a chunk by its ID.
@@ -934,32 +972,32 @@ impl MetadataStore {
         chunk_paths: &[&str],
         deleted_paths: &[String],
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin metadata cleanup")?;
-        for sql in [
-            "DELETE FROM [references] WHERE file_path = ?1",
-            "DELETE FROM type_relations WHERE file_path = ?1",
-            "DELETE FROM file_index_state WHERE file_path = ?1",
-        ] {
-            let mut stmt = tx.prepare_cached(sql)?;
-            for path in touched_paths {
-                stmt.execute([path])
-                    .with_context(|| format!("failed to clean parse data for {path}"))?;
+        self.in_transaction(|store| {
+            for sql in [
+                "DELETE FROM [references] WHERE file_path = ?1",
+                "DELETE FROM type_relations WHERE file_path = ?1",
+                "DELETE FROM file_index_state WHERE file_path = ?1",
+            ] {
+                let mut stmt = store.conn.prepare_cached(sql)?;
+                for path in touched_paths {
+                    stmt.execute([path])
+                        .with_context(|| format!("failed to clean parse data for {path}"))?;
+                }
             }
-        }
-        {
-            let mut chunks = tx.prepare_cached("DELETE FROM chunks WHERE file_path = ?1")?;
+            let mut chunks = store
+                .conn
+                .prepare_cached("DELETE FROM chunks WHERE file_path = ?1")?;
             for path in chunk_paths {
                 chunks.execute([path])?;
             }
-            let mut hashes = tx.prepare_cached("DELETE FROM file_hashes WHERE file_path = ?1")?;
+            let mut hashes = store
+                .conn
+                .prepare_cached("DELETE FROM file_hashes WHERE file_path = ?1")?;
             for path in deleted_paths {
                 hashes.execute([path])?;
             }
-        }
-        tx.commit().context("failed to commit metadata cleanup")
+            Ok(())
+        })
     }
 
     /// Delete all chunks associated with a file path.
@@ -995,12 +1033,8 @@ impl MetadataStore {
 
     /// Insert or replace a batch of file states.
     pub fn insert_file_states(&self, states: &[FileIndexState]) -> Result<()> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin file state transaction")?;
-        {
-            let mut stmt = self
+        self.in_transaction(|store| {
+            let mut stmt = store
                 .conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO file_index_state
@@ -1020,9 +1054,8 @@ impl MetadataStore {
                 ])
                 .with_context(|| format!("failed to insert file state: {}", state.file_path))?;
             }
-        }
-        tx.commit().context("failed to commit file state inserts")?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Delete file state for a path.
@@ -1183,12 +1216,9 @@ impl MetadataStore {
             return Ok(());
         }
 
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin file hash batch transaction")?;
-        {
-            let mut stmt = tx
+        self.in_transaction(|store| {
+            let mut stmt = store
+                .conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO file_hashes (file_path, content_hash, file_stamp)
                      VALUES (?1, ?2, ?3)",
@@ -1198,9 +1228,8 @@ impl MetadataStore {
                 stmt.execute(params![file_path, hash, stamp])
                     .with_context(|| format!("failed to set file hash: {file_path}"))?;
             }
-        }
-        tx.commit().context("failed to commit file hash batch")?;
-        Ok(())
+            Ok(())
+        })
     }
 
     fn ensure_file_stamp_column(&self) -> Result<()> {
@@ -1239,17 +1268,15 @@ impl MetadataStore {
         if stamps.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(
+        self.in_transaction(|store| {
+            let mut stmt = store.conn.prepare_cached(
                 "UPDATE file_hashes SET file_stamp=?3 WHERE file_path=?1 AND content_hash=?2",
             )?;
             for (path, hash, stamp) in stamps {
                 stmt.execute(params![path, hash, stamp])?;
             }
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Freshness must never wait for an index writer or require writable metadata.
@@ -1307,12 +1334,9 @@ impl MetadataStore {
             return Ok(());
         }
 
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin parse artifacts batch transaction")?;
-        {
-            let mut ref_stmt = tx
+        self.in_transaction(|store| {
+            let mut ref_stmt = store
+                .conn
                 .prepare_cached(
                     "INSERT INTO [references] (file_path, line, callee, caller, qualifier)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1326,7 +1350,8 @@ impl MetadataStore {
                 }
             }
 
-            let mut relation_stmt = tx
+            let mut relation_stmt = store
+                .conn
                 .prepare_cached(
                     "INSERT INTO type_relations (file_path, line, owner, target, kind)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1347,10 +1372,8 @@ impl MetadataStore {
                         })?;
                 }
             }
-        }
-        tx.commit()
-            .context("failed to commit parse artifacts batch")?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Delete all references for a given file.

@@ -2134,6 +2134,27 @@ impl VectorStore {
         self.replace_batch(&[], items)
     }
 
+    /// Remove all matching file paths (validating the `:{chunk_index}[:{part}]`
+    /// suffix so a file named `a.rs` never deletes vectors for `a.rs:other.rs`)
+    /// and insert replacements in one transaction and one sidecar publication.
+    pub(crate) fn replace_files_batch(
+        &self,
+        file_paths: &[&str],
+        items: &[(&str, &[f32])],
+    ) -> Result<()> {
+        self.replace_batch_inner(
+            file_paths.is_empty(),
+            |tx| {
+                let mut tombstones = Vec::new();
+                for &file_path in file_paths {
+                    tombstones.extend(rowids_for_file_path(tx, file_path)?);
+                }
+                Ok(tombstones)
+            },
+            items,
+        )
+    }
+
     /// Remove all matching file prefixes and insert replacements in one
     /// transaction and one sidecar publication. Prefix scans hold the writer
     /// reservation, so matching concurrent inserts cannot escape cleanup.
@@ -2142,7 +2163,26 @@ impl VectorStore {
         prefixes: &[String],
         items: &[(&str, &[f32])],
     ) -> Result<()> {
-        if items.is_empty() && prefixes.is_empty() {
+        self.replace_batch_inner(
+            prefixes.is_empty(),
+            |tx| {
+                let mut tombstones = Vec::new();
+                for prefix in prefixes {
+                    tombstones.extend(rowids_with_prefix(tx, prefix)?);
+                }
+                Ok(tombstones)
+            },
+            items,
+        )
+    }
+
+    fn replace_batch_inner(
+        &self,
+        no_deletions: bool,
+        collect_tombstones: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Vec<i64>>,
+        items: &[(&str, &[f32])],
+    ) -> Result<()> {
+        if items.is_empty() && no_deletions {
             return Ok(());
         }
         for (chunk_id, vector) in items {
@@ -2158,10 +2198,7 @@ impl VectorStore {
         )
         .context("failed to begin vector insert transaction")?;
         flat.refresh(&tx)?;
-        let mut tombstones = Vec::new();
-        for prefix in prefixes {
-            tombstones.extend(rowids_with_prefix(&tx, prefix)?);
-        }
+        let tombstones = collect_tombstones(&tx)?;
         delete_rows(&tx, &tombstones)?;
         let mut flat_inserts = Vec::with_capacity(items.len());
         {
@@ -2639,6 +2676,57 @@ impl Drop for VectorBulkWriter {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+fn is_chunk_id_for_file_path(chunk_id: &str, file_path: &str) -> bool {
+    let Some(suffix) = chunk_id
+        .strip_prefix(file_path)
+        .and_then(|rest| rest.strip_prefix(':'))
+    else {
+        return false;
+    };
+    let mut parts = suffix.split(':');
+    let first_ok = parts
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let second_ok = match parts.next() {
+        None => true,
+        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
+    };
+    first_ok && second_ok && parts.next().is_none()
+}
+
+/// Rowids whose `chunk_id` belongs strictly to `file_path` (`"{file_path}:{idx}"`
+/// or `"{file_path}:{idx}:{part}"`), via an indexed range scan.
+fn rowids_for_file_path(conn: &Connection, file_path: &str) -> Result<Vec<i64>> {
+    let prefix = format!("{file_path}:");
+    let upper = prefix_upper_bound(&prefix);
+    let (sql, args): (&str, Vec<&dyn rusqlite::ToSql>) = match &upper {
+        Some(upper) => (
+            "SELECT rowid, chunk_id FROM chunk_id_map WHERE chunk_id >= ?1 AND chunk_id < ?2",
+            vec![&prefix, upper],
+        ),
+        None => (
+            "SELECT rowid, chunk_id FROM chunk_id_map WHERE chunk_id >= ?1",
+            vec![&prefix],
+        ),
+    };
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .context("failed to prepare file-path delete query")?;
+    let rows = stmt
+        .query_map(args.as_slice(), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .context("failed to query chunks by file path")?;
+    let mut matched = Vec::new();
+    for row in rows {
+        let (rowid, chunk_id) = row.context("failed to collect file-path results")?;
+        if is_chunk_id_for_file_path(&chunk_id, file_path) {
+            matched.push(rowid);
+        }
+    }
+    Ok(matched)
 }
 
 /// Rowids of every `chunk_id` starting with `prefix`, via a range scan.
@@ -3359,6 +3447,23 @@ mod tests {
         assert_eq!(store.count().unwrap(), 1);
         let remaining = store.search(&[0.0, 1.0, 0.0, 0.0], 1).unwrap();
         assert_eq!(remaining[0].chunk_id, "src/cafz.rs:0");
+    }
+
+    #[test]
+    fn replace_files_batch_does_not_delete_colon_prefixed_sibling_file() {
+        let store = VectorStore::open_in_memory(4).unwrap();
+        store
+            .insert_batch(&[
+                ("a.rs:0", &[1.0, 0.0, 0.0, 0.0]),
+                ("a.rs:0:1", &[0.9, 0.1, 0.0, 0.0]),
+                ("a.rs:other.rs:0", &[0.0, 1.0, 0.0, 0.0]),
+            ])
+            .unwrap();
+        store.replace_files_batch(&["a.rs"], &[]).unwrap();
+        assert_eq!(store.count().unwrap(), 1);
+        let remaining = store.search(&[0.0, 1.0, 0.0, 0.0], 5).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].chunk_id, "a.rs:other.rs:0");
     }
 
     #[test]

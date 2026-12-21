@@ -27,15 +27,18 @@ pub(super) fn ensure(root: &Path) {
         }
     };
     static HANDLED_ROOTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    let mut handled = HANDLED_ROOTS.get_or_init(Mutex::default).lock().unwrap();
-    if handled.contains(&root) {
-        return;
+    let handled_roots = HANDLED_ROOTS.get_or_init(Mutex::default);
+    {
+        let handled = handled_roots.lock().unwrap();
+        if handled.contains(&root) {
+            return;
+        }
     }
     if let Err(error) = ensure_excluded(&root) {
         tracing::debug!(%error, "could not exclude Vera index files from git");
     }
     // Failed attempts count too, so watch updates never repeatedly spawn git.
-    handled.insert(root);
+    handled_roots.lock().unwrap().insert(root);
 }
 
 fn git_command(root: &Path) -> Command {

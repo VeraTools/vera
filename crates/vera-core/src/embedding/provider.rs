@@ -1473,7 +1473,7 @@ where
                 key
             })
             .collect();
-        let hits = checkpoint.lookup(&lookup_keys);
+        let hits = checkpoint.lookup_async(lookup_keys).await;
         if cancel.is_cancelled() {
             return Err(EmbeddingError::Cancelled);
         }
@@ -1584,11 +1584,9 @@ where
                     .iter()
                     .map(|(index, _, vector)| (keys[*index], vector.as_slice()))
                     .collect();
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return stop(terminal_error),
-                    _ = checkpoint.store(&saved) => {}
-                }
+                // Always await the local SQLite checkpoint commit so cancelling
+                // never detaches a blocking write handle past IndexLock drop.
+                checkpoint.store(&saved).await;
             }
             if cancel.is_cancelled() {
                 return stop(terminal_error);

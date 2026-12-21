@@ -196,15 +196,48 @@ fn display_for_effective_done(parsing_done: Option<usize>, effective_done: usize
     }
 }
 
+#[derive(Debug, Default)]
+struct EmbedProgressCore {
+    parsing_done: Option<usize>,
+    last_done: usize,
+    last_display: Option<EmbedDisplay>,
+}
+
+impl EmbedProgressCore {
+    fn on_parsing_done(&mut self, chunk_count: usize) {
+        self.parsing_done = Some(chunk_count);
+    }
+
+    fn on_embedding_progress(&mut self, done: usize) -> EmbedDisplay {
+        // `done` must be monotonic; callers should ensure this, but we
+        // track it for debugging. The total carried by the event is
+        // intentionally ignored while parsing is open — it is the
+        // per-window parsed count and would imply a recalculating
+        // denominator if shown.
+        // Render-layer clamp: never show a backward percentage even if
+        // the pipeline emits a backward `done`. We warn and keep the
+        // display at `last_done` so the percentage cannot retreat.
+        let effective_done = clamp_effective_done(&mut self.last_done, done);
+        let display = display_for_effective_done(self.parsing_done, effective_done);
+        self.last_display = Some(display.clone());
+        display
+    }
+
+    fn on_embedding_done(&mut self, count: usize) -> EmbedDisplay {
+        let clamped = clamp_done_count(&mut self.last_done, count);
+        let display = EmbedDisplay::Done { count: clamped };
+        self.last_display = Some(display.clone());
+        display
+    }
+}
+
 /// Pure state machine for honest denominator rendering.
 ///
 /// It observes the `IndexProgress` stream and decides whether the embed
 /// indicator is indeterminate or determinate, and what fixed total to use.
 #[derive(Debug, Default)]
 pub struct HonestProgressTracker {
-    parsing_done: Option<usize>,
-    last_done: usize,
-    last_display: Option<EmbedDisplay>,
+    core: EmbedProgressCore,
 }
 
 impl HonestProgressTracker {
@@ -216,63 +249,41 @@ impl HonestProgressTracker {
     /// should be rendered for it, if any. Non-embedding events return `None`.
     pub fn handle(&mut self, event: &IndexProgress) -> Option<EmbedDisplay> {
         match event {
-            IndexProgress::DiscoveryDone { .. } => None,
+            IndexProgress::DiscoveryDone { .. } | IndexProgress::StorageDone => None,
             IndexProgress::ParsingDone { chunk_count } => {
-                self.parsing_done = Some(*chunk_count);
+                self.core.on_parsing_done(*chunk_count);
                 None
             }
             IndexProgress::EmbeddingProgress { done, .. } => {
-                // `done` must be monotonic; callers should ensure this, but we
-                // track it for debugging. The total carried by the event is
-                // intentionally ignored while parsing is open — it is the
-                // per-window parsed count and would imply a recalculating
-                // denominator if shown.
-                // Render-layer clamp: never show a backward percentage even if
-                // the pipeline emits a backward `done`. We warn and keep the
-                // display at `last_done` so the percentage cannot retreat.
-                let effective_done = clamp_effective_done(&mut self.last_done, *done);
-                let display = display_for_effective_done(self.parsing_done, effective_done);
-                self.last_display = Some(display.clone());
-                Some(display)
+                Some(self.core.on_embedding_progress(*done))
             }
-            IndexProgress::EmbeddingDone { count } => {
-                let clamped = clamp_done_count(&mut self.last_done, *count);
-                let display = EmbedDisplay::Done { count: clamped };
-                self.last_display = Some(display.clone());
-                Some(display)
-            }
-            IndexProgress::StorageDone => None,
+            IndexProgress::EmbeddingDone { count } => Some(self.core.on_embedding_done(*count)),
         }
     }
 
     /// Whether parsing has completed and the fixed total is known.
     pub fn is_parsing_done(&self) -> bool {
-        self.parsing_done.is_some()
+        self.core.parsing_done.is_some()
     }
 
     /// Fixed total if parsing is done, otherwise `None`.
     pub fn fixed_total(&self) -> Option<usize> {
-        self.parsing_done
+        self.core.parsing_done
     }
 
     /// Last embed display, if any.
     pub fn last_display(&self) -> Option<&EmbedDisplay> {
-        self.last_display.as_ref()
+        self.core.last_display.as_ref()
     }
 }
 
 /// Equivalent tracker for the update path.
 ///
 /// Update progress has the same honesty contract: no growing denominator
-/// presented as a fixed total. The incremental update pipeline parses all
-/// changed files before embedding, so `ParsingDone` typically arrives before
-/// any `EmbeddingProgress`, but the tracker handles the general case (and
-/// preserves the contract if the update pipeline ever becomes windowed).
+/// presented as a fixed total.
 #[derive(Debug, Default)]
 pub struct UpdateProgressTracker {
-    parsing_done: Option<usize>,
-    last_done: usize,
-    last_display: Option<EmbedDisplay>,
+    core: EmbedProgressCore,
 }
 
 impl UpdateProgressTracker {
@@ -282,39 +293,31 @@ impl UpdateProgressTracker {
 
     pub fn handle(&mut self, event: &UpdateProgress) -> Option<EmbedDisplay> {
         match event {
-            UpdateProgress::DiscoveryDone { .. } => None,
-            UpdateProgress::ClassificationDone { .. } => None,
+            UpdateProgress::DiscoveryDone { .. }
+            | UpdateProgress::ClassificationDone { .. }
+            | UpdateProgress::StorageDone => None,
             UpdateProgress::ParsingDone { chunk_count, .. } => {
-                self.parsing_done = Some(*chunk_count);
+                self.core.on_parsing_done(*chunk_count);
                 None
             }
             UpdateProgress::EmbeddingProgress { done, .. } => {
-                let effective_done = clamp_effective_done(&mut self.last_done, *done);
-                let display = display_for_effective_done(self.parsing_done, effective_done);
-                self.last_display = Some(display.clone());
-                Some(display)
+                Some(self.core.on_embedding_progress(*done))
             }
-            UpdateProgress::EmbeddingDone { count } => {
-                let clamped = clamp_done_count(&mut self.last_done, *count);
-                let display = EmbedDisplay::Done { count: clamped };
-                self.last_display = Some(display.clone());
-                Some(display)
-            }
-            UpdateProgress::StorageDone => None,
+            UpdateProgress::EmbeddingDone { count } => Some(self.core.on_embedding_done(*count)),
         }
     }
 
     pub fn is_parsing_done(&self) -> bool {
-        self.parsing_done.is_some()
+        self.core.parsing_done.is_some()
     }
 
     pub fn fixed_total(&self) -> Option<usize> {
-        self.parsing_done
+        self.core.parsing_done
     }
 
     /// Last embed display, if any (mirrors HonestProgressTracker).
     pub fn last_display(&self) -> Option<&EmbedDisplay> {
-        self.last_display.as_ref()
+        self.core.last_display.as_ref()
     }
 }
 

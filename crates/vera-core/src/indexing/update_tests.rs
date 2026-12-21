@@ -24,7 +24,7 @@ use crate::storage::metadata::{FileIndexState, FileIndexStatus, MetadataStore};
 use crate::storage::vector::VectorStore;
 use crate::types::Language;
 
-use super::{PreparedFile, collect_prepared_results, content_hash, processed_file_counts};
+use super::{PreparedFile, content_hash, processed_file_counts};
 
 fn default_config() -> VeraConfig {
     VeraConfig::default()
@@ -288,7 +288,6 @@ fn parallel_results_keep_parse_error_files_in_input_order() {
         path: path.to_string(),
         hash: format!("hash-{path}"),
         stamp: None,
-        modified: true,
         chunks: Vec::new(),
         references: Vec::new(),
         type_relations: Vec::new(),
@@ -305,14 +304,26 @@ fn parallel_results_keep_parse_error_files_in_input_order() {
         file_path: "broken.rs".to_string(),
         error: "parse failed".to_string(),
     };
-
-    let (prepared_files, parse_errors) = collect_prepared_results(vec![
-        (prepared("ok.rs", FileIndexStatus::Indexed), None),
-        (
-            prepared("broken.rs", FileIndexStatus::ParseError),
-            Some(error),
-        ),
-    ]);
+    let outcomes = vec![
+        super::ParsedFileOutcome::Parsed {
+            file: Box::new(prepared("ok.rs", FileIndexStatus::Indexed)),
+            parse_error: None,
+        },
+        super::ParsedFileOutcome::Parsed {
+            file: Box::new(prepared("broken.rs", FileIndexStatus::ParseError)),
+            parse_error: Some(error),
+        },
+    ];
+    let mut prepared_files = Vec::new();
+    let mut parse_errors = Vec::new();
+    for outcome in outcomes {
+        if let super::ParsedFileOutcome::Parsed { file, parse_error } = outcome {
+            if let Some(err) = parse_error {
+                parse_errors.push(err);
+            }
+            prepared_files.push(*file);
+        }
+    }
 
     assert_eq!(
         prepared_files
@@ -1391,4 +1402,93 @@ async fn cpp_header_language_is_consistent_after_index_and_update() {
         .unwrap();
     assert_eq!(metadata.file_states().unwrap()[0].language, "c");
     assert_chunk_language(Language::C);
+}
+
+#[test]
+fn discovery_error_prefix_defers_deletions_for_affected_subtree() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("keep.rs"), "pub fn keep() {}\n").unwrap();
+    let mut discovery =
+        crate::discovery::discover_files(dir.path(), &crate::config::IndexingConfig::default())
+            .unwrap();
+    discovery.error_prefixes.push("blocked".to_string());
+    let mut stored = std::collections::HashMap::new();
+    stored.insert(
+        "keep.rs".to_string(),
+        crate::storage::metadata::FileFingerprint {
+            content_hash: content_hash("pub fn keep() {}\n"),
+            file_stamp: None,
+        },
+    );
+    stored.insert(
+        "blocked/secret.rs".to_string(),
+        crate::storage::metadata::FileFingerprint {
+            content_hash: "abc".to_string(),
+            file_stamp: None,
+        },
+    );
+    stored.insert(
+        "actually_deleted.rs".to_string(),
+        crate::storage::metadata::FileFingerprint {
+            content_hash: "def".to_string(),
+            file_stamp: None,
+        },
+    );
+    let classified = crate::indexing::freshness::classify_files(
+        &discovery,
+        &stored,
+        dir.path(),
+        crate::config::IndexingConfig::default().max_file_size_bytes,
+        false,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(classified.deleted, vec!["actually_deleted.rs".to_string()]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn repair_refuses_to_certify_complete_when_dirty_file_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, provider, config, _) = indexed_repo(&[
+        ("good.rs", "pub fn good() {}\n"),
+        ("dirty.rs", "pub fn dirty() {}\n"),
+    ])
+    .await;
+    let idx = index_dir(dir.path());
+    let metadata = MetadataStore::open(&idx.join("metadata.db")).unwrap();
+    // Simulate an interrupted update that left `dirty.rs` blanked and index incomplete.
+    metadata
+        .set_index_meta(crate::indexing::freshness::INDEX_COMPLETE_KEY, "0")
+        .unwrap();
+    metadata.set_file_hash("dirty.rs", "").unwrap();
+    drop(metadata);
+
+    let dirty_path = dir.path().join("dirty.rs");
+    let orig_mode = fs::metadata(&dirty_path).unwrap().permissions().mode();
+    fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Only assert if the current user cannot still read chmod 000 files (e.g. non-root).
+    let unreadable = fs::read(&dirty_path).is_err();
+    if unreadable {
+        let err = update_repository(dir.path(), &provider, &config, "mock-model")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("dirty.rs"),
+            "expected error naming unreadable dirty file, got: {err:#}"
+        );
+        let metadata = MetadataStore::open_existing(&idx.join("metadata.db")).unwrap();
+        assert_eq!(
+            metadata
+                .get_index_meta(crate::indexing::freshness::INDEX_COMPLETE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("0"),
+            "incomplete marker must stay 0 when dirty files remain unreadable"
+        );
+    }
+
+    fs::set_permissions(&dirty_path, fs::Permissions::from_mode(orig_mode)).unwrap();
 }

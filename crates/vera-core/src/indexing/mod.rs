@@ -11,6 +11,7 @@ pub mod estimate;
 pub(crate) mod file_stamp;
 pub mod freshness;
 mod git_exclude;
+pub(crate) mod ingest;
 pub mod lock;
 pub mod pipeline;
 pub mod progress;
@@ -82,6 +83,75 @@ fn usable_index_exists_inner(repo_root: &std::path::Path, lock_held: bool) -> bo
         && freshness::ensure_index_chunking_compatible(&store, repo_root).is_ok()
 }
 
+/// Refuse to overwrite a usable index unless `replace_existing` is set, and
+/// refuse to create or replace an index that overlaps `VERA_HOME` or an
+/// existing Vera home directory containing config/credentials/models.
+pub fn ensure_not_vera_home(idx_dir: &std::path::Path) -> anyhow::Result<()> {
+    let canonical_idx = canonicalize_allowing_missing(idx_dir);
+
+    if let Ok(vera_home) = crate::local_models::vera_home_dir() {
+        let canonical_home = canonicalize_allowing_missing(&vera_home);
+        if paths_overlap(&canonical_idx, &canonical_home) {
+            anyhow::bail!(
+                "refusing to index into {} because it overlaps VERA_HOME ({}); choose a project directory instead",
+                idx_dir.display(),
+                vera_home.display()
+            );
+        }
+    }
+
+    if let Some(user_home) = dirs::home_dir() {
+        let legacy_home = canonicalize_allowing_missing(&user_home.join(".vera"));
+        if paths_overlap(&canonical_idx, &legacy_home) {
+            anyhow::bail!(
+                "refusing to index into {} because it overlaps the legacy Vera home directory ({}); choose a project directory instead",
+                idx_dir.display(),
+                legacy_home.display()
+            );
+        }
+    }
+
+    // Also guard any directory that already contains Vera home payloads
+    // without an index `metadata.db` (e.g., if `VERA_HOME` changed).
+    if idx_dir.is_dir() && !idx_dir.join("metadata.db").is_file() {
+        const HOME_SENTINELS: [&str; 5] =
+            ["config.json", "credentials.json", "models", "lib", "venv"];
+        if HOME_SENTINELS
+            .iter()
+            .any(|name| idx_dir.join(name).exists())
+        {
+            anyhow::bail!(
+                "refusing to overwrite {} because it contains Vera home files (config/credentials/models) rather than a repository index",
+                idx_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_allowing_missing(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let resolved_parent = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+                .canonicalize()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        } else {
+            parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf())
+        };
+        return resolved_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
 /// Refuse to overwrite a usable index unless `replace_existing` is set.
 pub fn ensure_replaceable(
     repo_root: &std::path::Path,
@@ -102,8 +172,9 @@ fn ensure_replaceable_inner(
     replace_existing: bool,
     lock_held: bool,
 ) -> anyhow::Result<()> {
+    let idx_dir = index_dir(repo_root);
+    ensure_not_vera_home(&idx_dir)?;
     if !replace_existing && !lock_held {
-        let idx_dir = index_dir(repo_root);
         let old_dir = pipeline::sibling_index_dir(&idx_dir, "old");
         if !idx_dir.exists()
             && old_dir.exists()
@@ -201,6 +272,7 @@ pub(crate) fn truncate_embeddings(embeddings: &mut [(String, Vec<f32>)], max_dim
 
     for (_, vec) in embeddings.iter_mut() {
         vec.truncate(max_dim);
+        vec.shrink_to_fit();
     }
 
     max_dim
@@ -250,5 +322,15 @@ mod tests {
         }
         let project = tempfile::tempdir().unwrap();
         assert_eq!(broad_root_reason(project.path()), None);
+    }
+
+    #[test]
+    fn ensure_not_vera_home_rejects_vera_home_payload_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_home = temp.path().join(".vera");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::write(fake_home.join("config.json"), "{}").unwrap();
+        let err = ensure_not_vera_home(&fake_home).unwrap_err();
+        assert!(err.to_string().contains("Vera home files"));
     }
 }

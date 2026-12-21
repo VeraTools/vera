@@ -108,10 +108,11 @@ pub(crate) fn at(root: &Dir, path: &Path) -> io::Result<Option<FileStamp>> {
 pub(crate) fn read_source_with_stamp_at(
     root: &Dir,
     path: &Path,
+    max_file_size_bytes: u64,
 ) -> io::Result<(String, Option<String>)> {
     #[cfg(all(test, unix))]
     read_counter(root, path, true);
-    read_with_stamp(&mut root.open(path)?, |_| {})
+    read_with_stamp(&mut root.open(path)?, max_file_size_bytes, |_| {})
 }
 
 #[cfg(all(test, unix))]
@@ -132,15 +133,27 @@ pub(crate) fn read_counter(root: &Dir, path: &Path, increment: bool) -> usize {
 
 fn read_with_stamp(
     file: &mut File,
+    max_file_size_bytes: u64,
     mut after_read: impl FnMut(&File),
 ) -> io::Result<(String, Option<String>)> {
+    let read_limit = if max_file_size_bytes == 0 {
+        u64::MAX
+    } else {
+        max_file_size_bytes.saturating_add(1)
+    };
     for attempt in 0..2 {
         // The race window ends when the read starts: a same-size write in the
         // same coarse timestamp tick as a slow read leaves both stats equal.
         let started = SystemTime::now();
         let before = from_handle(file)?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.by_ref().take(read_limit).read_to_end(&mut bytes)?;
+        if max_file_size_bytes > 0 && bytes.len() as u64 > max_file_size_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file exceeds max_file_size_bytes ({max_file_size_bytes})"),
+            ));
+        }
         after_read(file);
         let after = from_handle(file)?;
         if before == after || attempt == 1 {
@@ -236,7 +249,7 @@ mod tests {
         std::fs::write(root.path().join("binary"), b"bin\0ary").unwrap();
         let dir = crate::discovery::open_root_dir(root.path()).unwrap();
         let read = |name: &str, after_read: fn(&File)| {
-            read_with_stamp(&mut dir.open(name).unwrap(), after_read)
+            read_with_stamp(&mut dir.open(name).unwrap(), 1024 * 1024, after_read)
                 .unwrap()
                 .1
         };
@@ -256,7 +269,7 @@ mod tests {
         let dir = crate::discovery::open_root_dir(root.path()).unwrap();
         let mut file = dir.open("file").unwrap();
         let mut reads = 0;
-        let (_, stamp) = read_with_stamp(&mut file, |_| {
+        let (_, stamp) = read_with_stamp(&mut file, 1024 * 1024, |_| {
             reads += 1;
             std::fs::write(&path, format!("edit {reads}")).unwrap();
         })

@@ -133,12 +133,21 @@ impl WorktreeSeed {
 
     fn prepare_from(worktree: LinkedWorktree) -> Result<Option<Self>> {
         let lock = IndexLock::acquire_blocking_for_repo(&worktree.root)?;
+        let worktree_idx_dir = index_dir(&worktree.root);
+        // Recover any interrupted prior publish (`.vera.old` -> `.vera`) before
+        // deciding whether this worktree still needs seeding.
+        let _ = super::pipeline::recover_index_directories(&worktree_idx_dir);
         if index_exists(&worktree.root) {
             return Ok(None);
         }
         let main_lock = IndexLock::acquire_blocking_for_repo(&worktree.main)?;
+        let main_idx_dir = index_dir(&worktree.main);
+        let _ = super::pipeline::recover_index_directories(&main_idx_dir);
+        if !index_exists(&worktree.main) {
+            return Ok(None);
+        }
         let metadata = crate::storage::metadata::MetadataStore::open_existing(
-            &index_dir(&worktree.main).join("metadata.db"),
+            &main_idx_dir.join("metadata.db"),
         )?;
         if metadata
             .get_index_meta(super::freshness::INDEX_COMPLETE_KEY)?
@@ -164,12 +173,8 @@ impl WorktreeSeed {
                 Err(error) => return Err(error.into()),
             }
         };
-        copy_index(&index_dir(&worktree.main), &staging.0.join("index")).with_context(|| {
-            format!(
-                "failed to seed from {}",
-                index_dir(&worktree.main).display()
-            )
-        })?;
+        copy_index(&main_idx_dir, &staging.0.join("index"))
+            .with_context(|| format!("failed to seed from {}", main_idx_dir.display()))?;
         drop(main_lock);
         Ok(Some(Self {
             worktree,
@@ -250,7 +255,11 @@ impl WorktreeSeed {
                     summary.files_unreadable + summary.files_deferred
                 );
             }
-            fs::rename(&staged_index, index_dir(&self.worktree.root))
+            let dest = index_dir(&self.worktree.root);
+            let old_dir = super::pipeline::sibling_index_dir(&dest, "old");
+            // Replace any stray unusable `.vera/` directory cleanly rather than
+            // failing post-embedding on ENOTEMPTY / ERROR_ALREADY_EXISTS.
+            super::pipeline::swap_staging_index(&dest, &staged_index, &old_dir)
                 .context("failed to publish worktree index")?;
             Ok(SeededWorktree {
                 root: self.worktree.root.clone(),
@@ -263,15 +272,40 @@ impl WorktreeSeed {
     }
 }
 
+fn copy_sqlite_db(source: &Path, destination: &Path) -> Result<()> {
+    let src =
+        rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("failed to open source sqlite db: {}", source.display()))?;
+    let _ = src.busy_timeout(std::time::Duration::from_secs(5));
+    let mut dst = rusqlite::Connection::open(destination).with_context(|| {
+        format!(
+            "failed to create destination sqlite db: {}",
+            destination.display()
+        )
+    })?;
+    let backup = rusqlite::backup::Backup::new(&src, &mut dst).with_context(|| {
+        format!(
+            "failed to initialize sqlite backup for {}",
+            source.display()
+        )
+    })?;
+    backup
+        .run_to_completion(100, std::time::Duration::from_millis(5), None)
+        .with_context(|| format!("failed to back up sqlite db: {}", source.display()))?;
+    Ok(())
+}
+
 fn copy_index(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir(destination)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let name = entry.file_name();
         let text = name.to_string_lossy();
-        // WAL files are data, not locks. Keep them; SQLite regenerates shared memory.
+        // Skip locks, WAL/SHM sidecars (SQLite DBs are copied via the Online
+        // Backup API below for a consistent WAL snapshot), and ephemeral dirs.
         if text.ends_with(".lock")
             || text.ends_with("-shm")
+            || text.ends_with("-wal")
             || text == "stale-warning.json"
             || text.ends_with(".resume")
             || text.ends_with(".build")
@@ -283,7 +317,13 @@ fn copy_index(source: &Path, destination: &Path) -> Result<()> {
         if kind.is_dir() {
             copy_index(&entry.path(), &destination.join(name))?;
         } else if kind.is_file() {
-            fs::copy(entry.path(), destination.join(name))?;
+            let src_path = entry.path();
+            let dst_path = destination.join(&name);
+            if text.ends_with(".db") {
+                copy_sqlite_db(&src_path, &dst_path)?;
+            } else {
+                fs::copy(&src_path, &dst_path)?;
+            }
         } else {
             bail!(
                 "unsupported entry in source index: {}",
