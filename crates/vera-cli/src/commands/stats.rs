@@ -4,7 +4,7 @@
 pub fn run(json_output: bool) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()
         .map_err(|e| anyhow::anyhow!("failed to get current directory: {e}"))?;
-    let repo_root = crate::helpers::resolve_index_root(&cwd)?;
+    let (repo_root, index_dir) = crate::helpers::check_index_format(&cwd)?;
 
     let stats = vera_core::stats::collect_stats(&repo_root)?;
 
@@ -13,7 +13,7 @@ pub fn run(json_output: bool) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to serialize stats: {e}"))?;
         println!("{json}");
     } else {
-        if vera_core::indexing::is_full_text_only(&vera_core::indexing::index_dir(&repo_root))? {
+        if vera_core::indexing::is_full_text_only(&index_dir)? {
             println!("Index mode: full-text only (BM25, no embeddings)");
             println!();
         }

@@ -13,7 +13,7 @@ pub fn run(
         .map_err(|e| anyhow::anyhow!("failed to get current directory: {e}"))?;
     let config = state::load_runtime_config()?;
 
-    let repo_root = crate::helpers::resolve_index_root(&cwd)?;
+    let (repo_root, _) = crate::helpers::check_index_format(&cwd)?;
 
     let exact_paths = if let Some(scope) = git_scope.as_ref() {
         Some(vera_core::git_scope::resolve_scope(&repo_root, scope)?)

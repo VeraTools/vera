@@ -64,11 +64,13 @@ pub enum Commands {
                       The server reads JSON-RPC messages from stdin and writes responses \
                       to stdout. Logs go to stderr.\n\n\
                       Exposed tools:\n  \
-                       search_code      — Hybrid search (auto-indexes and watches on first use)\n  \
-                       get_stats        — Index statistics and health\n  \
-                       get_overview     — Project summary for onboarding\n  \
-                       regex_search     — Regex search over indexed files\n  \
-                       explain_path     — Explain why a file is or is not indexed\n\n\
+                       search_code       — Hybrid search (auto-indexes and watches on first use)\n  \
+                       get_stats         — Index statistics and health\n  \
+                       get_overview      — Project summary for onboarding\n  \
+                       regex_search      — Regex search over indexed files\n  \
+                       structural_search — Definitions, env reads, routes, SQL sites, and impls\n  \
+                       find_references   — Indexed caller and callee lookups\n  \
+                       explain_path      — Explain why a file is or is not indexed\n\n\
                       Examples:\n  \
                       vera mcp                       # Start MCP server on stdio")]
     Mcp,

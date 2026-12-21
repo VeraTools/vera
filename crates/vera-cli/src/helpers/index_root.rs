@@ -147,12 +147,42 @@ fn print_stale_warning(index_dir: &Path, summary: &str, warning: &str) {
         let mut err = stderr.lock();
         let _ = writeln!(err, "{warning}");
         let record = serde_json::json!({"summary": summary, "warned_at_unix_secs": now});
-        let _ = std::fs::write(&record_path, record.to_string());
+        let _ = write_file_atomic(&record_path, record.to_string().as_bytes());
     } else {
         let stderr = std::io::stderr();
         let mut err = stderr.lock();
         let _ = writeln!(err, "{warning}");
     }
+}
+
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+    let write_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        });
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Resolve the index root for `cwd` via [`find_index_root`], printing the

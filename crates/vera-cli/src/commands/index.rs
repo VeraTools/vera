@@ -102,6 +102,7 @@ pub fn execute(
         .canonicalize()
         .with_context(|| format!("failed to resolve path: {path}"))?;
     if !dry_run {
+        ensure_index_does_not_overlap_vera_home(&repo_root)?;
         vera_core::indexing::ensure_replaceable(&repo_root, replace)?;
     }
 
@@ -265,4 +266,27 @@ pub fn execute(
     reporter.print_failure(&result);
 
     result.context("indexing failed").map(Some)
+}
+
+/// Refuse to create or replace an index whose `.vera/` directory would equal
+/// or overlap `VERA_HOME` (for example `vera index ~` when legacy `~/.vera`
+/// holds `config.json`, `credentials.json`, and downloaded models).
+fn ensure_index_does_not_overlap_vera_home(repo_root: &Path) -> anyhow::Result<()> {
+    let idx_dir = vera_core::indexing::index_dir(repo_root);
+    let idx_canon = idx_dir.canonicalize().unwrap_or(idx_dir);
+    if let Ok(vera_home) = state::vera_dir() {
+        let home_canon = vera_home.canonicalize().unwrap_or(vera_home);
+        if idx_canon == home_canon
+            || idx_canon.starts_with(&home_canon)
+            || home_canon.starts_with(&idx_canon)
+        {
+            bail!(
+                "Refusing to index {} because its index directory ({}) overlaps VERA_HOME ({}).",
+                repo_root.display(),
+                idx_canon.display(),
+                home_canon.display()
+            );
+        }
+    }
+    Ok(())
 }
