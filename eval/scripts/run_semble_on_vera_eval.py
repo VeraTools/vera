@@ -113,10 +113,21 @@ def main():
             print(f"  SKIP {repo_name}", file=sys.stderr)
             continue
 
-        # Scope to benchmark_root when declared in corpus.toml so Semble and Vera
-        # index the exact same directory subtree.
+        # Scope Semble to benchmark_root when declared in corpus.toml. Vera filters
+        # its whole-repo index by the same path scope, so both cover the same files.
         root_sub = benchmark_roots.get(repo_name)
-        index_target = (repo_path / root_sub) if root_sub and (repo_path / root_sub).is_dir() else repo_path
+        index_target = repo_path
+        if root_sub:
+            repo_root = repo_path.resolve()
+            candidate = (repo_path / root_sub).resolve()
+            if (
+                not candidate.is_dir()
+                or (candidate != repo_root and repo_root not in candidate.parents)
+            ):
+                raise SystemExit(
+                    f"invalid benchmark_root {root_sub!r} for {repo_name}: {candidate}"
+                )
+            index_target = candidate
 
         print(f"  {repo_name}: indexing...", file=sys.stderr, end=" ", flush=True)
         t0 = time.monotonic()

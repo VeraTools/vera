@@ -52,7 +52,7 @@ pub trait ToolAdapter {
         path_scope: Option<&str>,
     ) -> Vec<RetrievalResult>;
 
-    /// Execute a search query and return ranked results plus any fallback reasons.
+    /// Execute a search query and return `(results, semantic_fallback, rerank_fallback)`.
     fn search_with_status(
         &self,
         query: &str,
@@ -139,8 +139,9 @@ pub fn run_benchmark_scoped(
         metrics::compute_performance_metrics(&task_results, total_index_time, total_storage);
 
     // Compute per-category aggregates with per-category latency and token counts.
-    let per_category =
-        compute_category_aggregates(&per_task, &task_results, total_index_time, total_storage);
+    // Index time and storage size are run-wide costs (reported in `aggregate.performance`),
+    // so category entries record `0.0` / `0` to avoid overcounting when summed.
+    let per_category = compute_category_aggregates(&per_task, &task_results);
 
     // Compute overall aggregate
     let aggregate = metrics::aggregate_metrics(&per_task, performance);
@@ -169,12 +170,11 @@ pub fn run_benchmark_scoped(
 }
 
 /// Compute aggregate metrics per task category using that category's own
-/// latency distribution and token counts.
+/// latency distribution and token counts (leaving run-wide index cost zeroed
+/// so summing categories never double-counts corpus indexing).
 fn compute_category_aggregates(
     evaluations: &[TaskEvaluation],
     task_results: &[TaskResult],
-    index_time_secs: f64,
-    storage_size_bytes: u64,
 ) -> HashMap<String, AggregateMetrics> {
     let result_by_id: HashMap<&str, &TaskResult> = task_results
         .iter()
@@ -196,11 +196,7 @@ fn compute_category_aggregates(
                 .iter()
                 .filter_map(|e| result_by_id.get(e.task_id.as_str()).copied().cloned())
                 .collect();
-            let cat_perf = metrics::compute_performance_metrics(
-                &cat_results,
-                index_time_secs,
-                storage_size_bytes,
-            );
+            let cat_perf = metrics::compute_performance_metrics(&cat_results, 0.0, 0);
             let owned: Vec<TaskEvaluation> = evals.into_iter().cloned().collect();
             let agg = metrics::aggregate_metrics(&owned, cat_perf);
             (cat, agg)
@@ -320,7 +316,7 @@ pub fn run_benchmark_with_mock(mock: &MockAdapter, tasks: &[BenchmarkTask]) -> E
 
     let performance = metrics::compute_performance_metrics(&task_results, 1.5, 1024 * 1024);
 
-    let per_category = compute_category_aggregates(&per_task, &task_results, 1.5, 1024 * 1024);
+    let per_category = compute_category_aggregates(&per_task, &task_results);
     let aggregate = metrics::aggregate_metrics(&per_task, performance);
 
     EvalReport {
@@ -469,5 +465,81 @@ mod tests {
         let timestamp = utc_rfc3339_now();
         assert!(timestamp.contains('T'), "{timestamp}");
         assert!(timestamp.ends_with('Z'), "{timestamp}");
+    }
+
+    #[test]
+    fn benchmark_indexes_only_referenced_repos_and_isolates_category_perf() {
+        use std::sync::Mutex;
+
+        struct RecordingAdapter {
+            indexed: Mutex<Vec<String>>,
+        }
+        impl ToolAdapter for RecordingAdapter {
+            fn name(&self) -> &str {
+                "recording"
+            }
+            fn version(&self) -> String {
+                "1.0".to_string()
+            }
+            fn search(
+                &self,
+                _q: &str,
+                repo_path: &str,
+                _scope: Option<&str>,
+            ) -> Vec<RetrievalResult> {
+                let bytes = if repo_path.ends_with("repo-a") {
+                    400
+                } else {
+                    80
+                };
+                vec![RetrievalResult {
+                    file_path: "src/lib.rs".to_string(),
+                    line_start: 1,
+                    line_end: 10,
+                    score: 1.0,
+                    content_chars: Some(bytes),
+                }]
+            }
+            fn index(&self, repo_path: &str) -> (f64, u64) {
+                self.indexed.lock().unwrap().push(repo_path.to_string());
+                (1.5, 2048)
+            }
+        }
+
+        let adapter = RecordingAdapter {
+            indexed: Mutex::new(Vec::new()),
+        };
+        let mut tasks = sample_tasks();
+        tasks[0].repo = "repo-a".to_string();
+        tasks[1].repo = "repo-a".to_string();
+        let repo_paths = HashMap::from([
+            ("repo-a".to_string(), "/tmp/repo-a".to_string()),
+            ("unused-repo".to_string(), "/tmp/unused-repo".to_string()),
+        ]);
+        let report = run_benchmark_scoped(
+            &adapter,
+            &tasks,
+            &repo_paths,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(*adapter.indexed.lock().unwrap(), vec!["/tmp/repo-a"]);
+        assert_eq!(report.aggregate.performance.total_token_count, 200);
+        assert_eq!(
+            report.per_category["symbol_lookup"]
+                .performance
+                .total_token_count,
+            100
+        );
+        assert_eq!(
+            report.per_category["intent"].performance.total_token_count,
+            100
+        );
+        assert_eq!(
+            report.per_category["symbol_lookup"]
+                .performance
+                .storage_size_bytes,
+            0
+        );
     }
 }

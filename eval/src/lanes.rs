@@ -135,8 +135,10 @@ pub struct LaneSpec {
     #[serde(default)]
     pub max_length: Option<usize>,
     /// Whether to enable Vera's reranker for this lane.
-    #[serde(default = "default_rerank")]
-    pub rerank: bool,
+    /// Defaults to `false` for `bm25` and static backends (`potion`, `blink-code`),
+    /// and `true` for ONNX/API backends unless explicitly overridden.
+    #[serde(default)]
+    pub rerank: Option<bool>,
     /// Optional embedding batch size override (API lanes).
     #[serde(default)]
     pub batch_size: Option<usize>,
@@ -155,7 +157,9 @@ pub struct LaneSpec {
     /// pinned corpus, never for cold-index measurements.
     #[serde(default)]
     pub reuse_index: Option<bool>,
-    /// Optional filter parity knobs matching CLI/MCP defaults (`include_generated: Some(false)`).
+    /// Optional filter overrides (defaults to `None` / unfiltered for
+    /// historical benchmark comparability; set `include_generated = false` for
+    /// CLI/MCP filter parity).
     #[serde(default)]
     pub include_generated: Option<bool>,
     #[serde(default)]
@@ -164,10 +168,6 @@ pub struct LaneSpec {
     /// Secret values are redacted in report provenance.
     #[serde(default, alias = "env")]
     pub environment: BTreeMap<String, String>,
-}
-
-fn default_rerank() -> bool {
-    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,7 +192,14 @@ impl ResolvedLane {
     }
 
     pub fn rerank(&self) -> bool {
-        self.spec.rerank && !self.is_bm25()
+        if self.is_bm25() {
+            return false;
+        }
+        let default_for_backend = !matches!(
+            self.backend,
+            Some(InferenceBackend::PotionCode | InferenceBackend::BlinkCode)
+        );
+        self.spec.rerank.unwrap_or(default_for_backend)
     }
 
     /// Resolve the effective model settings from the active process environment.
@@ -379,6 +386,13 @@ impl ResolvedLane {
         if let Some(reuse_index) = self.spec.reuse_index {
             config.insert("lane.reuse_index".to_string(), reuse_index.to_string());
         }
+        if let Some(include_generated) = self.spec.include_generated {
+            config.insert(
+                "lane.include_generated".to_string(),
+                include_generated.to_string(),
+            );
+        }
+        insert_optional(&mut config, "lane.scope", &self.spec.scope);
         if provenance.rerank {
             // Explicit reranker provenance (replaces run-note fallback)
             let retrieval = vera_core::config::VeraConfig::default()
@@ -590,7 +604,7 @@ pub fn preset(name: &str) -> Option<LaneSpec> {
         document_prefix: None,
         dim: None,
         max_length: None,
-        rerank,
+        rerank: Some(rerank),
         batch_size: None,
         max_concurrent_requests: None,
         timeout_secs: None,
@@ -885,9 +899,12 @@ mod tests {
         assert_eq!(prov.dim, Some(BLINK_CODE_MODEL.dim));
         assert!(!prov.rerank);
 
-        // Static backends honor explicit rerank=true (for API reranker pairings).
+        // Static backends default to rerank=false when omitted, and honor explicit rerank=true.
+        let omitted_rerank: LaneSpec =
+            serde_json::from_str(r#"{"name":"potion-default","backend":"potion"}"#).unwrap();
+        assert!(!resolve(omitted_rerank).unwrap().rerank());
         let reranked = resolve(LaneSpec {
-            rerank: true,
+            rerank: Some(true),
             ..preset("vera-potion").unwrap()
         })
         .unwrap();
@@ -900,7 +917,7 @@ mod tests {
             name: "candidate".to_string(),
             backend: "custom-onnx".to_string(),
             repo: Some("org/model".to_string()),
-            rerank: false,
+            rerank: Some(false),
             ..preset("vera-cpu").unwrap()
         })
         .unwrap();
@@ -1147,7 +1164,7 @@ mod tests {
         let rerank_spec = LaneSpec {
             name: "api-rerank".to_string(),
             backend: "api".to_string(),
-            rerank: true,
+            rerank: Some(true),
             model_id: Some("test-model".to_string()),
             ..base.clone()
         };
@@ -1184,7 +1201,7 @@ mod tests {
         let no_rerank_spec = LaneSpec {
             name: "api-no-rerank".to_string(),
             backend: "api".to_string(),
-            rerank: false,
+            rerank: Some(false),
             model_id: Some("test-model".to_string()),
             ..base
         };

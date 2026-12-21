@@ -10,6 +10,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 KEY = HERE / "flask" / "answer-key.md"
+GRADER_MODEL = "claude-opus-4-6-thinking"
+
+
+def build_prompt(question_text, key_text, answer):
+    return (
+        "You are grading a coding agent's answer about the Flask codebase against a verified answer key. "
+        "Be strict but fair: cite-based claims must match the key's verified behavior; use the rubric; "
+        "do not penalize noted uncertainties. Judge ONLY this answer, you have no access to any other answer.\n\n"
+        "=== QUESTION ===\n" + question_text + "\n\n"
+        "=== VERIFIED ANSWER KEY AND RUBRIC ===\n" + key_text + "\n\n"
+        "=== ANSWER TO GRADE ===\n" + answer + "\n\n"
+        "Output exactly two lines:\nSCORE: <integer 0-10>\nJUSTIFICATION: <2-4 sentences citing what was right/wrong vs the key>"
+    )
+
 
 def key_sections():
     text = KEY.read_text()
@@ -19,25 +33,20 @@ def key_sections():
         out[int(parts[i])] = parts[i + 1].strip()
     return out
 
+
 def answer_fingerprint(question_text, key_text, answer):
     h = hashlib.sha256()
-    for part in (question_text, key_text, answer):
+    prompt = build_prompt(question_text, key_text, answer)
+    for part in (GRADER_MODEL, prompt):
         h.update(part.encode("utf-8"))
         h.update(b"\0")
     return h.hexdigest()
 
+
 def judge(question_text, key_text, answer, out_file, fingerprint):
-    prompt = (
-        "You are grading a coding agent's answer about the Flask codebase against a verified answer key. "
-        "Be strict but fair: cite-based claims must match the key's verified behavior; use the rubric; "
-        "do not penalize noted uncertainties. Judge ONLY this answer, you have no access to any other answer.\n\n"
-        "=== QUESTION ===\n" + question_text + "\n\n"
-        "=== VERIFIED ANSWER KEY AND RUBRIC ===\n" + key_text + "\n\n"
-        "=== ANSWER TO GRADE ===\n" + answer + "\n\n"
-        "Output exactly two lines:\nSCORE: <integer 0-10>\nJUSTIFICATION: <2-4 sentences citing what was right/wrong vs the key>"
-    )
+    prompt = build_prompt(question_text, key_text, answer)
     proc = subprocess.run(
-        ["agy", "--print", prompt, "--model", "claude-opus-4-6-thinking"],
+        ["agy", "--print", prompt, "--model", GRADER_MODEL],
         capture_output=True, text=True, timeout=1800,
     )
     out_file.write_text(

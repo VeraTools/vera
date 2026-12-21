@@ -77,7 +77,7 @@ pub struct RetrievalResult {
     /// Relevance score from the tool (higher = more relevant).
     #[serde(default)]
     pub score: f64,
-    /// Actual returned snippet byte/char length for realistic token estimation.
+    /// Returned snippet length in UTF-8 bytes (`String::len`) for token estimation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_chars: Option<usize>,
 }

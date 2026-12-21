@@ -490,4 +490,32 @@ mod tests {
         assert!((agg.retrieval.recall_at_5 - 0.75).abs() < 1e-10);
         assert!((agg.retrieval.mrr - 0.75).abs() < 1e-10);
     }
+
+    #[test]
+    fn performance_metrics_uses_snippet_byte_length_when_present() {
+        let task_results = vec![TaskResult {
+            task_id: "t1".to_string(),
+            results: vec![
+                RetrievalResult {
+                    file_path: "a.rs".to_string(),
+                    line_start: 1,
+                    line_end: 5,
+                    score: 1.0,
+                    content_chars: Some(9), // ceil(9 / 4) = 3
+                },
+                RetrievalResult {
+                    file_path: "b.rs".to_string(),
+                    line_start: 1,
+                    line_end: 5,
+                    score: 0.5,
+                    content_chars: Some(8), // ceil(8 / 4) = 2
+                },
+            ],
+            latency_ms: 12.0,
+            semantic_fallback: None,
+            rerank_fallback: None,
+        }];
+        let perf = compute_performance_metrics(&task_results, 1.0, 512);
+        assert_eq!(perf.total_token_count, 5);
+    }
 }

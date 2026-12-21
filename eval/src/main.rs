@@ -320,12 +320,14 @@ fn run_lane_isolated(
             report_file.0.display()
         )
     })?;
-    let report: types::EvalReport = serde_json::from_str(&json).with_context(|| {
+    let mut report: types::EvalReport = serde_json::from_str(&json).with_context(|| {
         format!(
             "failed to parse isolated report JSON for lane '{}'",
             lane.name()
         )
     })?;
+    // Record the parent invocation argv rather than the internal child flags.
+    report.version_info.command = std::env::args().collect();
     Ok(report)
 }
 
@@ -438,7 +440,7 @@ fn run_lane_in_process(
     let corpus = load_verified_corpus(corpus_path)?;
     let tasks = filter_tasks_to_corpus(tasks, &corpus.repo_paths)?;
     let (mut report, evaluated_tasks) = if lane.is_bm25() {
-        let vera = vera_adapter::VeraBm25Adapter::new()?;
+        let vera = vera_adapter::VeraBm25Adapter::new_for_lane(&lane.spec)?;
         let report = runner::run_benchmark_scoped(
             &vera,
             &tasks,

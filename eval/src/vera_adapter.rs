@@ -29,10 +29,31 @@ pub struct VeraBm25Adapter {
     runtime: Runtime,
     config: VeraConfig,
     search_context: SearchContext,
+    include_generated: Option<bool>,
+    scope: Option<vera_core::types::SearchScope>,
 }
 
 impl VeraBm25Adapter {
+    #[cfg(test)]
     pub fn new() -> anyhow::Result<Self> {
+        Self::new_with_options(None, None)
+    }
+
+    pub fn new_for_lane(lane: &LaneSpec) -> anyhow::Result<Self> {
+        let scope = match lane.scope.as_deref() {
+            Some(raw) => Some(
+                raw.parse::<vera_core::types::SearchScope>()
+                    .map_err(|()| anyhow::anyhow!("invalid lane scope '{raw}'"))?,
+            ),
+            None => None,
+        };
+        Self::new_with_options(lane.include_generated, scope)
+    }
+
+    fn new_with_options(
+        include_generated: Option<bool>,
+        scope: Option<vera_core::types::SearchScope>,
+    ) -> anyhow::Result<Self> {
         let mut config = VeraConfig::default().with_env_overrides();
         config.retrieval.reranking_enabled = false;
         config.embedding.max_stored_dim = EMBEDDING_DIM;
@@ -40,6 +61,8 @@ impl VeraBm25Adapter {
             runtime: Runtime::new()?,
             config,
             search_context: SearchContext::bm25_only(),
+            include_generated,
+            scope,
         })
     }
 }
@@ -75,8 +98,8 @@ impl ToolAdapter for VeraBm25Adapter {
             query,
             repo_path,
             path_scope,
-            None,
-            None,
+            self.include_generated,
+            self.scope,
             "vera-bm25",
         )
     }
