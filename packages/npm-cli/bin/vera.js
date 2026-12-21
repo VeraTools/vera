@@ -135,6 +135,8 @@ async function readInstallMetadata() {
   }
 }
 
+let metadataTempCounter = 0;
+
 async function writeInstallMetadata({ installMethod, version, binaryPath, target, preserveInstallMethod = false }) {
   const metadataPath = installMetadataPath();
   await fsp.mkdir(path.dirname(metadataPath), { recursive: true });
@@ -150,9 +152,15 @@ async function writeInstallMetadata({ installMethod, version, binaryPath, target
     manifest_url: process.env.VERA_MANIFEST_URL || null,
     requested_version: packageVersion,
   };
-  const tmpPath = `${metadataPath}.tmp.${process.pid}`;
-  await fsp.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  await fsp.rename(tmpPath, metadataPath);
+  const uniqueSuffix = `${process.pid}${++metadataTempCounter}`;
+  const tmpPath = `${metadataPath}.tmp.${uniqueSuffix}`;
+  try {
+    await fsp.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    await fsp.rename(tmpPath, metadataPath);
+  } catch (error) {
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 function preferredBinDirs() {
@@ -660,10 +668,10 @@ async function ensureBinaryInstalled(install = false) {
     } finally {
       await fsp.rm(tempRoot, { recursive: true, force: true });
     }
+    return await finishInstall(binaryPath, version, target, install, downloaded);
   } finally {
     await releaseLock();
   }
-  return finishInstall(binaryPath, version, target, install, downloaded);
 }
 
 async function runBinary(binaryPath, args) {

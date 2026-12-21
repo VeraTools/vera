@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -164,6 +165,9 @@ def read_install_metadata() -> dict[str, object]:
         return {}
 
 
+_METADATA_TEMP_COUNTER = itertools.count(1)
+
+
 def write_install_metadata(
     *,
     install_method: str | None,
@@ -188,9 +192,13 @@ def write_install_metadata(
         "manifest_url": os.environ.get("VERA_MANIFEST_URL"),
         "requested_version": package_version(),
     }
-    tmp_path = path.with_suffix(f".tmp.{os.getpid()}")
-    tmp_path.write_text(f"{json.dumps(payload, indent=2)}\n", encoding="utf-8")
-    tmp_path.replace(path)
+    tmp_path = path.with_suffix(f".tmp.{os.getpid()}{next(_METADATA_TEMP_COUNTER)}")
+    try:
+        tmp_path.write_text(f"{json.dumps(payload, indent=2)}\n", encoding="utf-8")
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def preferred_bin_dirs() -> list[Path]:
@@ -630,7 +638,7 @@ def ensure_binary_installed(install: bool = False) -> tuple[Path, str]:
             staged_receipt.write_text(json.dumps(receipt), encoding="utf-8")
             staged_receipt.replace(Path(f"{binary_path}.receipt.json"))
             downloaded = True
-    return finish_install(binary_path, version_value, target, install, downloaded=downloaded)
+        return finish_install(binary_path, version_value, target, install, downloaded=downloaded)
 
 
 def run_binary(binary_path: Path, args: list[str]) -> int:
