@@ -5,8 +5,10 @@
 //! concurrent requests to await one build without holding the slot lock.
 
 use std::future::Future;
+use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -55,9 +57,33 @@ struct SlotState<T, E> {
     loading: Option<watch::Receiver<LoadState<T, E>>>,
 }
 
+/// RAII lease tracking an in-flight request holding a cached model.
+///
+/// While at least one lease is alive, `evict_if_idle` will refresh `last_used`
+/// instead of evicting the model, closing the `Arc::strong_count` disconnect race.
+pub(crate) struct ModelLease<T> {
+    model: Arc<T>,
+    active_leases: Arc<AtomicUsize>,
+}
+
+impl<T> Deref for ModelLease<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.model
+    }
+}
+
+impl<T> Drop for ModelLease<T> {
+    fn drop(&mut self) {
+        self.active_leases.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// One cached model, loaded on first use.
 pub(crate) struct ModelSlot<T, E = ()> {
     state: Arc<AsyncMutex<SlotState<T, E>>>,
+    active_leases: Arc<AtomicUsize>,
     mode: CacheMode,
 }
 
@@ -68,8 +94,28 @@ impl<T, E> ModelSlot<T, E> {
                 resident: None,
                 loading: None,
             })),
+            active_leases: Arc::new(AtomicUsize::new(0)),
             mode,
         }
+    }
+
+    fn lease(&self, model: Arc<T>) -> ModelLease<T> {
+        self.active_leases.fetch_add(1, Ordering::Acquire);
+        ModelLease {
+            model,
+            active_leases: Arc::clone(&self.active_leases),
+        }
+    }
+
+    /// Acquire a leased handle to the model, loading it if the slot is empty.
+    pub(crate) async fn acquire_lease<F, Fut>(&self, load: F) -> Result<Option<ModelLease<T>>, E>
+    where
+        T: Send + Sync + 'static,
+        E: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<Arc<T>>, E>> + Send + 'static,
+    {
+        Ok(self.get_or_load(load).await?.map(|model| self.lease(model)))
     }
 
     /// Hand out the cached model, loading it through `load` if the slot is empty.
@@ -167,29 +213,37 @@ impl<T, E> ModelSlot<T, E> {
     }
 
     /// Drop the model if it has been idle past the configured timeout and no
-    /// request still holds it. Returns whether it evicted.
-    pub(crate) async fn evict_if_idle(&self) -> bool {
+    /// request still holds a lease or reference. Offloads dropping the model
+    /// onto `spawn_blocking` after releasing the slot lock so Tokio workers
+    /// never block on synchronous ONNX/GPU teardown.
+    pub(crate) async fn evict_if_idle(&self) -> bool
+    where
+        T: Send + Sync + 'static,
+    {
         let Some(timeout) = self.mode.idle_timeout() else {
             return false;
         };
-        let mut state = self.state.lock().await;
-        let Some(resident) = state.resident.as_mut() else {
-            return false;
+        let evicted = {
+            let mut state = self.state.lock().await;
+            let Some(resident) = state.resident.as_mut() else {
+                return false;
+            };
+            if self.active_leases.load(Ordering::Acquire) > 0
+                || Arc::strong_count(&resident.model) > 1
+            {
+                resident.last_used = Instant::now();
+                return false;
+            }
+            if resident.last_used.elapsed() < timeout {
+                return false;
+            }
+            state.resident.take()
         };
-        // Evicting a model a request still holds would force a second load in
-        // parallel with the first one. A held model is also in use *now*, so
-        // restart its idle clock: `last_used` is stamped at acquisition, and
-        // without this a request that outlives the timeout would be followed by
-        // an immediate eviction instead of a fresh idle window.
-        if Arc::strong_count(&resident.model) > 1 {
-            resident.last_used = Instant::now();
-            return false;
+        if let Some(evicted) = evicted {
+            let _ = tokio::task::spawn_blocking(move || drop(evicted)).await;
+            return true;
         }
-        if resident.last_used.elapsed() < timeout {
-            return false;
-        }
-        state.resident = None;
-        true
+        false
     }
 }
 
