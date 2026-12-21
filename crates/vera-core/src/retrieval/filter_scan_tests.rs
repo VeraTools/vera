@@ -697,7 +697,24 @@ fn overcap_path() -> Option<std::path::PathBuf> {
             dirs::home_dir().map(|home| home.join(".cache/vera-validation/fixtures/overcap/.vera"))
         })?;
     if env_path.exists() {
-        Some(env_path)
+        let current =
+            crate::storage::metadata::MetadataStore::open_existing(&env_path.join("metadata.db"))
+                .ok()
+                .and_then(|m| {
+                    m.get_index_meta(crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY)
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|v| v == crate::indexing::freshness::INDEX_FORMAT_VERSION);
+        if current {
+            Some(env_path)
+        } else {
+            eprintln!(
+                "overcap fixture at {} uses an older index format, skipping",
+                env_path.display()
+            );
+            None
+        }
     } else {
         eprintln!(
             "overcap fixture not at {}, set VERA_OVERCAP_FIXTURE to the .vera dir, skipping",
