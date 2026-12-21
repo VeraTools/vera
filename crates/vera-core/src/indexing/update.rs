@@ -179,6 +179,19 @@ pub(crate) fn detect_language_for_path(file_path: impl AsRef<Path>) -> Language 
         })
 }
 
+pub(crate) fn hash_for_indexing_source_with_config(
+    content: &str,
+    rel_path: &str,
+    language: Language,
+    repo_root: &Path,
+    config: &crate::config::IndexingConfig,
+) -> String {
+    content_hash(&source_for_indexing_hash_with_config(
+        content, rel_path, language, repo_root, config,
+    ))
+}
+
+#[cfg(test)]
 pub(crate) fn hash_for_indexing_source(
     content: &str,
     rel_path: &str,
@@ -186,13 +199,11 @@ pub(crate) fn hash_for_indexing_source(
     repo_root: &Path,
     max_file_size_bytes: u64,
 ) -> String {
-    content_hash(&source_for_indexing_hash(
-        content,
-        rel_path,
-        language,
-        repo_root,
+    let config = crate::config::IndexingConfig {
         max_file_size_bytes,
-    ))
+        ..Default::default()
+    };
+    hash_for_indexing_source_with_config(content, rel_path, language, repo_root, &config)
 }
 
 fn source_for_indexing_hash_with_config<'a>(
@@ -512,7 +523,7 @@ where
         &disc,
         &stored,
         &repo_root,
-        config.indexing.max_file_size_bytes,
+        &config.indexing,
         options.verify,
         cancellation,
     )?;

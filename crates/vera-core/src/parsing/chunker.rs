@@ -52,8 +52,14 @@ fn comment_prefixes(language: Language) -> &'static [&'static str] {
     }
 }
 
-fn supports_c_block_comments(language: Language) -> bool {
-    comment_prefixes(language).first() == Some(&"//")
+fn block_comment_delimiters(language: Language) -> Option<(&'static str, &'static str)> {
+    if language == Language::OCaml {
+        return Some(("(*", "*)"));
+    }
+    if comment_prefixes(language).first() == Some(&"//") {
+        return Some(("/*", "*/"));
+    }
+    None
 }
 
 /// True if `line` (already trimmed of leading whitespace) is a single-line comment
@@ -93,17 +99,19 @@ fn is_attribute_line(line: &str, language: Language) -> bool {
 fn find_doc_comment_start(lines: &[&str], sym_start: u32, min_row: u32, language: Language) -> u32 {
     let mut attach_start = sym_start;
     let mut row = sym_start;
-    let mut in_c_block_comment = false;
-    let c_blocks = supports_c_block_comments(language);
+    let mut in_block_comment = false;
+    let block_delims = block_comment_delimiters(language);
 
     while row > min_row {
         let Some(raw_line) = lines.get((row - 1) as usize) else {
             break;
         };
         let line = raw_line.trim();
-        if in_c_block_comment {
-            if line.contains("/*") {
-                in_c_block_comment = false;
+        if in_block_comment {
+            if let Some((open, _)) = block_delims
+                && line.contains(open)
+            {
+                in_block_comment = false;
                 attach_start = row - 1;
             }
             row -= 1;
@@ -112,19 +120,19 @@ fn find_doc_comment_start(lines: &[&str], sym_start: u32, min_row: u32, language
         if line.is_empty() {
             break; // blank line: any comment above is not attached
         }
-        if is_line_comment(line, language) {
-            attach_start = row - 1;
+        if let Some((open, close)) = block_delims
+            && line.ends_with(close)
+        {
+            if line.contains(open) {
+                attach_start = row - 1;
+            } else {
+                in_block_comment = true;
+            }
             row -= 1;
             continue;
         }
-        if c_blocks && line.ends_with("*/") {
-            if line.contains("/*") {
-                // Single-line `/* ... */` comment.
-                attach_start = row - 1;
-            } else {
-                // Multi-line block comment ending here; commit only once we find `/*`.
-                in_c_block_comment = true;
-            }
+        if is_line_comment(line, language) {
+            attach_start = row - 1;
             row -= 1;
             continue;
         }

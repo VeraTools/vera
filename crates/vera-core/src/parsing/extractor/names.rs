@@ -120,19 +120,25 @@ pub(crate) fn extract_name(node: &tree_sitter::Node<'_>, source: &[u8]) -> Optio
 }
 
 fn extract_impl_name(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    let header_end = node
-        .child_by_field_name("body")
+    let body = node.child_by_field_name("body");
+    let header_end = body
         .map(|body| body.start_byte())
         .unwrap_or_else(|| node.end_byte());
     let header_bytes = source.get(node.start_byte()..header_end)?;
     let raw = std::str::from_utf8(header_bytes).ok()?;
-    let raw = raw.split('{').next().unwrap_or(raw);
+    let raw = if body.is_some() {
+        raw
+    } else {
+        raw.split('{').next().unwrap_or(raw)
+    };
     let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut header = normalized.as_str();
     if let Some((prefix, _)) = header.split_once(" where ") {
         header = prefix.trim();
     }
-    header = header.trim_end_matches("where").trim();
+    if let Some(prefix) = header.strip_suffix(" where") {
+        header = prefix.trim_end();
+    }
     if !(header.starts_with("impl") || header.starts_with("unsafe impl")) {
         return None;
     }

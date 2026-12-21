@@ -89,6 +89,8 @@ pub fn extract_rst_section_titles(tree: &tree_sitter::Tree, source: &[u8]) -> Ve
     }
 }
 
+const MAX_CONTAINER_DEPTH: usize = 16;
+
 /// Iterates siblings using a single `TreeCursor`, avoiding per-level cursor
 /// allocation. Delegates to [`collect_symbols`] for per-node logic.
 fn collect_symbols_cursor(
@@ -98,14 +100,25 @@ fn collect_symbols_cursor(
     symbols: &mut Vec<RawSymbol>,
     depth: usize,
 ) {
-    if depth > 6 {
+    collect_symbols_cursor_nested(cursor, source, lang, symbols, depth, 0);
+}
+
+fn collect_symbols_cursor_nested(
+    cursor: &mut tree_sitter::TreeCursor,
+    source: &[u8],
+    lang: Language,
+    symbols: &mut Vec<RawSymbol>,
+    depth: usize,
+    container_depth: usize,
+) {
+    if depth > 6 || container_depth > MAX_CONTAINER_DEPTH {
         return;
     }
     if !cursor.goto_first_child() {
         return;
     }
     loop {
-        collect_symbols(cursor.node(), source, lang, symbols, depth);
+        collect_symbols_nested(cursor.node(), source, lang, symbols, depth, container_depth);
         if !cursor.goto_next_sibling() {
             break;
         }
@@ -122,12 +135,13 @@ fn collect_symbols_cursor(
 /// - impl_item > function_item (Rust methods)
 /// - source_file > document > definition > type_system_definition >
 ///   type_definition > object_type_definition (GraphQL)
-fn collect_symbols(
+fn collect_symbols_nested(
     node: tree_sitter::Node<'_>,
     source: &[u8],
     lang: Language,
     symbols: &mut Vec<RawSymbol>,
     depth: usize,
+    container_depth: usize,
 ) {
     if depth > 6 {
         return;
@@ -343,12 +357,21 @@ fn collect_symbols(
         // A container spans its body, so stopping here would swallow every
         // symbol declared inside it. Record the container under its own
         // `sym_type`, then keep walking so the items in its body become
-        // symbols of their own.
+        // symbols of their own. Reset non-container `depth` while bounding
+        // `container_depth` so classes inside nested namespaces keep their methods.
         if container_body_kinds(lang).contains(&kind) {
             let name = extract_name(&node, source);
             symbols.push(RawSymbol::at(&node, name, sym_type));
-            let mut cursor = node.walk();
-            collect_symbols_cursor(&mut cursor, source, lang, symbols, depth + 1);
+            let body = node.child_by_field_name("body").unwrap_or(node);
+            let mut cursor = body.walk();
+            collect_symbols_cursor_nested(
+                &mut cursor,
+                source,
+                lang,
+                symbols,
+                0,
+                container_depth + 1,
+            );
             return;
         }
 
@@ -378,7 +401,14 @@ fn collect_symbols(
 
     // Recurse into children for wrapper nodes
     let mut cursor = node.walk();
-    collect_symbols_cursor(&mut cursor, source, lang, symbols, depth + 1);
+    collect_symbols_cursor_nested(
+        &mut cursor,
+        source,
+        lang,
+        symbols,
+        depth + 1,
+        container_depth,
+    );
 }
 
 #[cfg(test)]

@@ -79,6 +79,16 @@ pub fn parse_file_full(
     language: Language,
     config: &IndexingConfig,
 ) -> Result<ParsedFile> {
+    parse_file_inner(source, file_path, language, config, true)
+}
+
+fn parse_file_inner(
+    source: &str,
+    file_path: &str,
+    language: Language,
+    config: &IndexingConfig,
+    extract_type_relations: bool,
+) -> Result<ParsedFile> {
     // Special-case formats that don't use standard symbol extraction.
     if language == Language::Markdown {
         let chunks = chunker::markdown_section_chunks(source, file_path);
@@ -147,8 +157,11 @@ pub fn parse_file_full(
     let symbols = extractor::extract_symbols(&tree, source.as_bytes(), language);
     let references =
         references::extract_references_with_symbols(&tree, source.as_bytes(), language, &symbols);
-    let type_relations =
-        type_relations::extract_type_relations_from_tree(&tree, source, language, &symbols);
+    let type_relations = if extract_type_relations {
+        type_relations::extract_type_relations_from_tree(&tree, source, language, &symbols)
+    } else {
+        Vec::new()
+    };
     let chunks = chunker::chunks_from_symbols(&symbols, source, file_path, language, config);
 
     let used_tier0_fallback = chunks.is_empty() && !source.trim().is_empty();
@@ -176,7 +189,7 @@ pub fn parse_file_with_diagnostics(
     language: Language,
     config: &IndexingConfig,
 ) -> Result<(Vec<Chunk>, Vec<references::RawReference>, ParseDiagnostics)> {
-    let parsed = parse_file_full(source, file_path, language, config)?;
+    let parsed = parse_file_inner(source, file_path, language, config, false)?;
     Ok((parsed.chunks, parsed.references, parsed.diagnostics))
 }
 

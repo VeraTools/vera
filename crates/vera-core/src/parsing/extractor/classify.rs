@@ -103,6 +103,7 @@ pub(crate) fn container_body_kinds(lang: Language) -> &'static [&'static str] {
             "namespace_declaration",
             "file_scoped_namespace_declaration",
             "class_declaration",
+            "struct_declaration",
             "interface_declaration",
             "enum_declaration",
         ],

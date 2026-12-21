@@ -138,34 +138,38 @@ struct IncludeResolutionContext<'a> {
     root_dir: &'a Dir,
     policy: &'a IncludePolicy,
     stack: &'a mut Vec<PathBuf>,
-    expansion_cache: &'a mut HashMap<PathBuf, Arc<str>>,
+    /// Keyed by `(canonical_rel_path, depth_key)` where `depth_key` is `None`
+    /// when expansion is independent of depth and `Some(depth)` when truncated
+    /// by `MAX_INCLUDE_DEPTH` at that depth.
+    expansion_cache: &'a mut HashMap<(PathBuf, Option<usize>), Arc<str>>,
     expansion_cache_bytes: usize,
     output_budget: usize,
     max_file_size_bytes: u64,
 }
 
+#[derive(Default, Clone, Copy)]
+struct GuardState {
+    cycle_dependent: bool,
+    depth_truncated: bool,
+}
+
 /// Expand includes in `text`, returning the expansion plus whether any include
 /// beneath it was suppressed by a cycle or depth guard.
-///
-/// A suppression makes the result depend on which ancestors or depth are on
-/// the stack, so such expansions must never be cached under their path alone:
-/// a sibling branch at a shallower depth or without those ancestors would
-/// replay truncated content.
 fn resolve_includes_recursive(
     text: &str,
     current_rel: &Path,
     depth: usize,
     output_budget: usize,
     context: &mut IncludeResolutionContext<'_>,
-) -> Result<(String, bool)> {
+) -> Result<(String, GuardState)> {
     let mut remaining_output_bytes = output_budget;
-    let mut guard_dependent = false;
+    let mut guards = GuardState::default();
 
     if depth >= MAX_INCLUDE_DEPTH {
         let mut output = String::new();
         append_with_budget(&mut output, text, &mut remaining_output_bytes);
-        let has_include = include_re().is_match(text);
-        return Ok((output, has_include));
+        guards.depth_truncated = include_re().is_match(text);
+        return Ok((output, guards));
     }
 
     let mut output = String::with_capacity(text.len().min(remaining_output_bytes));
@@ -209,9 +213,26 @@ fn resolve_includes_recursive(
                 {
                     None
                 } else if context.stack.iter().any(|entry| entry == cache_key) {
-                    guard_dependent = true;
+                    guards.cycle_dependent = true;
                     None
-                } else if let Some(cached) = context.expansion_cache.get(cache_key) {
+                } else if let Some(cached) = context
+                    .expansion_cache
+                    .get(&(cache_key.to_path_buf(), None))
+                    .or_else(|| {
+                        context
+                            .expansion_cache
+                            .get(&(cache_key.to_path_buf(), Some(depth + 1)))
+                    })
+                {
+                    if context
+                        .expansion_cache
+                        .contains_key(&(cache_key.to_path_buf(), Some(depth + 1)))
+                        && !context
+                            .expansion_cache
+                            .contains_key(&(cache_key.to_path_buf(), None))
+                    {
+                        guards.depth_truncated = true;
+                    }
                     Some(Arc::clone(cached))
                 } else {
                     match read_include_file(
@@ -222,24 +243,26 @@ fn resolve_includes_recursive(
                         Some(include_text) => {
                             let key_owned = cache_key.to_path_buf();
                             context.stack.push(key_owned.clone());
-                            let (resolved, include_guard_dependent) = resolve_includes_recursive(
+                            let (resolved, include_guards) = resolve_includes_recursive(
                                 &include_text,
-                                &include_rel,
+                                &key_owned,
                                 depth + 1,
                                 context.output_budget,
                                 context,
                             )?;
                             context.stack.pop();
-                            guard_dependent |= include_guard_dependent;
+                            guards.cycle_dependent |= include_guards.cycle_dependent;
+                            guards.depth_truncated |= include_guards.depth_truncated;
                             let resolved: Arc<str> = Arc::from(resolved);
-                            if !include_guard_dependent
+                            if !include_guards.cycle_dependent
                                 && context.expansion_cache_bytes.saturating_add(resolved.len())
                                     <= MAX_EXPANSION_CACHE_BYTES
                             {
+                                let depth_key = include_guards.depth_truncated.then_some(depth + 1);
                                 context.expansion_cache_bytes += resolved.len();
                                 context
                                     .expansion_cache
-                                    .insert(key_owned, Arc::clone(&resolved));
+                                    .insert((key_owned, depth_key), Arc::clone(&resolved));
                             }
                             Some(resolved)
                         }
@@ -259,7 +282,7 @@ fn resolve_includes_recursive(
     }
 
     append_with_budget(&mut output, &text[last_end..], &mut remaining_output_bytes);
-    Ok((output, guard_dependent))
+    Ok((output, guards))
 }
 
 fn canonical_rel_key(relative: &Path, canonical_repo_root: &Path) -> Option<PathBuf> {

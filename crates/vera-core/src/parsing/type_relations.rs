@@ -354,10 +354,13 @@ fn strip_leading_comments_and_attrs(content: &str, language: Language) -> &str {
                 continue;
             }
             if trimmed.starts_with("/*") {
-                if !trimmed.contains("*/") {
+                if let Some(close) = trimmed.find("*/") {
+                    let leading = line.len().saturating_sub(line.trim_start().len());
+                    rest = &rest[leading + close + 2..];
+                } else {
                     in_block_comment = true;
+                    rest = &rest[line_end..];
                 }
-                rest = &rest[line_end..];
                 continue;
             }
         }
@@ -447,8 +450,9 @@ fn rust_relations(
         let Some(owner) = relation_owner_from_name(symbol_name) else {
             return Vec::new();
         };
-        if let Some(idx) = top_level_single_colon_index(body) {
-            let clause = body[idx + 1..].split(" where ").next().unwrap_or("").trim();
+        let before_where = body.split(" where ").next().unwrap_or(body);
+        if let Some(idx) = top_level_single_colon_index(before_where) {
+            let clause = before_where[idx + 1..].trim();
             return build_relations(
                 line_start,
                 &owner,
