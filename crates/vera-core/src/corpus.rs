@@ -63,11 +63,11 @@ pub fn classify_path(file_path: &str, language: Language) -> ContentClass {
     {
         return ContentClass::Docs;
     }
-    if language.prefers_file_chunking() {
-        return ContentClass::Config;
-    }
     if is_generated_like_path(&path) {
         return ContentClass::Generated;
+    }
+    if language.prefers_file_chunking() {
+        return ContentClass::Config;
     }
     if contains_token(
         &tokens,
@@ -147,13 +147,7 @@ pub fn is_minified_content(content: &str) -> bool {
         if line.len() >= 240 {
             long_lines += 1;
         }
-        let trimmed = line.trim_start();
-        if (trimmed.starts_with("//#")
-            || trimmed.starts_with("//@")
-            || trimmed.starts_with("/*#")
-            || trimmed.starts_with("/*@"))
-            && trimmed.contains("sourceMappingURL=")
-        {
+        if !has_source_map && has_source_map_directive(line) {
             has_source_map = true;
         }
         if !has_webpack
@@ -176,11 +170,37 @@ pub fn is_minified_content(content: &str) -> bool {
     long_lines * 2 >= line_count || (avg_line_len >= 180 && long_lines * 3 >= line_count)
 }
 
+fn has_source_map_directive(line: &str) -> bool {
+    for marker in [
+        "//# sourceMappingURL=",
+        "//@ sourceMappingURL=",
+        "/*# sourceMappingURL=",
+        "/*@ sourceMappingURL=",
+    ] {
+        if let Some(pos) = line.find(marker) {
+            let prefix = &line[..pos];
+            // Accept directives at line start or after whitespace/semicolon,
+            // avoiding quoted string literals mentioning the directive text.
+            let unquoted = prefix.bytes().filter(|&b| b == b'"').count() % 2 == 0
+                && prefix.bytes().filter(|&b| b == b'\'').count() % 2 == 0;
+            let at_boundary = prefix.is_empty()
+                || prefix.ends_with(|c: char| c.is_ascii_whitespace() || c == ';');
+            if unquoted && at_boundary {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn directory_tokens(path: &str) -> Vec<&str> {
     let Some((dir_part, _file_name)) = path.rsplit_once('/') else {
         return Vec::new();
     };
-    tokenize_path(dir_part)
+    dir_part
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 fn is_runtime_like_path(path: &str) -> bool {

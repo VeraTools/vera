@@ -658,7 +658,7 @@ fn collapse_data_lines_cow<'a>(content: &'a str, lines: &[&str]) -> Cow<'a, str>
     let mut result = String::with_capacity(content.len());
     let mut i = 0;
     while i < lines.len() {
-        if !result.is_empty() {
+        if i > 0 {
             result.push('\n');
         }
         if is_data_line(lines[i]) {

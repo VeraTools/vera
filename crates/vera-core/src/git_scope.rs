@@ -136,6 +136,7 @@ fn resolve_changed_files(toplevel: &Path, prefix: &str) -> Result<HashSet<String
     let mut files = HashSet::new();
     let base_commands: [&[&str]; 3] = [
         &[
+            "--literal-pathspecs",
             "diff",
             "--name-only",
             "-z",
@@ -143,8 +144,22 @@ fn resolve_changed_files(toplevel: &Path, prefix: &str) -> Result<HashSet<String
             "--cached",
             "--",
         ],
-        &["diff", "--name-only", "-z", "--diff-filter=ACMRTUXB", "--"],
-        &["ls-files", "--others", "--exclude-standard", "-z", "--"],
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMRTUXB",
+            "--",
+        ],
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ],
     ];
     for base in base_commands {
         let mut args: Vec<&str> = base.to_vec();
@@ -158,6 +173,7 @@ fn resolve_changed_files(toplevel: &Path, prefix: &str) -> Result<HashSet<String
 
 fn resolve_diff_files(toplevel: &Path, revision: &str, prefix: &str) -> Result<HashSet<String>> {
     let mut args = vec![
+        "--literal-pathspecs",
         "diff",
         "--name-only",
         "-z",

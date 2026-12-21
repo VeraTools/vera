@@ -246,12 +246,20 @@ fn open_regular_file_at(
         let flags = libc::O_NONBLOCK | if nofollow { libc::O_NOFOLLOW } else { 0 };
         opts.custom_flags(flags);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if nofollow {
+        use cap_std::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens a symlink/reparse point itself so
+        // `file.metadata()` exposes it instead of following it.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = nofollow;
 
     let file = root_dir.open_with(relative_path, &opts)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    if (nofollow && meta.file_type().is_symlink()) || !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "path is not a regular file",
