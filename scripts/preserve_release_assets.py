@@ -26,6 +26,8 @@ def release_is_complete(tag: str, repo: str) -> bool:
     published = json.loads(result.stdout)
     if published.get("draft"):
         return False
+    if bool(published.get("prerelease")) != ("-" in tag):
+        return False
     assets_by_name = {asset["name"]: asset for asset in published.get("assets", [])}
     expected_names = {f"vera-{target}.{ext}" for target, ext in TARGETS.items()}
     if "release-manifest.json" not in assets_by_name or not expected_names.issubset(assets_by_name):

@@ -20,7 +20,7 @@ const DEFAULT_REPO = "VeraTools/Vera";
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT = 30_000;
 const DOWNLOAD_TIMEOUT = 180_000;
-const LOCK_WAIT_TIMEOUT_MS = 180_000;
+const LOCK_WAIT_TIMEOUT_MS = 300_000;
 const LOCK_STALE_MS = 240_000;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
@@ -152,7 +152,7 @@ async function writeInstallMetadata({ installMethod, version, binaryPath, target
     manifest_url: process.env.VERA_MANIFEST_URL || null,
     requested_version: packageVersion,
   };
-  const uniqueSuffix = `${process.pid}${++metadataTempCounter}`;
+  const uniqueSuffix = `${process.pid}.${++metadataTempCounter}`;
   const tmpPath = `${metadataPath}.tmp.${uniqueSuffix}`;
   try {
     await fsp.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
@@ -234,8 +234,10 @@ function openResponse(url, timeout = REQUEST_TIMEOUT, redirects = 0, deadline = 
         if (redirects >= MAX_REDIRECTS) {
           reject(new Error("too many release redirects"));
         } else {
-          const nextUrl = new URL(response.headers.location, parsed).toString();
-          resolve(Promise.resolve().then(() => openResponse(nextUrl, timeout, redirects + 1, deadline, parsed.protocol)));
+          resolve(Promise.resolve().then(() => {
+            const nextUrl = new URL(response.headers.location, parsed).toString();
+            return openResponse(nextUrl, timeout, redirects + 1, deadline, parsed.protocol);
+          }));
         }
         response.destroy();
         return;
@@ -501,19 +503,29 @@ async function loadManifest() {
   return manifest;
 }
 
-async function verifyCachedBinary(binaryPath, version, target, expectedSha256 = null) {
+async function verifyCachedBinary(binaryPath, version, target, expectedSha256 = null, expectedArchiveSha256 = null) {
   try {
-    const receipt = JSON.parse(await fsp.readFile(`${binaryPath}.receipt.json`, "utf8"));
+    const receiptPath = `${binaryPath}.receipt.json`;
+    const receipt = JSON.parse(await fsp.readFile(receiptPath, "utf8"));
     const stat = await fsp.lstat(binaryPath, { bigint: true });
     if (!receipt || !stat.isFile() || stat.size <= 0n || receipt.version !== version || receipt.target !== target ||
         receipt.size !== Number(stat.size)) {
       return false;
     }
     if (expectedSha256 && receipt.sha256 !== expectedSha256) return false;
+    if (expectedArchiveSha256 && receipt.archive_sha256 !== expectedArchiveSha256) return false;
     if (typeof receipt.mtime_ns === "string" && receipt.mtime_ns === String(stat.mtimeNs)) {
       return true;
     }
-    return receipt.sha256 === await sha256(binaryPath);
+    if (receipt.sha256 !== await sha256(binaryPath)) return false;
+    // Best-effort refresh so subsequent warm starts skip hashing.
+    try {
+      const updated = { ...receipt, mtime_ns: String(stat.mtimeNs) };
+      const tmp = `${receiptPath}.tmp.${process.pid}.${++metadataTempCounter}`;
+      await fsp.writeFile(tmp, JSON.stringify(updated));
+      await fsp.rename(tmp, receiptPath);
+    } catch {}
+    return true;
   } catch (error) {
     if (!["ENOENT", "ENOTDIR"].includes(error.code) && !(error instanceof SyntaxError)) throw error;
     return false;
@@ -545,39 +557,84 @@ function isPidDead(pid) {
   }
 }
 
+async function isLockStale(lockPath) {
+  const stat = await fsp.lstat(lockPath);
+  if (stat.isSymbolicLink()) return { stale: true, token: null };
+  let token = null;
+  let info = null;
+  try {
+    info = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+    if (info && typeof info.token === "string") token = info.token;
+  } catch {}
+  if ((Date.now() - stat.mtimeMs) > LOCK_STALE_MS) return { stale: true, token };
+  if (process.platform !== "win32" && info && isPidDead(info.pid)) return { stale: true, token };
+  return { stale: false, token };
+}
+
+async function tryReclaimStaleLock(lockPath, expectedToken) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  try {
+    const handle = await fsp.open(reclaimPath, "wx");
+    await handle.close();
+  } catch (error) {
+    if (error.code === "EEXIST") {
+      try {
+        const stat = await fsp.lstat(reclaimPath);
+        if ((Date.now() - stat.mtimeMs) > 30_000) {
+          await fsp.rm(reclaimPath, { force: true }).catch(() => {});
+        }
+      } catch {}
+    }
+    return;
+  }
+  try {
+    let current;
+    try {
+      current = await isLockStale(lockPath);
+    } catch (err) {
+      if (err.code === "ENOENT") return;
+      throw err;
+    }
+    if (current.stale && current.token === expectedToken) {
+      await fsp.unlink(lockPath).catch(() => {});
+    }
+  } finally {
+    await fsp.rm(reclaimPath, { force: true }).catch(() => {});
+  }
+}
+
 async function acquireInstallLock(installDir) {
   const lockPath = path.join(installDir, ".install.lock");
+  const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
   const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
   while (true) {
     try {
       const handle = await fsp.open(lockPath, "wx");
       try {
-        await handle.writeFile(JSON.stringify({ pid: process.pid, created_at: Date.now() }), "utf8");
-      } finally {
-        await handle.close();
+        await handle.writeFile(JSON.stringify({ pid: process.pid, token, created_at: Date.now() }), "utf8");
+      } catch (writeErr) {
+        await handle.close().catch(() => {});
+        await fsp.unlink(lockPath).catch(() => {});
+        throw writeErr;
       }
+      await handle.close();
       return async () => {
-        await fsp.rm(lockPath, { force: true }).catch(() => {});
+        try {
+          const info = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+          if (info && info.token === token) {
+            await fsp.unlink(lockPath).catch(() => {});
+          }
+        } catch {}
       };
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
       try {
-        const stat = await fsp.stat(lockPath);
-        const ageMs = Date.now() - stat.mtimeMs;
-        let stale = ageMs > LOCK_STALE_MS;
-        if (!stale && process.platform !== "win32") {
-          const raw = await fsp.readFile(lockPath, "utf8").catch(() => "");
-          try {
-            const info = JSON.parse(raw);
-            if (isPidDead(info && info.pid)) stale = true;
-          } catch {}
-        }
-        if (stale) {
-          await fsp.rm(lockPath, { force: true }).catch(() => {});
-          continue;
-        }
+        const { stale, token: staleToken } = await isLockStale(lockPath);
+        if (stale) await tryReclaimStaleLock(lockPath, staleToken);
       } catch (statErr) {
-        if (statErr.code === "ENOENT") continue;
+        if (statErr.code !== "ENOENT") {
+          // Non-ENOENT errors still wait against deadline below.
+        }
       }
       if (Date.now() >= deadline) {
         throw new Error(`timed out waiting for install lock ${lockPath}`);
@@ -587,7 +644,7 @@ async function acquireInstallLock(installDir) {
   }
 }
 
-async function finishInstall(binaryPath, version, target, install, downloaded = false) {
+async function finishInstall(binaryPath, version, target, install, downloaded = false, refreshMetadata = false) {
   const writeLauncher = install || !fs.lstatSync(path.join(pickUserBinDir(), shimName()), { throwIfNoEntry: false });
   let shimWritten = false;
   if (writeLauncher) {
@@ -597,7 +654,7 @@ async function finishInstall(binaryPath, version, target, install, downloaded = 
       console.error(`Added Vera to ${path.dirname(shimPath)}. Add that directory to PATH to run \`vera\` directly.`);
     }
   }
-  if (writeLauncher || downloaded) {
+  if (writeLauncher || downloaded || refreshMetadata) {
     await writeInstallMetadata({
       installMethod: currentInstallMethod(),
       version,
@@ -630,8 +687,10 @@ async function ensureBinaryInstalled(install = false) {
   const releaseLock = await acquireInstallLock(installDir);
   let downloaded = false;
   try {
-    if (await verifyCachedBinary(binaryPath, version, target)) {
-      return await finishInstall(binaryPath, version, target, install, false);
+    if (await verifyCachedBinary(binaryPath, version, target, null, asset.sha256)) {
+      const metadata = process.env.VERA_MANIFEST_URL ? await readInstallMetadata() : null;
+      const refreshMetadata = Boolean(process.env.VERA_MANIFEST_URL && metadata && metadata.manifest_url !== process.env.VERA_MANIFEST_URL);
+      return await finishInstall(binaryPath, version, target, install, false, refreshMetadata);
     }
     const tempRoot = await fsp.mkdtemp(path.join(installDir, ".install-"));
     try {
@@ -649,8 +708,21 @@ async function ensureBinaryInstalled(install = false) {
         await fsp.rename(stagedBinary, binaryPath);
       } catch (error) {
         if (process.platform === "win32" && ["EPERM", "EACCES"].includes(error.code) &&
-            await verifyCachedBinary(binaryPath, version, target, binaryDigest)) {
-          return await finishInstall(binaryPath, version, target, install, false);
+            await sha256(binaryPath).then((d) => d === binaryDigest, () => false)) {
+          const existingStat = await fsp.lstat(binaryPath, { bigint: true });
+          const receiptPath = path.join(tempRoot, "receipt.json");
+          await fsp.writeFile(receiptPath, JSON.stringify({
+            version,
+            target,
+            size: Number(existingStat.size),
+            mtime_ns: String(existingStat.mtimeNs),
+            sha256: binaryDigest,
+            archive_sha256: asset.sha256,
+          }));
+          await fsp.rename(receiptPath, `${binaryPath}.receipt.json`);
+          const metadata = process.env.VERA_MANIFEST_URL ? await readInstallMetadata() : null;
+          const refreshMetadata = Boolean(process.env.VERA_MANIFEST_URL && metadata && metadata.manifest_url !== process.env.VERA_MANIFEST_URL);
+          return await finishInstall(binaryPath, version, target, install, false, refreshMetadata);
         }
         throw error;
       }
@@ -662,6 +734,7 @@ async function ensureBinaryInstalled(install = false) {
         size: Number(publishedStat.size),
         mtime_ns: String(publishedStat.mtimeNs),
         sha256: binaryDigest,
+        archive_sha256: asset.sha256,
       }));
       await fsp.rename(receiptPath, `${binaryPath}.receipt.json`);
       downloaded = true;

@@ -171,6 +171,13 @@ jobs:
           echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
 
+      - name: Set MSVC CRT flags
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "CFLAGS=/MD" >> "$GITHUB_ENV"
+          echo "CXXFLAGS=/MD" >> "$GITHUB_ENV"
+
       - name: Cache Cargo dependencies on Windows
         if: runner.os == 'Windows'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -204,13 +211,6 @@ jobs:
           PATH="$VENV/bin:$PATH" cargo zigbuild --help >/dev/null
           # sqlite-vec uses BSD u_int8_t/u_int16_t/u_int64_t types unavailable in musl.
           echo "CFLAGS_x86_64_unknown_linux_musl=-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t" >> "$GITHUB_ENV"
-
-      - name: Set MSVC CRT flags
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          echo "CFLAGS=/MD" >> "$GITHUB_ENV"
-          echo "CXXFLAGS=/MD" >> "$GITHUB_ENV"
 
       - name: Build (zig)
         if: matrix.zig
@@ -273,7 +273,7 @@ jobs:
   release:
     name: Create Release
     needs: [preflight, build]
-    if: always() && needs.preflight.result == 'success' && (needs.preflight.outputs.skip_github_release == 'true' || needs.build.result == 'success')
+    if: '!cancelled() && needs.preflight.result == ''success'' && (needs.preflight.outputs.skip_github_release == ''true'' || needs.build.result == ''success'')'
     concurrency:
       group: github-release-publication
       cancel-in-progress: false
@@ -295,10 +295,20 @@ jobs:
           fetch-tags: true
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.preflight.outputs.skip_github_release != 'true'
         with:
           ref: ${{ github.sha }}
           path: .release-tools
+
+      - name: Download existing release assets for recovery verification
+        if: needs.preflight.outputs.skip_github_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          mkdir -p release
+          gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" \
+            --pattern 'release-manifest.json' --pattern 'vera-*.tar.gz' --pattern 'vera-*.zip' \
+            --dir release --clobber
 
       - name: Download all artifacts
         if: needs.preflight.outputs.skip_github_release != 'true'
@@ -321,7 +331,6 @@ jobs:
           python3 .release-tools/scripts/generate_release_manifest.py release "$RELEASE_TAG" "${{ github.repository }}"
 
       - name: Verify all release archives
-        if: needs.preflight.outputs.skip_github_release != 'true'
         shell: bash
         run: |
           python3 .release-tools/scripts/verify_release_archive.py --verify-all release "$RELEASE_TAG" "${{ github.repository }}"

@@ -192,7 +192,7 @@ def write_install_metadata(
         "manifest_url": os.environ.get("VERA_MANIFEST_URL"),
         "requested_version": package_version(),
     }
-    tmp_path = path.with_suffix(f".tmp.{os.getpid()}{next(_METADATA_TEMP_COUNTER)}")
+    tmp_path = path.with_suffix(f".tmp.{os.getpid()}.{next(_METADATA_TEMP_COUNTER)}")
     try:
         tmp_path.write_text(f"{json.dumps(payload, indent=2)}\n", encoding="utf-8")
         tmp_path.replace(path)
@@ -472,9 +472,11 @@ def verify_cached_binary(
     version_value: str,
     target: str,
     expected_sha256: str | None = None,
+    expected_archive_sha256: str | None = None,
 ) -> bool:
     try:
-        receipt = json.loads(Path(f"{binary_path}.receipt.json").read_text(encoding="utf-8"))
+        receipt_path = Path(f"{binary_path}.receipt.json")
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         info = binary_path.lstat()
         if not isinstance(receipt, dict) or not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
             return False
@@ -486,9 +488,21 @@ def verify_cached_binary(
             return False
         if expected_sha256 is not None and receipt.get("sha256") != expected_sha256:
             return False
+        if expected_archive_sha256 is not None and receipt.get("archive_sha256") != expected_archive_sha256:
+            return False
         if isinstance(receipt.get("mtime_ns"), str) and receipt["mtime_ns"] == str(info.st_mtime_ns):
             return True
-        return receipt.get("sha256") == sha256(binary_path)
+        if receipt.get("sha256") != sha256(binary_path):
+            return False
+        try:
+            updated = dict(receipt)
+            updated["mtime_ns"] = str(info.st_mtime_ns)
+            tmp = receipt_path.with_name(f"{receipt_path.name}.tmp.{os.getpid()}.{next(_METADATA_TEMP_COUNTER)}")
+            tmp.write_text(json.dumps(updated), encoding="utf-8")
+            tmp.replace(receipt_path)
+        except OSError:
+            pass
+        return True
     except (OSError, ValueError):
         return False
 
@@ -521,7 +535,9 @@ def _pid_is_dead(pid: object) -> bool:
 
 
 def _is_lock_stale(lock_path: Path) -> tuple[bool, str | None]:
-    info = lock_path.stat()
+    info = lock_path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        return True, None
     token: str | None = None
     data = None
     try:
@@ -573,17 +589,19 @@ def acquire_install_lock(install_dir: Path):
                     {"pid": os.getpid(), "token": token, "created_at": time.time()}
                 ).encode("utf-8")
                 os.write(fd, payload)
-            finally:
+            except BaseException:
                 os.close(fd)
+                lock_path.unlink(missing_ok=True)
+                raise
+            os.close(fd)
             break
         except FileExistsError:
             try:
                 stale, stale_token = _is_lock_stale(lock_path)
                 if stale:
                     _try_reclaim_stale_lock(lock_path, stale_token)
-                    continue
             except FileNotFoundError:
-                continue
+                pass
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"timed out waiting for install lock {lock_path}")
             time.sleep(0.05)
@@ -598,7 +616,14 @@ def acquire_install_lock(install_dir: Path):
             pass
 
 
-def finish_install(binary_path: Path, version_value: str, target: str, install: bool, downloaded: bool = False) -> tuple[Path, str]:
+def finish_install(
+    binary_path: Path,
+    version_value: str,
+    target: str,
+    install: bool,
+    downloaded: bool = False,
+    refresh_metadata: bool = False,
+) -> tuple[Path, str]:
     write_launcher = install or not os.path.lexists(pick_user_bin_dir() / shim_name())
     shim_written = False
     if write_launcher:
@@ -606,7 +631,7 @@ def finish_install(binary_path: Path, version_value: str, target: str, install: 
         shim_written = shim_path is not None
         if downloaded and shim_path is not None and shim_path.parent.resolve() not in path_entries():
             print(f"Added Vera to {shim_path.parent}. Add that directory to PATH to run `vera` directly.", file=sys.stderr)
-    if write_launcher or downloaded:
+    if write_launcher or downloaded or refresh_metadata:
         write_install_metadata(
             install_method=detect_wrapper_install_method(),
             version_value=version_value,
@@ -645,8 +670,12 @@ def ensure_binary_installed(install: bool = False) -> tuple[Path, str]:
     binary_path = install_dir / binary_name()
     downloaded = False
     with acquire_install_lock(install_dir):
-        if verify_cached_binary(binary_path, version_value, target):
-            return finish_install(binary_path, version_value, target, install, downloaded=False)
+        if verify_cached_binary(binary_path, version_value, target, expected_archive_sha256=checksum):
+            refresh = bool(
+                os.environ.get("VERA_MANIFEST_URL")
+                and read_install_metadata().get("manifest_url") != manifest_url()
+            )
+            return finish_install(binary_path, version_value, target, install, downloaded=False, refresh_metadata=refresh)
         # Staging on the destination filesystem makes publication atomic.
         with tempfile.TemporaryDirectory(prefix=".install-", dir=install_dir) as temp_dir_str:
             temp_dir = Path(temp_dir_str)
@@ -663,8 +692,28 @@ def ensure_binary_installed(install: bool = False) -> tuple[Path, str]:
             try:
                 staged_binary.replace(binary_path)
             except PermissionError:
-                if os.name == "nt" and verify_cached_binary(binary_path, version_value, target, expected_sha256=binary_digest):
-                    return finish_install(binary_path, version_value, target, install, downloaded=False)
+                if os.name == "nt":
+                    try:
+                        existing_matches = sha256(binary_path) == binary_digest
+                    except OSError:
+                        existing_matches = False
+                    if existing_matches:
+                        existing_info = binary_path.lstat()
+                        staged_receipt = temp_dir / "receipt.json"
+                        staged_receipt.write_text(json.dumps({
+                            "version": version_value,
+                            "target": target,
+                            "size": existing_info.st_size,
+                            "mtime_ns": str(existing_info.st_mtime_ns),
+                            "sha256": binary_digest,
+                            "archive_sha256": checksum,
+                        }), encoding="utf-8")
+                        staged_receipt.replace(Path(f"{binary_path}.receipt.json"))
+                        refresh = bool(
+                            os.environ.get("VERA_MANIFEST_URL")
+                            and read_install_metadata().get("manifest_url") != manifest_url()
+                        )
+                        return finish_install(binary_path, version_value, target, install, downloaded=False, refresh_metadata=refresh)
                 raise
             published_info = binary_path.lstat()
             receipt = {
@@ -673,6 +722,7 @@ def ensure_binary_installed(install: bool = False) -> tuple[Path, str]:
                 "size": published_info.st_size,
                 "mtime_ns": str(published_info.st_mtime_ns),
                 "sha256": binary_digest,
+                "archive_sha256": checksum,
             }
             staged_receipt = temp_dir / "receipt.json"
             staged_receipt.write_text(json.dumps(receipt), encoding="utf-8")

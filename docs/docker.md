@@ -15,7 +15,7 @@ Each image sets `VERA_BACKEND`, which takes priority over a backend saved with `
 
 ## Run the MCP server
 
-The container runs as a non-root user (`vera`, UID 10001) with `/workspace` as its default working directory and starts `vera mcp` by default. Mount your project at `/workspace` and keep `-i` so the server can read from stdin. On Linux hosts where the mounted workspace is owned by your user, pass `--user "$(id -u):$(id -g)"` so `.vera/` stays owned by you.
+The container runs as a non-root user (`vera`, UID 10001) with `/workspace` as its default working directory and starts `vera mcp` by default. Mount your project at `/workspace` and keep `-i` so the server can read from stdin. On Linux hosts where the mounted workspace is owned by your user, pass `--user "$(id -u):$(id -g)"` so `.vera/` stays owned by you. For GPU images (`/dev/kfd`, `/dev/dri`), also add `--group-add` for the host device groups (for example `--group-add "$(stat -c '%g' /dev/kfd)" --group-add "$(stat -c '%g' /dev/dri/renderD128)"`).
 
 CPU:
 
@@ -56,7 +56,7 @@ Point the client at `docker` instead of `vera`:
 }
 ```
 
-For a GPU image, add its device flags to `args` (and on Linux hosts where the mounted workspace is owned by your user, add `"--user", "<uid>:<gid>"`), for example:
+For a GPU image, add its device flags to `args` (and on Linux hosts where the mounted workspace is owned by your user, add `"--user", "<uid>:<gid>"` and `--group-add` for any required device groups such as `/dev/kfd` and `/dev/dri/renderD128`), for example:
 
 ```json
 {

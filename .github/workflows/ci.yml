@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.head_ref || github.run_id }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 # CI runs on every push and PR, so it uses stock GitHub-hosted runners (free
@@ -157,6 +157,9 @@ jobs:
 
       - name: Check Windows vector storage behavior
         run: cargo test --locked -p vera-core storage::vector -- --nocapture
+
+      - name: Check Windows uninstall behavior
+        run: cargo test --locked -p vera-cli --bin vera commands::uninstall -- --nocapture
 
   static:
     name: Static analysis

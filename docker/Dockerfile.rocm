@@ -6,7 +6,7 @@
 #   ./scripts/bootstrap-vendored-grammars.sh
 #   cargo build --release -p vera-cli && mkdir -p dist && cp target/release/vera dist/
 #   docker build -f docker/Dockerfile.rocm -t vera:rocm .
-# Run:   docker run --user "$(id -u):$(id -g)" --device=/dev/kfd --device=/dev/dri -i -v $(pwd):/workspace vera:rocm mcp
+# Run:   docker run --user "$(id -u):$(id -g)" --group-add "$(stat -c '%g' /dev/kfd)" --group-add "$(stat -c '%g' /dev/dri/renderD128)" --device=/dev/kfd --device=/dev/dri -i -v $(pwd):/workspace vera:rocm mcp
 
 # Base is our GHCR mirror of rocm/dev-ubuntu-24.04:6.4.4-complete (digest-verified
 # copy). Direct Docker Hub pulls of its 5.5GB layer arrived corrupted on our CI

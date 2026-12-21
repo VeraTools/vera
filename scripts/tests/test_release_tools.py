@@ -207,8 +207,9 @@ class ReleaseToolsTests(unittest.TestCase):
             self.assertIn('ghcr.io/veratools/vera:cpu', command)
 
     def test_previous_tag_follows_semver_and_skips_prereleases_for_stable(self):
-        tags = ['v2.1.0', 'v2.1.1-rc.1', 'v2.1.1', 'v2.1.2-rc.1', 'v2.1.2', 'v2.10.0']
+        tags = ['v2.1.0', 'v2.1.1-rc.1', 'v2.1.1', 'v2.1.2-rc.1', 'v2.1.2-rc.2', 'v2.1.2', 'v2.10.0']
         self.assertEqual(previous_tag(tags, 'v2.1.2'), 'v2.1.1')
+        self.assertEqual(previous_tag(tags, 'v2.1.2-rc.2'), 'v2.1.2-rc.1')
         self.assertEqual(previous_tag(tags, 'v2.1.2-rc.1'), 'v2.1.1')
         self.assertEqual(previous_tag(tags, 'v2.1.1'), 'v2.1.0')
         self.assertEqual(previous_tag(tags, 'v2.10.0'), 'v2.1.2')
@@ -236,7 +237,13 @@ class ReleaseToolsTests(unittest.TestCase):
 
         with patch('preserve_release_assets.subprocess.run', side_effect=run):
             self.assertTrue(release_is_complete('v2.0.0', 'VeraTools/vera'))
-            published['assets'] = published['assets'][:-2]
+            published['prerelease'] = True
+            self.assertFalse(release_is_complete('v2.0.0', 'VeraTools/vera'))
+            published['prerelease'] = False
+            all_assets = list(published['assets'])
+            published['assets'] = all_assets[1:]
+            self.assertFalse(release_is_complete('v2.0.0', 'VeraTools/vera'))
+            published['assets'] = [a for a in all_assets if a['name'] != 'release-manifest.json']
             self.assertFalse(release_is_complete('v2.0.0', 'VeraTools/vera'))
 
     def test_verify_all_archives_enforces_ustar_and_zip_layouts(self):
