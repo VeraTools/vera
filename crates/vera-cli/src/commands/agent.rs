@@ -417,11 +417,6 @@ fn do_install(locations: &[SkillLocation], json_output: bool) -> anyhow::Result<
     }
 
     for path in group_skill_locations(locations).keys() {
-        if path.exists() {
-            fs::remove_dir_all(path).with_context(|| {
-                format!("failed to replace existing skill at {}", path.display())
-            })?;
-        }
         install_skill_to(path)?;
     }
 
@@ -560,10 +555,12 @@ pub(crate) struct SkillRemoval {
     pub(crate) failures: Vec<anyhow::Error>,
 }
 
-/// Delete the skill directory at each location, reporting per location whether
-/// a skill was actually there and deleted. A location that cannot be inspected
-/// or deleted is recorded as not removed, with the reason kept as a failure, and
-/// does not stop the remaining locations.
+/// Delete Vera-owned skill files at each location, reporting per location
+/// whether a skill was actually there and removed.
+///
+/// Refuses symlink directories and directories that lack Vera ownership proof
+/// (`.vera-manifest.json` or `.version`), and removes only Vera-owned files
+/// plus empty subdirectories so user-authored extra files are never deleted.
 fn remove_skill_locations(locations: &[SkillLocation]) -> SkillRemoval {
     let mut removal = SkillRemoval {
         reports: Vec::with_capacity(locations.len()),
@@ -572,30 +569,50 @@ fn remove_skill_locations(locations: &[SkillLocation]) -> SkillRemoval {
 
     let mut outcomes = BTreeMap::new();
     for path in group_skill_locations(locations).keys() {
-        let marker = path.join("SKILL.md");
-        // Keep permission errors distinct from an absent installation.
-        let installed = match marker.try_exists() {
-            Ok(installed) => installed,
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 removal
                     .failures
                     .push(anyhow::Error::new(error).context(format!(
-                        "failed to check for an installed skill at {}",
-                        marker.display(),
+                        "failed to inspect skill directory {}",
+                        path.display(),
                     )));
+                outcomes.insert(*path, (false, false));
+                continue;
+            }
+        };
+        let Some(meta) = meta else {
+            outcomes.insert(*path, (false, false));
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            removal.failures.push(anyhow::anyhow!(
+                "refusing to remove symlinked skill directory {}",
+                path.display()
+            ));
+            outcomes.insert(*path, (false, false));
+            continue;
+        }
+        let installed = match is_vera_owned_skill_dir(path) {
+            Ok(owned) => owned,
+            Err(error) => {
+                removal.failures.push(error.context(format!(
+                    "failed to check for an installed skill at {}",
+                    path.display(),
+                )));
                 false
             }
         };
         let removed = installed
-            && match fs::remove_dir_all(path) {
-                Ok(()) => true,
+            && match remove_owned_skill_files(path) {
+                Ok(removed_all) => removed_all,
                 Err(error) => {
-                    removal
-                        .failures
-                        .push(anyhow::Error::new(error).context(format!(
-                            "failed to remove installed skill at {}",
-                            path.display(),
-                        )));
+                    removal.failures.push(error.context(format!(
+                        "failed to remove installed skill at {}",
+                        path.display(),
+                    )));
                     false
                 }
             };
@@ -614,6 +631,172 @@ fn remove_skill_locations(locations: &[SkillLocation]) -> SkillRemoval {
     }
 
     removal
+}
+
+const SKILL_MANIFEST_FILE: &str = ".vera-manifest.json";
+
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
+struct SkillManifest {
+    version: String,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+}
+
+fn content_fingerprint(bytes: &[u8]) -> String {
+    // 128-bit FNV-1a + length fingerprint for detecting user edits to shipped
+    // skill files without adding extra crate dependencies to `vera-cli`.
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("fnv1a128:{}:{hash:032x}", bytes.len())
+}
+
+fn load_skill_manifest(dir: &Path) -> Option<SkillManifest> {
+    let path = dir.join(SKILL_MANIFEST_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// A skill directory is owned by Vera only when it is a real directory
+/// containing `SKILL.md` AND either `.vera-manifest.json` or `.version`.
+/// A user-authored `vera/SKILL.md` without Vera's version/manifest markers
+/// is never overwritten or deleted.
+fn is_vera_owned_skill_dir(dir: &Path) -> anyhow::Result<bool> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(false);
+    }
+    let has_skill_md = dir.join("SKILL.md").try_exists()?;
+    if !has_skill_md {
+        return Ok(false);
+    }
+    let has_manifest = dir.join(SKILL_MANIFEST_FILE).try_exists()?;
+    let has_version = dir.join(".version").try_exists()?;
+    Ok(has_manifest || has_version)
+}
+
+fn is_safe_relative_skill_path(rel: &str) -> bool {
+    let path = Path::new(rel);
+    !rel.is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+/// Return `true` if `root` or any path component between `root` and `rel` is a symlink.
+fn has_symlink_component(root: &Path, rel: &str) -> bool {
+    if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return true;
+    }
+    let mut cur = root.to_path_buf();
+    for component in Path::new(rel).components() {
+        cur.push(component);
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove Vera-owned skill files. Returns `Ok(true)` when the skill install was
+/// removed, or `Ok(false)` when user-edited or unverified files were preserved
+/// (keeping ownership markers in place so reinstall still recognizes the dir).
+fn remove_owned_skill_files(target_dir: &Path) -> anyhow::Result<bool> {
+    let manifest_exists = target_dir
+        .join(SKILL_MANIFEST_FILE)
+        .try_exists()
+        .unwrap_or(false);
+    let manifest = load_skill_manifest(target_dir);
+    // If a manifest file exists on disk but could not be parsed, fail closed.
+    if manifest_exists && manifest.is_none() {
+        return Ok(false);
+    }
+
+    let mut candidates: BTreeSet<String> = VERA_SKILL_FILES
+        .iter()
+        .map(|file| file.relative_path.to_string())
+        .collect();
+    if let Some(manifest) = &manifest {
+        for key in manifest.files.keys() {
+            if is_safe_relative_skill_path(key) {
+                candidates.insert(key.clone());
+            }
+        }
+    }
+
+    let mut preserved_any = false;
+    for rel in candidates {
+        if !is_safe_relative_skill_path(&rel) || has_symlink_component(target_dir, &rel) {
+            preserved_any = true;
+            continue;
+        }
+        let path = target_dir.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        // When a manifest exists, fail closed: delete only when the stored
+        // digest exists, the file is readable, and the content matches.
+        if let Some(manifest) = &manifest {
+            let Some(expected_hash) = manifest.files.get(&rel) else {
+                preserved_any = true;
+                continue;
+            };
+            let Ok(bytes) = fs::read(&path) else {
+                preserved_any = true;
+                continue;
+            };
+            if content_fingerprint(&bytes) != *expected_hash {
+                preserved_any = true;
+                continue;
+            }
+        }
+        fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
+    }
+
+    if preserved_any {
+        return Ok(false);
+    }
+
+    for meta_file in [".version", SKILL_MANIFEST_FILE] {
+        let path = target_dir.join(meta_file);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            fs::remove_file(&path)
+                .with_context(|| format!("failed to remove {}", path.display()))?;
+        }
+    }
+
+    // Prune now-empty subdirectories and the skill root non-recursively so any
+    // user-authored extra files remain intact, while still surfacing permission
+    // errors when an empty directory cannot be removed.
+    let refs_dir = target_dir.join("references");
+    if fs::symlink_metadata(&refs_dir).is_ok_and(|m| m.is_dir())
+        && let Err(err) = fs::remove_dir(&refs_dir)
+        && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
+    {
+        return Err(err).with_context(|| format!("failed to remove {}", refs_dir.display()));
+    }
+    if let Err(err) = fs::remove_dir(target_dir)
+        && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
+    {
+        return Err(err).with_context(|| format!("failed to remove {}", target_dir.display()));
+    }
+    Ok(true)
 }
 
 /// Remove every supported client/scope skill install under the given roots,
@@ -760,17 +943,80 @@ fn status(client: AgentClient, scope: AgentScope, json_output: bool) -> anyhow::
 }
 
 fn install_skill_to(target_dir: &Path) -> anyhow::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(target_dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to install skill into symlinked directory {}",
+                target_dir.display()
+            );
+        }
+        if meta.is_dir()
+            && target_dir.join("SKILL.md").exists()
+            && !is_vera_owned_skill_dir(target_dir)?
+        {
+            bail!(
+                "refusing to overwrite non-Vera skill directory {} (missing .version / {})",
+                target_dir.display(),
+                SKILL_MANIFEST_FILE
+            );
+        }
+    }
+
+    let previous_manifest = load_skill_manifest(target_dir);
+    let mut new_files = BTreeMap::new();
+
     for file in VERA_SKILL_FILES {
+        if has_symlink_component(target_dir, file.relative_path) {
+            bail!(
+                "refusing to write through symlinked path under {}",
+                target_dir.display()
+            );
+        }
         let path = target_dir.join(file.relative_path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        fs::write(&path, file.contents)
+        crate::helpers::write_file_atomic(&path, file.contents.as_bytes())
             .with_context(|| format!("failed to write {}", path.display()))?;
+        new_files.insert(
+            file.relative_path.to_string(),
+            content_fingerprint(file.contents.as_bytes()),
+        );
     }
+
+    // Remove obsolete files from a previous Vera manifest only if unmodified
+    // and strictly confined inside `target_dir` without symlink traversal.
+    if let Some(prev) = previous_manifest {
+        for (old_rel, old_hash) in prev.files {
+            if new_files.contains_key(&old_rel)
+                || !is_safe_relative_skill_path(&old_rel)
+                || has_symlink_component(target_dir, &old_rel)
+            {
+                continue;
+            }
+            let old_path = target_dir.join(&old_rel);
+            if fs::symlink_metadata(&old_path).is_ok_and(|m| m.is_file())
+                && let Ok(bytes) = fs::read(&old_path)
+                && content_fingerprint(&bytes) == old_hash
+            {
+                let _ = fs::remove_file(&old_path);
+            }
+        }
+    }
+
+    let manifest = SkillManifest {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        files: new_files,
+    };
+    let manifest_json =
+        serde_json::to_string_pretty(&manifest).context("failed to serialize skill manifest")?;
+    let manifest_path = target_dir.join(SKILL_MANIFEST_FILE);
+    crate::helpers::write_file_atomic(&manifest_path, manifest_json.as_bytes())
+        .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+
     let version_path = target_dir.join(".version");
-    fs::write(&version_path, env!("CARGO_PKG_VERSION"))
+    crate::helpers::write_file_atomic(&version_path, env!("CARGO_PKG_VERSION").as_bytes())
         .with_context(|| format!("failed to write {}", version_path.display()))?;
     Ok(())
 }
@@ -833,7 +1079,7 @@ fn collect_client_install_statuses(
                 .copied()
                 .map(|scope| {
                     let path = skill_path_for(client, scope, cwd, home)?;
-                    let installed = path.join("SKILL.md").exists();
+                    let installed = is_vera_owned_skill_dir(&path)?;
                     let up_to_date = installed
                         && fs::read_to_string(path.join(".version"))
                             .unwrap_or_default()
@@ -1000,12 +1246,6 @@ fn skill_path_for(
 
 fn sync(client: AgentClient, scope: AgentScope, json_output: bool) -> anyhow::Result<()> {
     sync_with_options(client, scope, json_output, true, false)
-}
-
-/// Automatic staleness sync: refresh skill installs only, without touching
-/// project markdown or writing over the user's command output.
-pub(crate) fn sync_skills_only() -> anyhow::Result<()> {
-    sync_with_options(AgentClient::All, AgentScope::All, false, false, true)
 }
 
 #[derive(Debug)]
@@ -1277,12 +1517,19 @@ fn insert_vera_snippet(existing: &str, file_name: &str) -> String {
         return insert_vera_snippet_into_markdown(existing);
     }
 
+    let line_ending = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let snippet = adapt_line_endings(AGENTS_MD_SNIPPET.trim_end(), existing);
     let mut content = String::new();
-    content.push_str(AGENTS_MD_SNIPPET.trim_end());
-    content.push_str("\n\n");
-    content.push_str(existing.trim_start_matches('\n'));
-    if !content.ends_with('\n') {
-        content.push('\n');
+    content.push_str(&snippet);
+    content.push_str(line_ending);
+    content.push_str(line_ending);
+    content.push_str(existing.trim_start_matches(['\r', '\n']));
+    if !content.ends_with(line_ending) {
+        content.push_str(line_ending);
     }
     content
 }
@@ -1311,7 +1558,9 @@ fn refresh_existing_vera_snippets(
 }
 
 fn refresh_vera_snippet(existing: &str, file_name: &str) -> Option<String> {
-    if file_name.ends_with(".md") {
+    if file_name.ends_with(".md")
+        || matches!(file_name, ".cursorrules" | ".clinerules" | ".windsurfrules")
+    {
         return refresh_vera_snippet_in_markdown(existing);
     }
 
@@ -1357,7 +1606,11 @@ fn refresh_vera_snippet_in_markdown(existing: &str) -> Option<String> {
     let trailing_whitespace = &section[section_without_trailing_whitespace.len()..];
     let mut replacement = adapt_line_endings(AGENTS_MD_SNIPPET.trim_end(), existing).into_owned();
     if trailing_whitespace.is_empty() {
-        replacement.push('\n');
+        replacement.push_str(if existing.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        });
     } else {
         replacement.push_str(trailing_whitespace);
     }
@@ -1458,25 +1711,31 @@ fn insert_vera_snippet_into_markdown(existing: &str) -> String {
         })
         .unwrap_or(0);
 
+    let line_ending = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let (head, tail) = existing.split_at(heading_insert_pos);
     let mut content = String::new();
     content.push_str(head);
-    if !content.is_empty() && !content.ends_with("\n\n") {
+    let double_eol = format!("{line_ending}{line_ending}");
+    if !content.is_empty() && !content.ends_with(&double_eol) && !content.ends_with("\n\n") {
         if content.ends_with('\n') {
-            content.push('\n');
+            content.push_str(line_ending);
         } else {
-            content.push_str("\n\n");
+            content.push_str(&double_eol);
         }
     }
-    content.push_str(AGENTS_MD_SNIPPET.trim_end());
+    content.push_str(&adapt_line_endings(AGENTS_MD_SNIPPET.trim_end(), existing));
     if !tail.is_empty() {
-        content.push_str("\n\n");
-        content.push_str(tail.trim_start_matches('\n'));
+        content.push_str(&double_eol);
+        content.push_str(tail.trim_start_matches(['\r', '\n']));
     } else {
-        content.push('\n');
+        content.push_str(line_ending);
     }
     if !content.ends_with('\n') {
-        content.push('\n');
+        content.push_str(line_ending);
     }
     content
 }
@@ -1700,6 +1959,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.updated, vec![shared]);
+    }
+
+    #[test]
+    fn non_vera_skill_dir_without_markers_is_never_overwritten_or_deleted() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("vera");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "user custom skill").unwrap();
+
+        assert!(!is_vera_owned_skill_dir(&dir).unwrap());
+        assert!(install_skill_to(&dir).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("SKILL.md")).unwrap(),
+            "user custom skill"
+        );
+
+        let removal = remove_skill_locations(&[SkillLocation {
+            client: AgentClient::Claude,
+            scope: AgentScope::Project,
+            path: dir.clone(),
+        }]);
+        assert!(removal.reports.iter().all(|r| !r.was_removed()));
+        assert_eq!(
+            fs::read_to_string(dir.join("SKILL.md")).unwrap(),
+            "user custom skill"
+        );
+    }
+
+    #[test]
+    fn remove_skill_preserves_user_authored_extra_files() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("vera");
+        install_skill_to(&dir).unwrap();
+        let extra = dir.join("my-notes.md");
+        fs::write(&extra, "keep me").unwrap();
+
+        let removal = remove_skill_locations(&[SkillLocation {
+            client: AgentClient::Claude,
+            scope: AgentScope::Project,
+            path: dir.clone(),
+        }]);
+        assert!(removal.failures.is_empty(), "{:?}", removal.failures);
+        assert!(removal.reports[0].was_removed());
+        assert!(!dir.join("SKILL.md").exists());
+        assert_eq!(fs::read_to_string(&extra).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn refresh_and_insert_support_rules_files_and_preserve_crlf() {
+        let crlf_rules = "Existing rule\r\nSecond line\r\n";
+        let inserted = insert_vera_snippet(crlf_rules, ".cursorrules");
+        assert!(inserted.contains("\r\n"));
+        assert!(!inserted.replace("\r\n", "").contains('\n'));
+
+        let stale = inserted.replace("vera search", "vera old-search");
+        let refreshed = refresh_vera_snippet(&stale, ".cursorrules")
+            .expect(".cursorrules marked snippet must refresh");
+        assert!(refreshed.contains("vera search"));
+        assert!(!refreshed.replace("\r\n", "").contains('\n'));
     }
 
     /// #153 regression: a scripted install must not reach the interactive

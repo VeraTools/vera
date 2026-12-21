@@ -33,4 +33,5 @@ New to Vera? Start with the [README](../README.md) for how it works with coding 
 ## Releases
 
 - [What's new](whats-new.md): release notes.
+- [Migrating to v3](migration-v3.md): what changed for 2.x users.
 - [Migrating to v2](migration-v2.md): what changed for 1.x users.

@@ -1,21 +1,19 @@
 //! Agent-oriented structural search intents built on top of the index.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 use cap_std::fs::Dir;
 use regex::{Captures, Regex};
-use tree_sitter::Parser;
 
 use crate::corpus::{ContentClass, classify_content};
 use crate::parsing::languages;
 use crate::path_containment::canonical_project_root;
-use crate::retrieval::apply_filters;
 use crate::retrieval::file_scan::{
-    IndexedLanguages, allows_class, bounded_byte_snippet, smallest_symbol_chunk_for_line,
-    sort_files_by_scan_priority, symbol_for_line,
+    IndexedLanguages, allows_class, bounded_byte_snippet, live_content_matches_index,
+    smallest_symbol_chunk_for_line, sort_files_by_scan_priority, symbol_for_line,
 };
 use crate::storage::metadata::MetadataStore;
 use crate::types::{Chunk, Language, SearchFilters, SearchResult, SearchScope};
@@ -152,44 +150,56 @@ fn search_definitions(
         }
     };
 
-    // Split symbols produce multiple chunk rows per logical definition.
-    // Deduplicate to one entry per (bare symbol, file) picking the earliest
-    // declaration line so `vera structural definitions BareName` returns
-    // exactly one hit for a split symbol.
-    let mut earliest_by_key: std::collections::HashMap<String, Chunk> =
-        std::collections::HashMap::new();
-    for chunk in chunks {
-        let key = format!(
-            "{}:{}",
-            chunk
-                .symbol_name
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase(),
-            chunk.file_path
-        );
-        earliest_by_key
-            .entry(key)
-            .and_modify(|existing| {
-                if chunk.line_start < existing.line_start {
-                    *existing = chunk.clone();
-                }
-            })
-            .or_insert(chunk);
-    }
-    let mut deduped: Vec<Chunk> = earliest_by_key.into_values().collect();
-    deduped.sort_by(|a, b| {
+    // Filter before deduplicating so a non-matching declaration (e.g. different
+    // symbol_type or generated content) cannot shadow a matching one in the same file.
+    // Only collapse multi-part splits of the same symbol (`part_index.is_some()`),
+    // preserving distinct same-name declarations (e.g. methods in different classes
+    // or a struct + function sharing a name in one file).
+    let mut filtered: Vec<SearchResult> = chunks
+        .into_iter()
+        .map(|chunk| chunk.into_search_result(1.0))
+        .filter(|result| filters.matches(result))
+        .collect();
+    filtered.sort_by(|a, b| {
         a.file_path
             .cmp(&b.file_path)
             .then(a.line_start.cmp(&b.line_start))
+            .then(a.part_index.cmp(&b.part_index))
     });
 
-    let results = deduped
-        .into_iter()
-        .map(|chunk| chunk.into_search_result(1.0))
-        .collect();
+    let mut last_split_part: HashMap<(String, String, Option<crate::types::SymbolType>), u32> =
+        HashMap::new();
+    let mut results = Vec::with_capacity(filtered.len().min(limit));
+    for result in filtered {
+        if let Some(part_index) = result.part_index {
+            let key = (
+                result
+                    .symbol_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                result.file_path.clone(),
+                result.symbol_type,
+            );
+            // Collapse only monotonically increasing part continuations so
+            // independently split same-named declarations in one file remain visible.
+            if let Some(prev_part) = last_split_part.get_mut(&key) {
+                let is_continuation = part_index > *prev_part;
+                *prev_part = part_index;
+                if is_continuation {
+                    continue;
+                }
+            } else {
+                last_split_part.insert(key, part_index);
+            }
+        }
+        results.push(result);
+        if results.len() >= limit {
+            break;
+        }
+    }
 
-    Ok(apply_filters(results, filters, limit))
+    Ok(results)
 }
 
 fn search_env_reads(
@@ -361,7 +371,13 @@ where
             continue;
         }
 
-        let chunks = store.get_chunks_by_file(&file_rel)?;
+        // Only pair live-file matches with stored chunks when the file has not
+        // changed since indexing; stale chunk line ranges/bodies would mislead.
+        let chunks = if live_content_matches_index(store, &file_rel, language, &content) {
+            store.get_chunks_by_file(&file_rel)?
+        } else {
+            Vec::new()
+        };
         let syntax_filter = SyntaxFilter::new(language, &file_rel, &content);
         for candidate in candidates {
             if results.len() >= limit {
@@ -463,9 +479,9 @@ impl SyntaxFilter {
 
         let tree =
             languages::tree_sitter_grammar_for_path(language, file_path).and_then(|grammar| {
-                let mut parser = Parser::new();
-                parser.set_language(&grammar).ok()?;
-                parser.parse(content, None)
+                crate::parsing::with_parser(&grammar, |parser| parser.parse(content, None))
+                    .ok()
+                    .flatten()
             });
         Self(tree)
     }
@@ -481,7 +497,15 @@ impl SyntaxFilter {
             return true;
         };
         loop {
-            if is_ignorable_syntax_kind(node.kind()) {
+            let kind = node.kind();
+            // Executable code interpolated inside template strings / f-strings
+            // (e.g. JS `${process.env.FOO}`, Python `f"{os.getenv('FOO')}"`,
+            // C# `$"{Environment.GetEnvironmentVariable(\"FOO\")}"`) must be
+            // allowed even though an ancestor is a string/template literal.
+            if is_interpolation_syntax_kind(kind) {
+                return true;
+            }
+            if is_ignorable_syntax_kind(kind) {
                 return false;
             }
             let Some(parent) = node.parent() else {
@@ -490,6 +514,17 @@ impl SyntaxFilter {
             node = parent;
         }
     }
+}
+
+fn is_interpolation_syntax_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "template_substitution"
+            | "interpolation"
+            | "interpolated_expression"
+            | "string_interpolation"
+            | "embedded_expression"
+    )
 }
 
 fn is_ignorable_syntax_kind(kind: &str) -> bool {
@@ -525,8 +560,8 @@ static ENV_PATTERNS: LazyLock<PatternSets> = LazyLock::new(|| {
         (
             vec![Language::Python],
             compile_patterns(&[
-                r#"os\.getenv\(\s*["']([^"'\\]+)["']\s*\)"#,
-                r#"os\.environ(?:\.get\(\s*["']([^"'\\]+)["']\s*\)|\[\s*["']([^"'\\]+)["']\s*\])"#,
+                r#"os\.getenv\(\s*["']([^"'\\]+)["']\s*(?:,|\))"#,
+                r#"os\.environ(?:\.get\(\s*["']([^"'\\]+)["']\s*(?:,|\))|\[\s*["']([^"'\\]+)["']\s*\])"#,
             ]),
         ),
         (

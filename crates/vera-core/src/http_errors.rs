@@ -29,14 +29,42 @@ pub(crate) fn describe_transport_error(error: reqwest::Error) -> String {
 
 /// Bound an error response body to printable ASCII, cut at 500 characters,
 /// with URLs and bearer tokens removed.
+#[cfg(test)]
 pub(crate) fn sanitize_error_body(body: &str) -> String {
-    let truncated: String = body.chars().take(MAX_BODY_CHARS).collect();
+    sanitize_error_body_with_secrets(body, &[])
+}
+
+/// Bound an error response body to printable ASCII, cut at 500 characters,
+/// stripping any exact configured secret literals as well as URLs and tokens.
+pub(crate) fn sanitize_error_body_with_secrets(body: &str, secrets: &[&str]) -> String {
+    let max_secret_chars = secrets
+        .iter()
+        .map(|secret| secret.trim().chars().count())
+        .max()
+        .unwrap_or(0);
+    let truncated: String = body
+        .chars()
+        .take(MAX_BODY_CHARS.saturating_add(max_secret_chars))
+        .collect();
     let printable = truncated.replace(|c: char| !c.is_ascii_graphic() && c != ' ', " ");
-    let sanitized = redact_secrets(printable.trim());
+    let mut sanitized = redact_secrets(printable.trim());
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if trimmed.len() >= 8
+            && !trimmed.eq_ignore_ascii_case("none")
+            && !"[redacted]".contains(trimmed)
+            && !"[url]".contains(trimmed)
+            && sanitized.contains(trimmed)
+        {
+            sanitized = sanitized.replace(trimmed, "[redacted]");
+        }
+    }
+    let sanitized: String = sanitized.chars().take(MAX_BODY_CHARS).collect();
+    let sanitized = sanitized.trim();
     if sanitized.is_empty() {
         "no details available".to_string()
     } else {
-        sanitized
+        sanitized.to_string()
     }
 }
 
@@ -47,12 +75,12 @@ fn redact_secrets(text: &str) -> String {
         [
             (pattern(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>()]+"#), "[url]"),
             (
-                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}\]]+"#),
+                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}]+"#),
                 "$1 [redacted]",
             ),
             (
                 pattern(
-                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&\]]+"#,
+                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&]+"#,
                 ),
                 "${1}[redacted]",
             ),
@@ -92,6 +120,20 @@ mod tests {
     }
 
     #[test]
+    fn body_strips_exact_configured_secrets_echoed_in_prose() {
+        let secret = "sk-proj-very-secret-token-999";
+        let body = format!("Rejected request: unrecognized credential {secret} on account");
+        let sanitized = sanitize_error_body_with_secrets(&body, &[secret]);
+        assert!(!sanitized.contains(secret), "{sanitized}");
+        assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        // Short keys and bearer/token= contexts must redact cleanly without doubled brackets.
+        let bearer =
+            sanitize_error_body_with_secrets("Rejected Bearer xyz and token=xyz", &["xyz"]);
+        assert_eq!(bearer, "Rejected Bearer [redacted] and token=[redacted]");
+    }
+
+    #[test]
     fn body_stays_within_500_bytes_at_multibyte_boundaries() {
         assert_eq!(sanitize_error_body(&"a".repeat(1000)).len(), 500);
         let sanitized = sanitize_error_body(&("a".repeat(499) + "🦀"));
@@ -117,5 +159,16 @@ mod tests {
         );
         assert!(text.starts_with("error sending request: "), "{text}");
         assert!(text.to_lowercase().contains("connect"), "{text}");
+    }
+
+    #[test]
+    fn sanitize_error_body_with_secrets_scrubs_echoed_credentials_in_prose() {
+        let body = "Upstream rejected credential sk-live-9876543210 during validation";
+        let sanitized = sanitize_error_body_with_secrets(body, &["sk-live-9876543210"]);
+        assert!(
+            !sanitized.contains("sk-live-9876543210"),
+            "secret leaked in {sanitized}"
+        );
+        assert!(sanitized.contains("[redacted]"));
     }
 }

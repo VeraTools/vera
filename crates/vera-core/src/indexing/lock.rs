@@ -7,11 +7,15 @@
 //! they never observe a half-written live index.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+
+use crate::CancellationToken;
 
 /// Path of the lock file for a repository.
 ///
@@ -21,10 +25,10 @@ pub fn lock_path_for_index_dir(index_dir: &Path) -> PathBuf {
     // Canonicalize the parent when possible so that a lock acquired on
     // `index_repository("/abs/repo")` is visible to
     // `is_locked_for_index_dir(index_dir("relative/repo"))` and vice versa.
-    let parent = index_dir
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let parent = match index_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
     let canonical_parent = if parent.exists() {
         parent.canonicalize().unwrap_or(parent)
     } else {
@@ -126,12 +130,45 @@ impl IndexLock {
     /// Block until the lock is acquired.
     pub fn acquire_blocking_for_index_dir(index_dir: &Path) -> Result<Self> {
         let guard = Self::acquire_blocking(&lock_path_for_index_dir(index_dir))?;
-        super::git_exclude::ensure(index_dir.parent().unwrap_or_else(|| Path::new(".")));
+        let parent = match index_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        super::git_exclude::ensure(parent);
+        Ok(guard)
+    }
+
+    /// Block until the lock is acquired or `cancellation` fires.
+    pub fn acquire_blocking_for_index_dir_cancellable(
+        index_dir: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        let lock_path = lock_path_for_index_dir(index_dir);
+        let guard = Self::acquire_blocking_cancellable(&lock_path, cancellation)?;
+        let parent = match index_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        super::git_exclude::ensure(parent);
         Ok(guard)
     }
 
     pub fn acquire_blocking_for_repo(repo_path: &Path) -> Result<Self> {
         Self::acquire_blocking_for_index_dir(&super::pipeline::index_dir(repo_path))
+    }
+
+    fn acquire_blocking_cancellable(
+        lock_path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        loop {
+            cancellation.check()?;
+            if let Some(guard) = Self::try_acquire(lock_path)? {
+                cancellation.check()?;
+                return Ok(guard);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn acquire_blocking(lock_path: &Path) -> Result<Self> {
@@ -140,7 +177,7 @@ impl IndexLock {
             if acquire_in_process_try(lock_path) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
         let file = OpenOptions::new()
             .create(true)
@@ -169,6 +206,9 @@ impl IndexLock {
     }
 
     /// Non-blocking check: true if the index is currently locked for writing.
+    ///
+    /// Never creates `.vera.lock` when it does not exist, and opens read-only
+    /// on Unix so read-only callers can inspect locks without write permissions.
     pub fn is_locked_for_index_dir(index_dir: &Path) -> bool {
         let lock_path = lock_path_for_index_dir(index_dir);
         Self::is_locked(&lock_path)
@@ -182,12 +222,12 @@ impl IndexLock {
         if is_in_process_locked(lock_path) {
             return true;
         }
-        let file = match OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path)
-        {
+        let mut opts = OpenOptions::new();
+        #[cfg(unix)]
+        opts.read(true);
+        #[cfg(not(unix))]
+        opts.read(true).write(true);
+        let file = match opts.open(lock_path) {
             Ok(f) => f,
             Err(_) => return false,
         };
@@ -210,124 +250,35 @@ impl Drop for IndexLock {
     }
 }
 
-#[cfg(unix)]
 fn try_lock_exclusive(file: &File) -> Result<bool> {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: `file` owns a live descriptor throughout this call; flock does
-    // not take ownership of it or retain a pointer into Rust memory.
-    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if ret == 0 {
-        Ok(true)
-    } else {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::WouldBlock {
-            Ok(false)
-        } else {
-            Err(err).context("flock failed")?
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(err)) => return Err(err).context("file try_lock failed"),
         }
     }
 }
 
-#[cfg(unix)]
 pub(super) fn lock_exclusive_blocking(file: &File) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: `file` owns a live descriptor throughout this blocking call;
-    // flock does not take ownership of it or retain Rust memory.
-    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error()).context("flock failed")?
-    }
-}
-
-#[cfg(unix)]
-fn unlock(file: &File) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: `file` still owns the descriptor on which the lock was acquired.
-    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error()).context("flock unlock failed")?
-    }
-}
-
-#[cfg(windows)]
-fn lock_exclusive_windows(file: &File, nonblocking: bool) -> Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    let mut overlapped = OVERLAPPED::default();
-    let flags = LOCKFILE_EXCLUSIVE_LOCK
-        | if nonblocking {
-            LOCKFILE_FAIL_IMMEDIATELY
-        } else {
-            0
-        };
-    // SAFETY: our lock files have live writable handles opened without
-    // FILE_FLAG_OVERLAPPED, so the call completes synchronously. The zeroed
-    // OVERLAPPED specifies offset zero and no event, and remains valid until
-    // the call returns. Locking one byte beyond an empty file's EOF is valid.
-    let ret = unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut overlapped) };
-    if ret != 0 {
-        Ok(true)
-    } else {
-        let err = std::io::Error::last_os_error();
-        if nonblocking && err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
-            Ok(false)
-        } else {
-            Err(err).context("LockFileEx failed")
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("file lock failed"),
         }
     }
 }
 
-#[cfg(windows)]
-fn try_lock_exclusive(file: &File) -> Result<bool> {
-    lock_exclusive_windows(file, true)
-}
-
-#[cfg(windows)]
-pub(super) fn lock_exclusive_blocking(file: &File) -> Result<()> {
-    lock_exclusive_windows(file, false).map(|_| ())
-}
-
-#[cfg(windows)]
 fn unlock(file: &File) -> Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    let mut overlapped = OVERLAPPED::default();
-    // SAFETY: `file` still owns the synchronous handle used to lock byte zero.
-    // This requests the exact same one-byte range, and the zeroed OVERLAPPED
-    // (offset zero, no event) lives until this synchronous call returns.
-    let ret = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
-    if ret != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error()).context("UnlockFileEx failed")
+    loop {
+        match file.unlock() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("file unlock failed"),
+        }
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn try_lock_exclusive(_file: &File) -> Result<bool> {
-    // No advisory flock on this platform – treat as unlocked.
-    Ok(true)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(super) fn lock_exclusive_blocking(_file: &File) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn unlock(_file: &File) -> Result<()> {
-    Ok(())
 }
 
 #[cfg(all(test, any(unix, windows)))]
@@ -456,5 +407,22 @@ mod tests {
         assert!(is_in_process_locked(&lock_path));
         drop(guard);
         assert!(!is_in_process_locked(&lock_path));
+    }
+
+    #[test]
+    fn is_locked_does_not_create_lock_file_and_normalizes_bare_relative_dir() {
+        let repo = tempfile::tempdir().unwrap();
+        let idx_dir = repo.path().join(".vera");
+        let lock_path = lock_path_for_index_dir(&idx_dir);
+        assert!(!lock_path.exists());
+        assert!(!IndexLock::is_locked_for_index_dir(&idx_dir));
+        assert!(
+            !lock_path.exists(),
+            "read-only lock inspection must not create .vera.lock"
+        );
+        assert_eq!(
+            lock_path_for_index_dir(Path::new(".vera")),
+            lock_path_for_repo(Path::new("."))
+        );
     }
 }

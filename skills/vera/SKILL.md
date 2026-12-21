@@ -5,14 +5,14 @@ description: 'Code search over an indexed repository. Use it when the answer is 
 
 # Vera
 
-Ranked code search over an indexed repository. Results are markdown codeblocks: `path:line_start-line_end symbol_type:symbol_name` (split symbols render as `name (part N)` in that position, the bare name plus the part suffix), then the code. The returned order is authoritative. When a response includes `score`, it is a pipeline-specific ranking value, not a probability or a value to compare across queries.
+Ranked code search over an indexed repository. Output: markdown codeblocks `path:start-end kind:name` (split symbols add `(part N)`). Trust the returned order; `score` is not comparable across queries.
 
 ## First search
 
 Use the following in indexed repositories. Without an index, follow [Recovery](#recovery); without a shell, use your usual search tools.
 
 1. Unfamiliar repository: `vera overview` (languages, entry points, hotspots) instead of `ls` and README skimming.
-2. A question about behavior across files ("how does X work", "where is Y decided"), a symbol's definition or callers, or a list of every route or env read: start with the matching Vera command below.
+2. A question about behavior across files ("how does X work", "where is Y decided"), a symbol's definition or callers, or structured lookups of routes, env reads, SQL sites, or explicit implementations: start with the matching Vera command below. Pass `--scope all` and a higher `--limit` to `vera structural` when you need exhaustive coverage across docs/runtime files or large repos.
 3. A string you already know, a count, a file name, a find-and-replace, or a tree that is not indexed: use rg or read the file. Vera has no advantage there.
 
 ## Pick the tool
@@ -24,15 +24,13 @@ Use the following in indexed repositories. Without an index, follow [Recovery](#
 | Who calls or what is called by a symbol | `vera references make_config` / `vera references make_config --callees` |
 | Exact text or regex you already know | `rg`; `vera grep "before_request"` when you want `--lang`, `--path`, or `--changed` on indexed files |
 | Counts, file names, files outside the index | `rg` |
-| Enumerate every route, env read, implementation | `vera structural routes` / `vera structural env` / `vera structural impls <symbol>` |
+| Enumerate routes, env reads, implementations (default `--scope source --limit 20`) | `vera structural routes` / `vera structural env` / `vera structural impls <symbol>` |
 | Documentation on a topic | `vera search "deploying behind proxy" --scope docs` |
 | Files changed in this branch | add `--changed`, `--since <rev>`, or `--base <rev>` to any Vera command above |
 | Edit the same pattern in many files mechanically | `rg` |
 | Read a file you already know the path and lines of | Read it directly |
 
-`vera references` resolves split-symbol call sites, `vera structural definitions` finds split symbols by bare name and deduplicates to the earliest declaration, and `vera dead-code` deduplicates split parts by (symbol, file).
-
-Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'`; repeat `--path` to include several patterns, just as with search.
+Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'`; repeat `--path` to include several patterns, just as with search. For method calls with common names, narrow callers by receiver with `vera references add_url_rule --receiver app` (not valid with `--callees`).
 
 ## Search well
 
@@ -49,7 +47,7 @@ Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'
 - Hit shows a call but not the caller chain: `vera references <symbol>`.
 - Two searches returned the same region: stop searching and read that code.
 - The code is in a dependency (site-packages, uv or pip caches, vendored trees outside the index): use `rg` there, then return to Vera for repository code.
-- For an indexed dependency tree, use `vera -C <dir> search "query"` (put `-C <dir>` before the subcommand); each tree keeps its own `.vera/`. To search the project and that tree together, use `vera search "query" --also <dir>`: in text output, hits from the other tree show absolute paths; `--json` keeps relative `file_path` values and adds an absolute `repo` field.
+- For an indexed dependency tree, use `vera -C <dir> search "query"` (put `-C <dir>` before the subcommand), or pass `--also <dir>` to search both together (see `references/query-patterns.md` for `-C`/`--also` and JSON provenance fields).
 
 ## Treat hits as leads
 
@@ -59,7 +57,7 @@ Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'
 
 ## Recovery
 
-If you will work in a code repository without an index, run `vera index .` from its root. A first index can take several minutes: use a long shell timeout or run it in the background, and use rg until it finishes. An interrupted API-mode run reuses its finished embeddings. If a usable index already exists, `vera index` stops instead of overwriting it: run `vera update .` to refresh changed files, or pass `--replace` only for a deliberate full rebuild. Otherwise, or without shell access, use your usual search tools.
+If you will work in a code repository without an index, run `vera index .` from its root (may take several minutes; run in background and use `rg` meanwhile; interrupted API-mode runs reuse embeddings). Otherwise, or without shell access, use your usual search tools.
 
 | Symptom | Fix |
 |---------|-----|
@@ -75,7 +73,7 @@ If you will work in a code repository without an index, run `vera index .` from 
 
 ## References
 
-- [Install and setup](references/install.md): install, setup, API and local config, `.veraignore` rules
+- [Install and setup](references/install.md): install, setup, API and local config
 - [Query patterns](references/query-patterns.md): more query examples and rg guidance
-- [Troubleshooting](references/troubleshooting.md): common errors and fixes
+- [Troubleshooting](references/troubleshooting.md): common errors and fixes, `.veraignore` rules
 - [MCP](references/mcp.md): optional MCP server usage

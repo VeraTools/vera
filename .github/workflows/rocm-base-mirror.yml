@@ -21,17 +21,23 @@ permissions:
 
 jobs:
   mirror:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Install crane
         run: |
-          curl -sL -o /tmp/crane.tgz https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_x86_64.tar.gz
+          curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 \
+            -o /tmp/crane.tgz \
+            https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_x86_64.tar.gz
           echo "c1d593d01551f2c9a3df5ca0a0be4385a839bd9b86d4a76e18d7b17d16559127  /tmp/crane.tgz" | sha256sum -c -
           sudo tar xzf /tmp/crane.tgz -C /usr/local/bin crane
           crane version
 
       - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: printf '%s\n' "$GHCR_TOKEN" | crane auth login ghcr.io -u "$GHCR_ACTOR" --password-stdin
 
       # Resolve the source digest first and copy by digest, so the mirror is
       # exactly the verified manifest even if the upstream tag moves mid-run.
@@ -42,14 +48,24 @@ jobs:
         env:
           BASE_TAG: ${{ inputs.base_tag }}
         run: |
+          if [[ ! "$BASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::base_tag must match ^[A-Za-z0-9._-]+$: $BASE_TAG" >&2
+            exit 1
+          fi
           SRC=$(crane digest "rocm/dev-ubuntu-24.04:${BASE_TAG}")
-          echo "src=$SRC" >> "$GITHUB_ENV"
+          test -n "$SRC"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
           crane copy "rocm/dev-ubuntu-24.04@${SRC}" "ghcr.io/veratools/vera:rocm-base-${BASE_TAG}-unverified"
 
       - name: Verify digest parity and promote
         env:
           BASE_TAG: ${{ inputs.base_tag }}
         run: |
+          if [[ ! "$BASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::base_tag must match ^[A-Za-z0-9._-]+$: $BASE_TAG" >&2
+            exit 1
+          fi
+          test -n "$SRC"
           DST=$(crane digest "ghcr.io/veratools/vera:rocm-base-${BASE_TAG}-unverified")
           echo "source=$SRC mirror=$DST"
           test "$SRC" = "$DST"

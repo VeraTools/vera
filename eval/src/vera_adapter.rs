@@ -29,10 +29,31 @@ pub struct VeraBm25Adapter {
     runtime: Runtime,
     config: VeraConfig,
     search_context: SearchContext,
+    include_generated: Option<bool>,
+    scope: Option<vera_core::types::SearchScope>,
 }
 
 impl VeraBm25Adapter {
+    #[cfg(test)]
     pub fn new() -> anyhow::Result<Self> {
+        Self::new_with_options(None, None)
+    }
+
+    pub fn new_for_lane(lane: &LaneSpec) -> anyhow::Result<Self> {
+        let scope = match lane.scope.as_deref() {
+            Some(raw) => Some(
+                raw.parse::<vera_core::types::SearchScope>()
+                    .map_err(|()| anyhow::anyhow!("invalid lane scope '{raw}'"))?,
+            ),
+            None => None,
+        };
+        Self::new_with_options(lane.include_generated, scope)
+    }
+
+    fn new_with_options(
+        include_generated: Option<bool>,
+        scope: Option<vera_core::types::SearchScope>,
+    ) -> anyhow::Result<Self> {
         let mut config = VeraConfig::default().with_env_overrides();
         config.retrieval.reranking_enabled = false;
         config.embedding.max_stored_dim = EMBEDDING_DIM;
@@ -40,6 +61,8 @@ impl VeraBm25Adapter {
             runtime: Runtime::new()?,
             config,
             search_context: SearchContext::bm25_only(),
+            include_generated,
+            scope,
         })
     }
 }
@@ -59,6 +82,15 @@ impl ToolAdapter for VeraBm25Adapter {
         repo_path: &str,
         path_scope: Option<&str>,
     ) -> Vec<RetrievalResult> {
+        self.search_with_status(query, repo_path, path_scope).0
+    }
+
+    fn search_with_status(
+        &self,
+        query: &str,
+        repo_path: &str,
+        path_scope: Option<&str>,
+    ) -> (Vec<RetrievalResult>, Option<String>, Option<String>) {
         search_with(
             &self.runtime,
             &self.search_context,
@@ -66,6 +98,8 @@ impl ToolAdapter for VeraBm25Adapter {
             query,
             repo_path,
             path_scope,
+            self.include_generated,
+            self.scope,
             "vera-bm25",
         )
     }
@@ -128,7 +162,7 @@ fn normalize(vector: &mut [f32]) {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "Search bridges an existing runtime, model context, query and benchmark reporting identity"
+    reason = "Search bridges an existing runtime, model context, query, filter parity options and benchmark reporting identity"
 )]
 fn search_with(
     runtime: &Runtime,
@@ -137,16 +171,22 @@ fn search_with(
     query: &str,
     repo_path: &str,
     path_scope: Option<&str>,
+    include_generated: Option<bool>,
+    scope: Option<vera_core::types::SearchScope>,
     label: &str,
-) -> Vec<RetrievalResult> {
+) -> (Vec<RetrievalResult>, Option<String>, Option<String>) {
     let repo_path = Path::new(repo_path);
     if repo_path.as_os_str().is_empty() {
-        return Vec::new();
+        return (Vec::new(), None, None);
     }
 
-    let mut filters = SearchFilters::default();
-    if let Some(scope) = path_scope {
-        filters.path_glob = vec![format!("{scope}/**")];
+    let mut filters = SearchFilters {
+        scope,
+        include_generated,
+        ..Default::default()
+    };
+    if let Some(path_scope) = path_scope {
+        filters.path_glob = vec![format!("{path_scope}/**")];
     }
 
     match runtime.block_on(search_context.search(
@@ -157,7 +197,17 @@ fn search_with(
         &filters,
         RESULT_LIMIT,
     )) {
-        Ok((results, _)) => results.into_iter().map(into_retrieval_result).collect(),
+        Ok((results, timings)) => {
+            let rerank_fallback = match timings.rerank_outcome {
+                vera_core::retrieval::RerankOutcome::Fallback(reason) => Some(reason),
+                _ => None,
+            };
+            (
+                results.into_iter().map(into_retrieval_result).collect(),
+                timings.semantic_fallback,
+                rerank_fallback,
+            )
+        }
         // Abort rather than return empty results: a failed search would
         // otherwise be scored as a legitimate zero and skew aggregates.
         Err(err) => panic!("{label} search failed for {}: {err}", repo_path.display()),
@@ -335,11 +385,13 @@ fn index_complete_matches(store: &MetadataStore) -> bool {
 }
 
 fn into_retrieval_result(result: vera_core::types::SearchResult) -> RetrievalResult {
+    let content_chars = Some(result.content.len());
     RetrievalResult {
         file_path: result.file_path,
         line_start: result.line_start as usize,
         line_end: result.line_end as usize,
         score: result.score,
+        content_chars,
     }
 }
 
@@ -369,6 +421,8 @@ pub struct VeraFullAdapter {
     name: String,
     search_context: SearchContext,
     reuse_index: bool,
+    include_generated: Option<bool>,
+    scope: Option<vera_core::types::SearchScope>,
 }
 
 impl VeraFullAdapter {
@@ -393,6 +447,13 @@ impl VeraFullAdapter {
         if let Some(max_retries) = lane.max_retries {
             config.embedding.max_retries = max_retries;
         }
+        let scope = match lane.scope.as_deref() {
+            Some(raw) => Some(
+                raw.parse::<vera_core::types::SearchScope>()
+                    .map_err(|()| anyhow::anyhow!("invalid lane scope '{raw}'"))?,
+            ),
+            None => None,
+        };
         let runtime = Runtime::new()?;
         let search_context = runtime.block_on(SearchContext::new(&config, backend));
         if search_context.embedding_provider().is_none() {
@@ -405,6 +466,8 @@ impl VeraFullAdapter {
             name: name.into(),
             search_context,
             reuse_index: lane.reuse_index.unwrap_or(false),
+            include_generated: lane.include_generated,
+            scope,
         })
     }
 }
@@ -424,6 +487,15 @@ impl ToolAdapter for VeraFullAdapter {
         repo_path: &str,
         path_scope: Option<&str>,
     ) -> Vec<RetrievalResult> {
+        self.search_with_status(query, repo_path, path_scope).0
+    }
+
+    fn search_with_status(
+        &self,
+        query: &str,
+        repo_path: &str,
+        path_scope: Option<&str>,
+    ) -> (Vec<RetrievalResult>, Option<String>, Option<String>) {
         search_with(
             &self.runtime,
             &self.search_context,
@@ -431,6 +503,8 @@ impl ToolAdapter for VeraFullAdapter {
             query,
             repo_path,
             path_scope,
+            self.include_generated,
+            self.scope,
             "vera-full",
         )
     }

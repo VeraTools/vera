@@ -8,12 +8,22 @@
 FROM nvidia/cuda:13.1.1-runtime-ubuntu24.04@sha256:12e26235ebe186000d71f8e457a9ad2aed6c0cb743a7935f0443bacef206aa34
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl && \
-    rm -rf /var/lib/apt/lists/*
+    ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --system --uid 10001 --create-home --home-dir /home/vera --shell /usr/sbin/nologin vera && \
+    (getent group video >/dev/null && usermod -aG video vera || true) && \
+    (getent group render >/dev/null && usermod -aG render vera || true) && \
+    install -d -m 1777 /var/cache/vera && \
+    install -d -o vera -g vera /workspace
 
 COPY dist/vera /usr/local/bin/vera
 
-ENV VERA_LOCAL=1 VERA_BACKEND=onnx-jina-cuda
+ENV VERA_LOCAL=1 \
+    VERA_BACKEND=onnx-jina-cuda \
+    VERA_HOME=/var/cache/vera
+
+WORKDIR /workspace
+USER vera
 
 ENTRYPOINT ["vera"]
 CMD ["mcp"]

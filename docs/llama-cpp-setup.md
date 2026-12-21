@@ -118,7 +118,7 @@ After changing `indexing.max_chunk_bytes`, run `vera index . --replace` so every
 
 ## 7. Use it from an MCP client
 
-Configure the client as described in [MCP](mcp.md). The `vera mcp` process must see any embedding or reranker environment variables you rely on, so set them in your shell profile or in a wrapper script the client launches. Completion-backed `--deep` search is available only from the CLI.
+Configure the client as described in [MCP](mcp.md). Endpoints saved with `vera setup --api --yes` in Step 4 are read automatically by `vera mcp`; only pass embedding or reranker environment variables to the MCP client if you override them via environment variables. Completion-backed `--deep` search is available only from the CLI.
 
 ## Troubleshooting
 

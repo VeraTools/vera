@@ -56,43 +56,80 @@ pub struct RawReference {
 /// short dotted paths; anything longer is an expression this layer cannot use.
 const MAX_QUALIFIER_LEN: usize = 64;
 
+/// Validate and normalize a candidate qualifier text.
+fn clean_qualifier(receiver: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let text = receiver.utf8_text(source).ok()?.trim();
+    if text.is_empty() || text.len() > MAX_QUALIFIER_LEN {
+        return None;
+    }
+    if text
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == ':' || ch == '$')
+    {
+        Some(text.to_string())
+    } else {
+        None
+    }
+}
+
+/// Unwrap Rust `generic_function` wrappers (e.g. `foo::<T>()` or
+/// `iter.collect::<Vec<_>>()`).
+fn unwrap_generic_function<'a>(mut node: tree_sitter::Node<'a>) -> tree_sitter::Node<'a> {
+    while node.kind() == "generic_function" {
+        if let Some(inner) = node.child_by_field_name("function") {
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+fn qualifier_from_target(target: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let target = unwrap_generic_function(target);
+    let receiver = match target.kind() {
+        "field_expression"
+        | "member_expression"
+        | "attribute"
+        | "selector_expression"
+        | "member_access_expression"
+        | "navigation_expression" => target
+            .child_by_field_name("object")
+            .or_else(|| target.child_by_field_name("value"))
+            .or_else(|| target.child_by_field_name("operand"))
+            .or_else(|| target.child(0)),
+        "scoped_identifier" | "qualified_identifier" => target
+            .child_by_field_name("path")
+            .or_else(|| target.child_by_field_name("scope"))
+            .or_else(|| target.child(0)),
+        _ => None,
+    }?;
+    clean_qualifier(receiver, source)
+}
+
 /// Extract the receiver of a member call: the object part of `obj.method()`.
 ///
 /// Returns `None` unless the receiver is an identifier or a dotted path of
 /// identifiers, so `foo().bar()` and `items[0].bar()` record nothing rather
 /// than a fragment that cannot be matched against anything.
 fn extract_qualifier(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
+    // Java `method_invocation` (`object`), Ruby `call` (`receiver`), PHP `method_call_expression` (`object`).
+    if let Some(receiver) = node
+        .child_by_field_name("object")
+        .or_else(|| node.child_by_field_name("receiver"))
+    {
+        return clean_qualifier(receiver, source);
+    }
+    if let Some(func_node) = node.child_by_field_name("function")
+        && let Some(q) = qualifier_from_target(func_node, source)
+    {
+        return Some(q);
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        let receiver = match child.kind() {
-            "field_expression"
-            | "member_expression"
-            | "attribute"
-            | "selector_expression"
-            | "member_access_expression"
-            | "navigation_expression" => child
-                .child_by_field_name("object")
-                .or_else(|| child.child_by_field_name("value"))
-                .or_else(|| child.child_by_field_name("operand"))
-                .or_else(|| child.child(0)),
-            "scoped_identifier" | "qualified_identifier" => child
-                .child_by_field_name("path")
-                .or_else(|| child.child_by_field_name("scope"))
-                .or_else(|| child.child(0)),
-            _ => None,
-        };
-        let Some(receiver) = receiver else { continue };
-        let text = receiver.utf8_text(source).ok()?.trim();
-        if text.is_empty() || text.len() > MAX_QUALIFIER_LEN {
-            return None;
+        if let Some(q) = qualifier_from_target(child, source) {
+            return Some(q);
         }
-        if text
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == ':' || ch == '$')
-        {
-            return Some(text.to_string());
-        }
-        return None;
     }
     None
 }
@@ -135,12 +172,13 @@ fn is_call_node(lang: Language, kind: &str) -> bool {
         }
         Language::Python => kind == "call",
         Language::Go => kind == "call_expression",
-        Language::Java | Language::Kotlin | Language::CSharp => {
+        Language::Java | Language::CSharp => {
             matches!(
                 kind,
                 "method_invocation" | "object_creation_expression" | "invocation_expression"
             )
         }
+        Language::Kotlin => kind == "call_expression",
         Language::C | Language::Cpp => kind == "call_expression",
         Language::Ruby => matches!(kind, "call" | "method_call"),
         Language::Swift => kind == "call_expression",
@@ -209,83 +247,86 @@ fn is_jsx_host_element(node: &tree_sitter::Node, source: &[u8]) -> bool {
     })
 }
 
-/// Extract the callee name from a call node.
-fn extract_callee(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            // Direct function call: foo()
-            "identifier" | "simple_identifier" => {
-                return child.utf8_text(source).ok().map(|s| s.to_string());
+/// Extract the rightmost callee identifier from a call target expression.
+fn extract_callee_from_target(target: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let target = unwrap_generic_function(target);
+    match target.kind() {
+        "identifier"
+        | "simple_identifier"
+        | "type_identifier"
+        | "field_identifier"
+        | "property_identifier"
+        | "name" => target.utf8_text(source).ok().map(str::to_string),
+        "field_expression"
+        | "member_expression"
+        | "attribute"
+        | "selector_expression"
+        | "member_access_expression"
+        | "navigation_expression" => {
+            if let Some(field) = target
+                .child_by_field_name("field")
+                .or_else(|| target.child_by_field_name("property"))
+                .or_else(|| target.child_by_field_name("attribute"))
+                .or_else(|| target.child_by_field_name("name"))
+            {
+                return extract_callee_from_target(field, source);
             }
-            // Method call: obj.method() — extract the method name
-            "field_expression"
-            | "member_expression"
-            | "attribute"
-            | "selector_expression"
-            | "member_access_expression"
-            | "navigation_expression" => {
-                let mut inner = child.walk();
-                for field_child in child.children(&mut inner) {
-                    if matches!(
-                        field_child.kind(),
-                        "field_identifier"
-                            | "property_identifier"
-                            | "identifier"
-                            | "simple_identifier"
-                    ) {
-                        // Take the last identifier (the method name)
-                        if let Ok(text) = field_child.utf8_text(source) {
-                            // Only return if this is the rightmost identifier
-                            if field_child.end_byte() == child.end_byte()
-                                || field_child.start_byte()
-                                    > child.start_byte() + child.byte_range().len() / 2
-                            {
-                                return Some(text.to_string());
-                            }
+            let mut inner = target.walk();
+            let mut last_ident = None;
+            for field_child in target.children(&mut inner) {
+                if field_child.kind() == "navigation_suffix" {
+                    // Kotlin `obj.method` puts the method name inside `navigation_suffix`.
+                    let mut suffix_cursor = field_child.walk();
+                    for suffix_child in field_child.children(&mut suffix_cursor) {
+                        if matches!(suffix_child.kind(), "simple_identifier" | "identifier") {
+                            last_ident = suffix_child.utf8_text(source).ok().map(str::to_string);
                         }
                     }
-                }
-                // Fallback: try named child "name" or "field"
-                if let Some(name_node) = child.child_by_field_name("field") {
-                    return name_node.utf8_text(source).ok().map(|s| s.to_string());
-                }
-                if let Some(name_node) = child.child_by_field_name("name") {
-                    return name_node.utf8_text(source).ok().map(|s| s.to_string());
+                } else if matches!(
+                    field_child.kind(),
+                    "field_identifier" | "property_identifier" | "identifier" | "simple_identifier"
+                ) {
+                    last_ident = field_child.utf8_text(source).ok().map(str::to_string);
                 }
             }
-            // Scoped identifier: Foo::bar()
-            "scoped_identifier" | "qualified_identifier" => {
-                let mut inner = child.walk();
-                let mut last_ident = None;
-                for sc_child in child.children(&mut inner) {
-                    if sc_child.kind() == "identifier" || sc_child.kind() == "type_identifier" {
-                        last_ident = sc_child.utf8_text(source).ok().map(|s| s.to_string());
-                    }
-                }
-                return last_ident;
+            last_ident
+        }
+        "scoped_identifier" | "qualified_identifier" => {
+            if let Some(name) = target.child_by_field_name("name") {
+                return extract_callee_from_target(name, source);
             }
-            _ => {}
+            let mut inner = target.walk();
+            let mut last_ident = None;
+            for sc_child in target.children(&mut inner) {
+                if sc_child.kind() == "identifier" || sc_child.kind() == "type_identifier" {
+                    last_ident = sc_child.utf8_text(source).ok().map(str::to_string);
+                }
+            }
+            last_ident
+        }
+        _ => None,
+    }
+}
+
+/// Extract the callee name from a call node.
+///
+/// Structured fields (`function`, `method`, `name`, `constructor`) are checked
+/// first so receiver-first ASTs (Java `method_invocation`, Ruby `call`, PHP
+/// `method_call_expression`) record the method name rather than the receiver.
+fn extract_callee(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
+    for field in ["function", "method", "name", "constructor"] {
+        if let Some(target) = node.child_by_field_name(field)
+            && let Some(callee) = extract_callee_from_target(target, source)
+        {
+            return Some(callee);
         }
     }
-    // Try the "function" or "name" field directly
-    if let Some(func_node) = node.child_by_field_name("function") {
-        if func_node.kind() == "identifier" || func_node.kind() == "simple_identifier" {
-            return func_node.utf8_text(source).ok().map(|s| s.to_string());
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(callee) = extract_callee_from_target(child, source) {
+            return Some(callee);
         }
-        // Nested field access
-        if let Some(field) = func_node.child_by_field_name("field") {
-            return field.utf8_text(source).ok().map(|s| s.to_string());
-        }
-        if let Some(name) = func_node.child_by_field_name("name") {
-            return name.utf8_text(source).ok().map(|s| s.to_string());
-        }
-    }
-    if let Some(name_node) = node.child_by_field_name("name") {
-        return name_node.utf8_text(source).ok().map(|s| s.to_string());
-    }
-    if let Some(method_node) = node.child_by_field_name("method") {
-        return method_node.utf8_text(source).ok().map(|s| s.to_string());
     }
     None
 }
@@ -302,7 +343,9 @@ fn find_enclosing_symbol(
         .and_then(|s| s.name.clone())
 }
 
-/// Collect call references using a single TreeCursor for the entire traversal.
+/// Collect call references using a single TreeCursor and an amortized O(1)
+/// active-symbol stack (since `symbols` is sorted by `start_byte` and pre-order
+/// DFS visits nodes in non-decreasing `start_byte` order).
 fn collect_calls(
     root: tree_sitter::Node<'_>,
     source: &[u8],
@@ -311,13 +354,33 @@ fn collect_calls(
     refs: &mut Vec<RawReference>,
 ) {
     let mut cursor = root.walk();
+    let mut next_symbol = 0usize;
+    let mut active: Vec<&super::extractor::RawSymbol> = Vec::new();
+    let mut last_offset = 0usize;
+
     loop {
         let node = cursor.node();
         if is_call_node(lang, node.kind())
             && let Some(callee) = extract_callee(&node, source)
             && !is_jsx_host_element(&node, source)
         {
-            let caller = find_enclosing_symbol(symbols, node.start_byte());
+            let offset = node.start_byte();
+            let caller = if offset >= last_offset {
+                last_offset = offset;
+                while next_symbol < symbols.len() && symbols[next_symbol].start_byte <= offset {
+                    if symbols[next_symbol].end_byte > offset {
+                        active.push(&symbols[next_symbol]);
+                    }
+                    next_symbol += 1;
+                }
+                active.retain(|s| s.end_byte > offset);
+                active
+                    .iter()
+                    .min_by_key(|s| s.end_byte - s.start_byte)
+                    .and_then(|s| s.name.clone())
+            } else {
+                find_enclosing_symbol(symbols, offset)
+            };
             refs.push(RawReference {
                 callee,
                 caller,
@@ -586,5 +649,80 @@ export function App() {
         let refs = parse_and_extract_for_path(source, "main.go", Language::Go);
         assert_eq!(qualifier_of(&refs, "Println"), Some("fmt"), "{refs:?}");
         assert_eq!(qualifier_of(&refs, "Handle"), Some("r"), "{refs:?}");
+    }
+
+    #[test]
+    fn java_records_method_as_callee_and_receiver_as_qualifier() {
+        let source = "class Service {\n    void run(UserRepo repo) {\n        repo.save(42);\n        helper();\n    }\n}\n";
+        let refs = parse_and_extract_for_path(source, "Service.java", Language::Java);
+        assert!(
+            refs.iter().any(|r| r.callee == "save"
+                && r.qualifier.as_deref() == Some("repo")
+                && r.caller.as_deref() == Some("run")),
+            "Java method_invocation must record method name as callee and object as qualifier: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.callee == "repo"),
+            "receiver must not be recorded as callee: {refs:?}"
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.callee == "helper" && r.qualifier.is_none()),
+            "{refs:?}"
+        );
+    }
+
+    #[test]
+    fn ruby_records_method_as_callee_and_receiver_as_qualifier() {
+        let source = "def process(user)\n  user.save\n  helper(1)\nend\n";
+        let refs = parse_and_extract_for_path(source, "app.rb", Language::Ruby);
+        assert!(
+            refs.iter().any(|r| r.callee == "save"
+                && r.qualifier.as_deref() == Some("user")
+                && r.caller.as_deref() == Some("process")),
+            "Ruby call must record method as callee and receiver as qualifier: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.callee == "user"),
+            "receiver must not be recorded as callee: {refs:?}"
+        );
+    }
+
+    #[test]
+    fn rust_turbofish_calls_are_extracted_with_qualifiers() {
+        let source = "fn main() {\n    foo::<u32>();\n    iter.collect::<Vec<_>>();\n    std::mem::take::<i32>(&mut x);\n}\n";
+        let refs = parse_and_extract_for_path(source, "main.rs", Language::Rust);
+        assert!(
+            refs.iter()
+                .any(|r| r.callee == "foo" && r.qualifier.is_none()),
+            "direct turbofish call missing: {refs:?}"
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.callee == "collect" && r.qualifier.as_deref() == Some("iter")),
+            "method turbofish call missing: {refs:?}"
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.callee == "take" && r.qualifier.as_deref() == Some("std::mem")),
+            "scoped turbofish call missing: {refs:?}"
+        );
+    }
+
+    #[test]
+    fn kotlin_extracts_direct_and_member_calls() {
+        let source = "fun run(repo: Repo) {\n    helper()\n    repo.save(1)\n}\n";
+        let refs = parse_and_extract_for_path(source, "Main.kt", Language::Kotlin);
+        assert!(
+            refs.iter()
+                .any(|r| r.callee == "helper" && r.caller.as_deref() == Some("run")),
+            "Kotlin direct call missing: {refs:?}"
+        );
+        assert!(
+            refs.iter().any(|r| r.callee == "save"
+                && r.qualifier.as_deref() == Some("repo")
+                && r.caller.as_deref() == Some("run")),
+            "Kotlin member call missing: {refs:?}"
+        );
     }
 }

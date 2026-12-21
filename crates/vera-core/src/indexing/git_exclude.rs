@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, bail};
@@ -27,34 +26,25 @@ pub(super) fn ensure(root: &Path) {
         }
     };
     static HANDLED_ROOTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    let mut handled = HANDLED_ROOTS.get_or_init(Mutex::default).lock().unwrap();
-    if handled.contains(&root) {
-        return;
+    let handled_roots = HANDLED_ROOTS.get_or_init(Mutex::default);
+    {
+        let handled = handled_roots.lock().unwrap();
+        if handled.contains(&root) {
+            return;
+        }
     }
     if let Err(error) = ensure_excluded(&root) {
         tracing::debug!(%error, "could not exclude Vera index files from git");
     }
     // Failed attempts count too, so watch updates never repeatedly spawn git.
-    handled.insert(root);
-}
-
-fn git_command(root: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.current_dir(root);
-    for variable in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-    ] {
-        command.env_remove(variable);
-    }
-    command
+    handled_roots.lock().unwrap().insert(root);
 }
 
 fn git_path(root: &Path, args: &[&str]) -> Result<PathBuf> {
-    let output = git_command(root).arg("rev-parse").args(args).output()?;
+    let output = crate::git_scope::git_command(root)
+        .arg("rev-parse")
+        .args(args)
+        .output()?;
     if !output.status.success() {
         bail!("git rev-parse {args:?} failed");
     }
@@ -129,6 +119,7 @@ fn ensure_excluded(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_scope::git_command;
     use crate::indexing::lock::IndexLock;
 
     fn git(root: &Path, args: &[&str]) -> String {

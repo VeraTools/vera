@@ -4,18 +4,18 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::types::{BenchmarkTask, LaneProvenance, TaskSetIdentity};
 use vera_core::config::{CONFIG_ENV_OVERRIDE_KEYS, InferenceBackend, OnnxExecutionProvider};
 use vera_core::local_models::{
-    LOCAL_EMBEDDING_DIM_ENV, LOCAL_EMBEDDING_DIR_ENV, LOCAL_EMBEDDING_DOCUMENT_PREFIX_ENV,
-    LOCAL_EMBEDDING_MAX_LENGTH_ENV, LOCAL_EMBEDDING_ONNX_DATA_FILE_ENV,
-    LOCAL_EMBEDDING_ONNX_FILE_ENV, LOCAL_EMBEDDING_POOLING_ENV, LOCAL_EMBEDDING_QUERY_PREFIX_ENV,
-    LOCAL_EMBEDDING_REPO_ENV, LOCAL_EMBEDDING_REVISION_ENV, LOCAL_EMBEDDING_TOKENIZER_FILE_ENV,
-    LocalEmbeddingModelConfig, LocalEmbeddingSource, POTION_CODE_REPO, POTION_CODE_REVISION,
+    BLINK_CODE_MODEL, LOCAL_EMBEDDING_DIM_ENV, LOCAL_EMBEDDING_DIR_ENV,
+    LOCAL_EMBEDDING_DOCUMENT_PREFIX_ENV, LOCAL_EMBEDDING_MAX_LENGTH_ENV,
+    LOCAL_EMBEDDING_ONNX_DATA_FILE_ENV, LOCAL_EMBEDDING_ONNX_FILE_ENV, LOCAL_EMBEDDING_POOLING_ENV,
+    LOCAL_EMBEDDING_QUERY_PREFIX_ENV, LOCAL_EMBEDDING_REPO_ENV, LOCAL_EMBEDDING_REVISION_ENV,
+    LOCAL_EMBEDDING_TOKENIZER_FILE_ENV, LocalEmbeddingModelConfig, LocalEmbeddingSource,
+    POTION_CODE_MODEL,
 };
 
 const LOCAL_MODEL_ENV_KEYS: &[&str] = &[
@@ -33,6 +33,7 @@ const LOCAL_MODEL_ENV_KEYS: &[&str] = &[
 ];
 
 const PROVENANCE_ENV_KEYS: &[&str] = &[
+    "EMBEDDING_DOCUMENT_PREFIX",
     "EMBEDDING_MODEL_API_KEY",
     "EMBEDDING_MODEL_BASE_URL",
     "EMBEDDING_MODEL_ID",
@@ -134,8 +135,10 @@ pub struct LaneSpec {
     #[serde(default)]
     pub max_length: Option<usize>,
     /// Whether to enable Vera's reranker for this lane.
-    #[serde(default = "default_rerank")]
-    pub rerank: bool,
+    /// Defaults to `false` for `bm25` and static backends (`potion`, `blink-code`),
+    /// and `true` for ONNX/API backends unless explicitly overridden.
+    #[serde(default)]
+    pub rerank: Option<bool>,
     /// Optional embedding batch size override (API lanes).
     #[serde(default)]
     pub batch_size: Option<usize>,
@@ -154,14 +157,17 @@ pub struct LaneSpec {
     /// pinned corpus, never for cold-index measurements.
     #[serde(default)]
     pub reuse_index: Option<bool>,
+    /// Optional filter overrides (defaults to `None` / unfiltered for
+    /// historical benchmark comparability; set `include_generated = false` for
+    /// CLI/MCP filter parity).
+    #[serde(default)]
+    pub include_generated: Option<bool>,
+    #[serde(default)]
+    pub scope: Option<String>,
     /// Additional environment overrides, useful for API endpoints and keys.
     /// Secret values are redacted in report provenance.
     #[serde(default, alias = "env")]
     pub environment: BTreeMap<String, String>,
-}
-
-fn default_rerank() -> bool {
-    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -186,14 +192,17 @@ impl ResolvedLane {
     }
 
     pub fn rerank(&self) -> bool {
-        self.spec.rerank
-            && matches!(
-                self.backend,
-                Some(InferenceBackend::Api | InferenceBackend::OnnxJina(_))
-            )
+        if self.is_bm25() {
+            return false;
+        }
+        let default_for_backend = !matches!(
+            self.backend,
+            Some(InferenceBackend::PotionCode | InferenceBackend::BlinkCode)
+        );
+        self.spec.rerank.unwrap_or(default_for_backend)
     }
 
-    /// Resolve the effective model settings after [`LaneEnvGuard`] is active.
+    /// Resolve the effective model settings from the active process environment.
     pub fn provenance(&self) -> Result<LaneProvenance> {
         let backend = self.spec.backend.trim().to_ascii_lowercase();
         if self.is_bm25() {
@@ -217,24 +226,28 @@ impl ResolvedLane {
             });
         }
 
-        if matches!(self.backend, Some(InferenceBackend::PotionCode)) {
+        if let Some(static_model) = match self.backend {
+            Some(InferenceBackend::PotionCode) => Some(&POTION_CODE_MODEL),
+            Some(InferenceBackend::BlinkCode) => Some(&BLINK_CODE_MODEL),
+            _ => None,
+        } {
             return Ok(LaneProvenance {
                 name: self.spec.name.clone(),
                 backend,
                 execution_provider: None,
-                model_id: Some(POTION_CODE_REPO.to_string()),
-                model_repo: Some(POTION_CODE_REPO.to_string()),
+                model_id: Some(static_model.repo.to_string()),
+                model_repo: Some(static_model.repo.to_string()),
                 model_dir: None,
-                model_revision: Some(POTION_CODE_REVISION.to_string()),
+                model_revision: Some(static_model.revision.to_string()),
                 onnx_file: None,
                 onnx_data_file: None,
                 tokenizer_file: None,
                 pooling: None,
                 query_prefix: None,
                 document_prefix: None,
-                dim: Some(vera_core::local_models::POTION_CODE_DIM),
-                max_length: Some(vera_core::local_models::POTION_CODE_MAX_LENGTH),
-                rerank: false,
+                dim: Some(static_model.dim),
+                max_length: Some(static_model.max_length),
+                rerank: self.rerank(),
             });
         }
 
@@ -262,7 +275,11 @@ impl ResolvedLane {
                     .query_prefix
                     .clone()
                     .or_else(|| std::env::var("EMBEDDING_QUERY_PREFIX").ok()),
-                document_prefix: None,
+                document_prefix: self
+                    .spec
+                    .document_prefix
+                    .clone()
+                    .or_else(|| std::env::var("EMBEDDING_DOCUMENT_PREFIX").ok()),
                 dim: self.spec.dim,
                 max_length: self.spec.max_length,
                 rerank: self.rerank(),
@@ -369,6 +386,13 @@ impl ResolvedLane {
         if let Some(reuse_index) = self.spec.reuse_index {
             config.insert("lane.reuse_index".to_string(), reuse_index.to_string());
         }
+        if let Some(include_generated) = self.spec.include_generated {
+            config.insert(
+                "lane.include_generated".to_string(),
+                include_generated.to_string(),
+            );
+        }
+        insert_optional(&mut config, "lane.scope", &self.spec.scope);
         if provenance.rerank {
             // Explicit reranker provenance (replaces run-note fallback)
             let retrieval = vera_core::config::VeraConfig::default()
@@ -460,22 +484,11 @@ pub fn resolve(mut spec: LaneSpec) -> Result<ResolvedLane> {
     let backend_name = spec.backend.trim().to_ascii_lowercase();
     let backend = match backend_name.as_str() {
         "bm25" => {
-            reject_local_fields(&spec, "bm25")?;
+            reject_local_fields(&spec, "bm25", false)?;
             if spec.repo.is_some() || spec.dir.is_some() {
                 anyhow::bail!("lane '{}' BM25 backend cannot set repo or dir", spec.name);
             }
             None
-        }
-        "api" => {
-            reject_local_fields(&spec, "api")?;
-            if spec.repo.is_some() || spec.dir.is_some() {
-                anyhow::bail!("lane '{}' API backend cannot set repo or dir", spec.name);
-            }
-            Some(InferenceBackend::Api)
-        }
-        "potion" | "potion-code" | "potion-code-cpu" | "potion-cpu" => {
-            reject_local_fields(&spec, "potion")?;
-            Some(InferenceBackend::PotionCode)
         }
         "custom-onnx" => {
             if spec.repo.is_none() && spec.dir.is_none() {
@@ -487,29 +500,53 @@ pub fn resolve(mut spec: LaneSpec) -> Result<ResolvedLane> {
             let provider = parse_execution_provider(spec.execution_provider.as_deref())?;
             Some(InferenceBackend::OnnxJina(provider))
         }
-        value if value.starts_with("onnx-jina-") => {
-            let backend = InferenceBackend::from_str(value).map_err(anyhow::Error::msg)?;
-            if spec.execution_provider.is_some() {
-                anyhow::bail!(
-                    "lane '{}' already selects an execution provider in backend '{}'; omit execution_provider",
-                    spec.name,
-                    spec.backend
-                );
-            }
-            Some(backend)
+        "potion" => {
+            reject_local_fields(&spec, "potion", false)?;
+            Some(InferenceBackend::PotionCode)
         }
-        other => anyhow::bail!(
-            "unknown lane backend '{other}' for '{}'; expected api, potion, onnx-jina-*, custom-onnx, or bm25",
-            spec.name
-        ),
+        "blink" => {
+            reject_local_fields(&spec, "blink", false)?;
+            Some(InferenceBackend::BlinkCode)
+        }
+        value => match InferenceBackend::from_str(value) {
+            Ok(InferenceBackend::Api) => {
+                reject_local_fields(&spec, "api", true)?;
+                if spec.repo.is_some() || spec.dir.is_some() {
+                    anyhow::bail!("lane '{}' API backend cannot set repo or dir", spec.name);
+                }
+                Some(InferenceBackend::Api)
+            }
+            Ok(InferenceBackend::PotionCode) => {
+                reject_local_fields(&spec, "potion", false)?;
+                Some(InferenceBackend::PotionCode)
+            }
+            Ok(InferenceBackend::BlinkCode) => {
+                reject_local_fields(&spec, "blink", false)?;
+                Some(InferenceBackend::BlinkCode)
+            }
+            Ok(backend @ InferenceBackend::OnnxJina(_)) => {
+                if spec.execution_provider.is_some() {
+                    anyhow::bail!(
+                        "lane '{}' already selects an execution provider in backend '{}'; omit execution_provider",
+                        spec.name,
+                        spec.backend
+                    );
+                }
+                Some(backend)
+            }
+            Err(_) => anyhow::bail!(
+                "unknown lane backend '{value}' for '{}'; expected api, blink-code, potion-code, onnx-jina-*, custom-onnx, or bm25",
+                spec.name
+            ),
+        },
     };
 
     Ok(ResolvedLane { spec, backend })
 }
 
-fn reject_local_fields(spec: &LaneSpec, backend: &str) -> Result<()> {
+fn reject_local_fields(spec: &LaneSpec, backend: &str, allow_document_prefix: bool) -> Result<()> {
     let has_local_model_fields = spec.pooling.is_some()
-        || spec.document_prefix.is_some()
+        || (!allow_document_prefix && spec.document_prefix.is_some())
         || spec.dim.is_some()
         || spec.max_length.is_some()
         || spec.onnx_file.is_some()
@@ -519,7 +556,7 @@ fn reject_local_fields(spec: &LaneSpec, backend: &str) -> Result<()> {
         || spec.revision.is_some();
     if has_local_model_fields {
         anyhow::bail!(
-            "lane '{}' backend '{backend}' only supports model_id and query_prefix; local ONNX fields require custom-onnx or onnx-jina-*",
+            "lane '{}' backend '{backend}' only supports model_id and prefix settings; local ONNX fields require custom-onnx or onnx-jina-*",
             spec.name
         );
     }
@@ -540,13 +577,14 @@ fn parse_execution_provider(value: Option<&str>) -> Result<OnnxExecutionProvider
     }
 }
 
-/// Keep the four historical Vera lanes as named presets.
+/// Named benchmark presets (historical Vera lanes plus Blink Code).
 pub fn preset(name: &str) -> Option<LaneSpec> {
     let (backend, rerank) = match name {
         "vera-bm25" => ("bm25", false),
         "vera-cuda" => ("onnx-jina-cuda", true),
         "vera-cpu" => ("onnx-jina-cpu", true),
         "vera-potion" => ("potion", false),
+        "vera-blink" => ("blink-code", false),
         _ => return None,
     };
     Some(LaneSpec {
@@ -566,12 +604,14 @@ pub fn preset(name: &str) -> Option<LaneSpec> {
         document_prefix: None,
         dim: None,
         max_length: None,
-        rerank,
+        rerank: Some(rerank),
         batch_size: None,
         max_concurrent_requests: None,
         timeout_secs: None,
         max_retries: None,
         reuse_index: None,
+        include_generated: None,
+        scope: None,
         environment: BTreeMap::new(),
     })
 }
@@ -593,28 +633,54 @@ pub fn resolve_specs(specs: Vec<LaneSpec>) -> Result<Vec<ResolvedLane>> {
         })
 }
 
-/// Apply one lane's model settings to Vera's environment. The guard restores
-/// the caller's environment when the lane completes.
-pub fn apply_environment(lane: &ResolvedLane) -> LaneEnvGuard {
-    let mut keys: Vec<String> = LOCAL_MODEL_ENV_KEYS
-        .iter()
-        .chain(PROVENANCE_ENV_KEYS.iter())
-        .chain(CONFIG_ENV_OVERRIDE_KEYS.iter())
-        .map(|key| (*key).to_string())
-        .chain(lane.spec.environment.keys().cloned())
-        .collect();
-    keys.sort();
-    keys.dedup();
-    let guard = LaneEnvGuard::new(keys);
+/// Pure environment mutation plan for launching an isolated lane subprocess.
+///
+/// Clears ambient `LOCAL_MODEL_ENV_KEYS` *before* applying `lane.spec.environment`
+/// and structured lane fields so neither ambient shell overrides leak into
+/// preset ONNX lanes nor explicit `lane.spec.environment` overrides get wiped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneEnvPlan {
+    pub removes: Vec<String>,
+    pub sets: BTreeMap<String, String>,
+}
 
+impl LaneEnvPlan {
+    pub fn apply_to_command(&self, cmd: &mut std::process::Command) {
+        for key in &self.removes {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &self.sets {
+            cmd.env(key, value);
+        }
+    }
+}
+
+pub fn lane_env_plan(lane: &ResolvedLane) -> LaneEnvPlan {
+    let mut removes: HashSet<String> = LOCAL_MODEL_ENV_KEYS
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
+    let mut sets = BTreeMap::new();
+
+    let mut set_var = |key: &str, value: Option<&str>| {
+        if let Some(value) = value {
+            removes.remove(key);
+            sets.insert(key.to_string(), value.to_string());
+        } else {
+            sets.remove(key);
+            removes.insert(key.to_string());
+        }
+    };
+
+    // Apply user-specified lane environment after clearing ambient local-model keys.
     for (key, value) in &lane.spec.environment {
-        set_env(key, Some(value));
+        set_var(key, Some(value));
     }
 
     let backend_name = lane.spec.backend.trim().to_ascii_lowercase();
     let backend_value = lane.spec.backend.trim().to_string();
-    set_env("VERA_BACKEND", Some(&backend_value));
-    set_env(
+    set_var("VERA_BACKEND", Some(&backend_value));
+    set_var(
         "VERA_LOCAL",
         Some(if lane.backend.is_some_and(InferenceBackend::is_local) {
             "1"
@@ -626,67 +692,59 @@ pub fn apply_environment(lane: &ResolvedLane) -> LaneEnvGuard {
     if lane.backend.is_some_and(InferenceBackend::is_onnx)
         && (backend_name == "custom-onnx" || has_local_model_overrides(lane))
     {
-        for key in LOCAL_MODEL_ENV_KEYS {
-            set_env(key, None);
-        }
         if let Some(repo) = lane.spec.repo.as_deref() {
-            set_env(LOCAL_EMBEDDING_REPO_ENV, Some(repo));
+            set_var(LOCAL_EMBEDDING_REPO_ENV, Some(repo));
         }
         if let Some(dir) = lane.spec.dir.as_ref() {
-            set_env(LOCAL_EMBEDDING_DIR_ENV, Some(&dir.display().to_string()));
+            set_var(LOCAL_EMBEDDING_DIR_ENV, Some(&dir.display().to_string()));
         }
-        set_env(
-            LOCAL_EMBEDDING_ONNX_FILE_ENV,
-            lane.spec.onnx_file.as_deref(),
-        );
+        if let Some(v) = lane.spec.onnx_file.as_deref() {
+            set_var(LOCAL_EMBEDDING_ONNX_FILE_ENV, Some(v));
+        }
         if lane.spec.no_onnx_data {
-            set_env(LOCAL_EMBEDDING_ONNX_DATA_FILE_ENV, Some(""));
-        } else {
-            set_env(
-                LOCAL_EMBEDDING_ONNX_DATA_FILE_ENV,
-                lane.spec.onnx_data_file.as_deref(),
-            );
+            set_var(LOCAL_EMBEDDING_ONNX_DATA_FILE_ENV, Some(""));
+        } else if let Some(v) = lane.spec.onnx_data_file.as_deref() {
+            set_var(LOCAL_EMBEDDING_ONNX_DATA_FILE_ENV, Some(v));
         }
-        set_env(
-            LOCAL_EMBEDDING_TOKENIZER_FILE_ENV,
-            lane.spec.tokenizer_file.as_deref(),
-        );
-        set_env(
-            LOCAL_EMBEDDING_DIM_ENV,
-            lane.spec.dim.map(|value| value.to_string()).as_deref(),
-        );
-        set_env(LOCAL_EMBEDDING_POOLING_ENV, lane.spec.pooling.as_deref());
-        set_env(
-            LOCAL_EMBEDDING_MAX_LENGTH_ENV,
-            lane.spec
-                .max_length
-                .map(|value| value.to_string())
-                .as_deref(),
-        );
-        set_env(
-            LOCAL_EMBEDDING_QUERY_PREFIX_ENV,
-            lane.spec.query_prefix.as_deref(),
-        );
-        set_env(
-            LOCAL_EMBEDDING_DOCUMENT_PREFIX_ENV,
-            lane.spec.document_prefix.as_deref(),
-        );
+        if let Some(v) = lane.spec.tokenizer_file.as_deref() {
+            set_var(LOCAL_EMBEDDING_TOKENIZER_FILE_ENV, Some(v));
+        }
+        if let Some(dim) = lane.spec.dim {
+            set_var(LOCAL_EMBEDDING_DIM_ENV, Some(&dim.to_string()));
+        }
+        if let Some(v) = lane.spec.pooling.as_deref() {
+            set_var(LOCAL_EMBEDDING_POOLING_ENV, Some(v));
+        }
+        if let Some(max_len) = lane.spec.max_length {
+            set_var(LOCAL_EMBEDDING_MAX_LENGTH_ENV, Some(&max_len.to_string()));
+        }
+        if let Some(v) = lane.spec.query_prefix.as_deref() {
+            set_var(LOCAL_EMBEDDING_QUERY_PREFIX_ENV, Some(v));
+        }
+        if let Some(v) = lane.spec.document_prefix.as_deref() {
+            set_var(LOCAL_EMBEDDING_DOCUMENT_PREFIX_ENV, Some(v));
+        }
     } else if lane.backend == Some(InferenceBackend::Api) {
         if let Some(model_id) = lane.spec.model_id.as_deref() {
-            set_env("EMBEDDING_MODEL_ID", Some(model_id));
+            set_var("EMBEDDING_MODEL_ID", Some(model_id));
         }
-        if lane.spec.query_prefix.is_some() {
-            set_env("EMBEDDING_QUERY_PREFIX", lane.spec.query_prefix.as_deref());
+        if let Some(prefix) = lane.spec.query_prefix.as_deref() {
+            set_var("EMBEDDING_QUERY_PREFIX", Some(prefix));
+        }
+        if let Some(prefix) = lane.spec.document_prefix.as_deref() {
+            set_var("EMBEDDING_DOCUMENT_PREFIX", Some(prefix));
         }
     }
 
-    // Set after the override block, which clears every LOCAL_MODEL_ENV_KEYS
-    // entry (including this one) before re-applying lane fields.
-    if lane.backend.is_some_and(InferenceBackend::is_onnx) {
-        set_env(LOCAL_EMBEDDING_REVISION_ENV, lane.spec.revision.as_deref());
+    if lane.backend.is_some_and(InferenceBackend::is_onnx)
+        && let Some(revision) = lane.spec.revision.as_deref()
+    {
+        set_var(LOCAL_EMBEDDING_REVISION_ENV, Some(revision));
     }
 
-    guard
+    let mut removes: Vec<String> = removes.into_iter().collect();
+    removes.sort();
+    LaneEnvPlan { removes, sets }
 }
 
 fn has_local_model_overrides(lane: &ResolvedLane) -> bool {
@@ -702,48 +760,6 @@ fn has_local_model_overrides(lane: &ResolvedLane) -> bool {
         || lane.spec.dim.is_some()
         || lane.spec.max_length.is_some()
         || lane.spec.revision.is_some()
-}
-
-pub struct LaneEnvGuard {
-    values: Vec<(String, Option<OsString>)>,
-}
-
-impl LaneEnvGuard {
-    fn new(keys: Vec<String>) -> Self {
-        Self {
-            values: keys
-                .into_iter()
-                .map(|key| {
-                    let value = std::env::var_os(&key);
-                    (key, value)
-                })
-                .collect(),
-        }
-    }
-}
-
-impl Drop for LaneEnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.values {
-            set_env_os(key, value.as_ref());
-        }
-    }
-}
-
-fn set_env(key: &str, value: Option<&str>) {
-    set_env_os(key, value.map(OsString::from).as_ref());
-}
-
-fn set_env_os(key: &str, value: Option<&OsString>) {
-    // SAFETY: The sequential lane runner applies settings before constructing its
-    // runtime/provider and restores them after dropping it. Tests mutate only
-    // in a single-test child process with no active native model session.
-    unsafe {
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
 }
 
 /// Summarize relevant runtime environment without emitting credentials.
@@ -779,9 +795,17 @@ fn environment_summary_for_keys(
     keys: HashSet<&str>,
     host_cpu_model: &str,
 ) -> BTreeMap<String, String> {
+    environment_summary_for_keys_with(keys, host_cpu_model, |key| std::env::var(key).ok())
+}
+
+fn environment_summary_for_keys_with(
+    keys: HashSet<&str>,
+    host_cpu_model: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
     let mut summary = BTreeMap::new();
     for key in keys {
-        let value = std::env::var(key).unwrap_or_else(|_| "<unset>".to_string());
+        let value = lookup(key).unwrap_or_else(|| "<unset>".to_string());
         let value = if key.contains("KEY") || key.contains("TOKEN") || key.contains("SECRET") {
             if value == "<unset>" {
                 value
@@ -793,97 +817,98 @@ fn environment_summary_for_keys(
         };
         summary.insert(key.to_string(), value);
     }
-    // Host CPU model is derived from /proc/cpuinfo, not an env var, but
-    // recorded alongside the environment block so hardware changes are
-    // detectable from the artifact alone. The value is supplied by the
-    // caller (cached once per report) so both sites are equal by construction.
     summary.insert(HOST_CPU_MODEL_KEY.to_string(), host_cpu_model.to_string());
     summary
 }
 
-/// Hash the sorted task IDs, not their ground truth, so slicing never changes
-/// the benchmark definition.
+/// Hash the sorted task IDs (`task_ids_sha256`) and separately hash sorted
+/// task definitions including queries and ground-truth answers (`content_sha256`)
+/// so edits to benchmark answers invalidate comparisons without changing ID identity.
 pub fn task_set_identity(tasks: &[BenchmarkTask]) -> TaskSetIdentity {
-    let mut ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
-    ids.sort_unstable();
-    let mut hasher = Sha256::new();
-    for id in &ids {
-        hasher.update(id.as_bytes());
-        hasher.update(b"\n");
+    let mut sorted: Vec<&BenchmarkTask> = tasks.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+
+    let mut id_hasher = Sha256::new();
+    let mut content_hasher = Sha256::new();
+    for task in &sorted {
+        id_hasher.update(task.id.as_bytes());
+        id_hasher.update(b"\n");
+
+        content_hasher.update(task.id.as_bytes());
+        content_hasher.update(b"\0");
+        content_hasher.update(task.repo.as_bytes());
+        content_hasher.update(b"\0");
+        content_hasher.update(task.category.to_string().as_bytes());
+        content_hasher.update(b"\0");
+        content_hasher.update(task.query.as_bytes());
+        content_hasher.update(b"\0");
+        let mut gts: Vec<_> = task
+            .ground_truth
+            .iter()
+            .map(|gt| (&gt.file_path, gt.line_start, gt.line_end, gt.relevance))
+            .collect();
+        gts.sort_unstable();
+        for (path, start, end, rel) in gts {
+            content_hasher.update(path.as_bytes());
+            content_hasher.update(format!(":{start}:{end}:{rel}\0").as_bytes());
+        }
+        content_hasher.update(b"\n");
     }
-    let digest = hasher.finalize();
+    let id_digest = id_hasher.finalize();
+    let content_digest = content_hasher.finalize();
     TaskSetIdentity {
-        count: ids.len(),
-        task_ids_sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        count: sorted.len(),
+        task_ids_sha256: id_digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        content_sha256: Some(
+            content_digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
 
-    fn env_probe(name: &str) -> bool {
-        if std::env::var("VERA_EVAL_ENV_PROBE").as_deref() == Ok(name) {
-            return true;
-        }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--test-threads=1"])
-            .env("VERA_EVAL_ENV_PROBE", name)
-            .status()
-            .unwrap();
-        assert!(status.success(), "environment probe {name} failed");
-        false
-    }
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct RevisionEnvGuard {
-        previous: Option<OsString>,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl RevisionEnvGuard {
-        fn set(value: Option<&str>) -> Self {
-            let lock = ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os(LOCAL_EMBEDDING_REVISION_ENV);
-            // SAFETY: This environment fixture runs alone in a child process and
-            // neither initializes native models nor mutates while a runtime exists.
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(LOCAL_EMBEDDING_REVISION_ENV, value),
-                    None => std::env::remove_var(LOCAL_EMBEDDING_REVISION_ENV),
-                }
-            }
-            Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for RevisionEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: This environment fixture runs alone in a child process and
-            // neither initializes native models nor mutates while a runtime exists.
-            unsafe {
-                match &self.previous {
-                    Some(value) => std::env::set_var(LOCAL_EMBEDDING_REVISION_ENV, value),
-                    None => std::env::remove_var(LOCAL_EMBEDDING_REVISION_ENV),
-                }
-            }
+    #[test]
+    fn presets_keep_legacy_lane_names_and_include_blink() {
+        for name in [
+            "vera-bm25",
+            "vera-cuda",
+            "vera-cpu",
+            "vera-potion",
+            "vera-blink",
+        ] {
+            let lane = resolve(preset(name).unwrap()).unwrap();
+            assert_eq!(lane.name(), name);
         }
     }
 
     #[test]
-    fn presets_keep_legacy_lane_names() {
-        for name in ["vera-bm25", "vera-cuda", "vera-cpu", "vera-potion"] {
-            let lane = resolve(preset(name).unwrap()).unwrap();
-            assert_eq!(lane.name(), name);
-        }
+    fn blink_code_lane_resolves_and_reports_provenance() {
+        let lane = resolve(preset("vera-blink").unwrap()).unwrap();
+        assert_eq!(lane.backend, Some(InferenceBackend::BlinkCode));
+        let prov = lane.provenance().unwrap();
+        assert_eq!(prov.model_repo.as_deref(), Some(BLINK_CODE_MODEL.repo));
+        assert_eq!(
+            prov.model_revision.as_deref(),
+            Some(BLINK_CODE_MODEL.revision)
+        );
+        assert_eq!(prov.dim, Some(BLINK_CODE_MODEL.dim));
+        assert!(!prov.rerank);
+
+        // Static backends default to rerank=false when omitted, and honor explicit rerank=true.
+        let omitted_rerank: LaneSpec =
+            serde_json::from_str(r#"{"name":"potion-default","backend":"potion"}"#).unwrap();
+        assert!(!resolve(omitted_rerank).unwrap().rerank());
+        let reranked = resolve(LaneSpec {
+            rerank: Some(true),
+            ..preset("vera-potion").unwrap()
+        })
+        .unwrap();
+        assert!(reranked.rerank());
     }
 
     #[test]
@@ -892,7 +917,7 @@ mod tests {
             name: "candidate".to_string(),
             backend: "custom-onnx".to_string(),
             repo: Some("org/model".to_string()),
-            rerank: false,
+            rerank: Some(false),
             ..preset("vera-cpu").unwrap()
         })
         .unwrap();
@@ -942,112 +967,100 @@ mod tests {
     }
 
     #[test]
-    fn apply_environment_sets_and_restores_revision_for_custom_and_preset_onnx() {
-        if !env_probe(
-            "lanes::tests::apply_environment_sets_and_restores_revision_for_custom_and_preset_onnx",
-        ) {
-            return;
-        }
-        let _env = RevisionEnvGuard::set(Some("ambient"));
+    fn lane_env_plan_clears_ambient_local_keys_before_lane_env_and_sets_revision() {
+        let mut custom_env = BTreeMap::new();
+        custom_env.insert(LOCAL_EMBEDDING_POOLING_ENV.to_string(), "cls".to_string());
         let custom = resolve(LaneSpec {
             name: "custom-pinned".to_string(),
             backend: "custom-onnx".to_string(),
             repo: Some("org/model".to_string()),
             revision: Some("abc123".to_string()),
             onnx_file: Some("model.onnx".to_string()),
+            environment: custom_env,
             ..preset("vera-cpu").unwrap()
         })
         .unwrap();
 
-        {
-            let _guard = apply_environment(&custom);
-            assert_eq!(
-                std::env::var(LOCAL_EMBEDDING_REVISION_ENV),
-                Ok("abc123".to_string())
-            );
-        }
+        let custom_plan = lane_env_plan(&custom);
         assert_eq!(
-            std::env::var(LOCAL_EMBEDDING_REVISION_ENV),
-            Ok("ambient".to_string())
+            custom_plan
+                .sets
+                .get(LOCAL_EMBEDDING_REVISION_ENV)
+                .map(String::as_str),
+            Some("abc123")
+        );
+        // `lane.spec.environment` entries must survive (not be wiped by clearing LOCAL_MODEL_ENV_KEYS).
+        assert_eq!(
+            custom_plan
+                .sets
+                .get(LOCAL_EMBEDDING_POOLING_ENV)
+                .map(String::as_str),
+            Some("cls")
+        );
+        // Unset local-model keys must be cleared so ambient env cannot leak.
+        assert!(
+            custom_plan
+                .removes
+                .contains(&LOCAL_EMBEDDING_DIM_ENV.to_string())
         );
 
-        let preset = resolve(LaneSpec {
+        // Preset ONNX lane also clears ambient local-model env keys.
+        let preset_lane = resolve(LaneSpec {
             revision: Some("abc123".to_string()),
             ..preset("vera-cpu").unwrap()
         })
         .unwrap();
-        {
-            let _guard = apply_environment(&preset);
-            assert_eq!(
-                std::env::var(LOCAL_EMBEDDING_REVISION_ENV),
-                Ok("abc123".to_string())
-            );
-        }
+        let preset_plan = lane_env_plan(&preset_lane);
         assert_eq!(
-            std::env::var(LOCAL_EMBEDDING_REVISION_ENV),
-            Ok("ambient".to_string())
+            preset_plan
+                .sets
+                .get(LOCAL_EMBEDDING_REVISION_ENV)
+                .map(String::as_str),
+            Some("abc123")
         );
-    }
+        assert!(
+            preset_plan
+                .removes
+                .contains(&LOCAL_EMBEDDING_REPO_ENV.to_string())
+        );
 
-    #[test]
-    fn provenance_reports_pinned_and_main_revisions() {
-        if !env_probe("lanes::tests::provenance_reports_pinned_and_main_revisions") {
-            return;
-        }
-        let _env = RevisionEnvGuard::set(None);
-        let pinned = resolve(LaneSpec {
-            name: "custom-pinned".to_string(),
-            backend: "custom-onnx".to_string(),
-            repo: Some("org/model".to_string()),
-            revision: Some("abc123".to_string()),
-            onnx_file: Some("model.onnx".to_string()),
-            ..preset("vera-cpu").unwrap()
+        // API lane sets EMBEDDING_DOCUMENT_PREFIX when configured.
+        let api = resolve(LaneSpec {
+            name: "api-prefixed".to_string(),
+            backend: "api".to_string(),
+            document_prefix: Some("Passage: ".to_string()),
+            ..preset("vera-bm25").unwrap()
         })
         .unwrap();
-
-        {
-            let _guard = apply_environment(&pinned);
-            let provenance = pinned.provenance().unwrap();
-            assert_eq!(provenance.model_revision.as_deref(), Some("abc123"));
-        }
-
-        let unpinned = resolve(LaneSpec {
-            name: "custom-main".to_string(),
-            backend: "custom-onnx".to_string(),
-            repo: Some("org/model".to_string()),
-            onnx_file: Some("model.onnx".to_string()),
-            ..preset("vera-cpu").unwrap()
-        })
-        .unwrap();
-        {
-            let _guard = apply_environment(&unpinned);
-            let provenance = unpinned.provenance().unwrap();
-            assert_eq!(provenance.model_revision.as_deref(), Some("main"));
-        }
+        let api_plan = lane_env_plan(&api);
+        assert_eq!(
+            api_plan
+                .sets
+                .get("EMBEDDING_DOCUMENT_PREFIX")
+                .map(String::as_str),
+            Some("Passage: ")
+        );
     }
 
     #[test]
     fn potion_lane_provenance_reports_the_pinned_revision() {
         let lane = resolve(preset("vera-potion").unwrap()).unwrap();
         let provenance = lane.provenance().unwrap();
-        assert_eq!(provenance.model_repo.as_deref(), Some(POTION_CODE_REPO));
+        assert_eq!(
+            provenance.model_repo.as_deref(),
+            Some(POTION_CODE_MODEL.repo)
+        );
         assert_eq!(
             provenance.model_revision.as_deref(),
-            Some(POTION_CODE_REVISION)
+            Some(POTION_CODE_MODEL.revision)
         );
-        assert_eq!(
-            provenance.dim,
-            Some(vera_core::local_models::POTION_CODE_DIM)
-        );
-        assert_eq!(
-            provenance.max_length,
-            Some(vera_core::local_models::POTION_CODE_MAX_LENGTH)
-        );
+        assert_eq!(provenance.dim, Some(POTION_CODE_MODEL.dim));
+        assert_eq!(provenance.max_length, Some(POTION_CODE_MODEL.max_length));
         assert!(!provenance.rerank);
     }
 
     #[test]
-    fn task_identity_ignores_ground_truth_and_order() {
+    fn task_identity_tracks_ids_and_content_separately() {
         let mut a = BenchmarkTask {
             id: "b".to_string(),
             query: String::new(),
@@ -1068,6 +1081,10 @@ mod tests {
         let second = task_set_identity(&[b, a]);
         assert_eq!(first.count, 2);
         assert_eq!(first.task_ids_sha256, second.task_ids_sha256);
+        assert_ne!(
+            first.content_sha256, second.content_sha256,
+            "edits to ground truth must change content_sha256"
+        );
     }
 
     #[test]
@@ -1147,7 +1164,7 @@ mod tests {
         let rerank_spec = LaneSpec {
             name: "api-rerank".to_string(),
             backend: "api".to_string(),
-            rerank: true,
+            rerank: Some(true),
             model_id: Some("test-model".to_string()),
             ..base.clone()
         };
@@ -1184,7 +1201,7 @@ mod tests {
         let no_rerank_spec = LaneSpec {
             name: "api-no-rerank".to_string(),
             backend: "api".to_string(),
-            rerank: false,
+            rerank: Some(false),
             model_id: Some("test-model".to_string()),
             ..base
         };
@@ -1257,87 +1274,40 @@ microcode\t: 0xb404038
 
     #[test]
     fn environment_block_records_config_overrides_with_effective_values() {
-        if !env_probe(
-            "lanes::tests::environment_block_records_config_overrides_with_effective_values",
-        ) {
-            return;
-        }
-        // This fixture runs alone in a subprocess.
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        // Remember prior values to restore deterministically.
-        let keys = CONFIG_ENV_OVERRIDE_KEYS;
-        let prev: Vec<(String, Option<OsString>)> = keys
-            .iter()
-            .map(|k| (k.to_string(), std::env::var_os(k)))
-            .collect();
+        let keys: HashSet<&str> = CONFIG_ENV_OVERRIDE_KEYS.iter().copied().collect();
         let host_cpu = host_cpu_model();
 
         // Case 1: when set to 0, the environment block records "0".
-        for &k in keys {
-            // SAFETY: This environment fixture runs alone in a child process and
-            // neither initializes native models nor mutates while a runtime exists.
-            unsafe { std::env::set_var(k, "0") };
+        let set_env =
+            environment_summary_for_keys_with(keys.clone(), &host_cpu, |_| Some("0".to_string()));
+        for &k in CONFIG_ENV_OVERRIDE_KEYS {
+            assert_eq!(
+                set_env.get(k).map(String::as_str),
+                Some("0"),
+                "config key {k} should be 0 when set"
+            );
         }
-        let lane = resolve(preset("vera-potion").unwrap()).unwrap();
-        for env in [
-            environment_summary(&lane, &host_cpu),
-            process_environment_summary(&host_cpu),
-        ] {
-            for &k in keys {
-                assert_eq!(
-                    env.get(k).map(String::as_str),
-                    Some("0"),
-                    "config key {k} should be 0 when set"
-                );
-            }
-            assert!(!env[HOST_CPU_MODEL_KEY].is_empty());
-        }
+        assert!(!set_env[HOST_CPU_MODEL_KEY].is_empty());
 
-        // Case 2: when unset, the block records "<unset>" (existing pattern).
-        for &k in keys {
-            // SAFETY: This environment fixture runs alone in a child process and
-            // neither initializes native models nor mutates while a runtime exists.
-            unsafe { std::env::remove_var(k) };
+        // Case 2: when unset, the block records "<unset>".
+        let unset_env = environment_summary_for_keys_with(keys, &host_cpu, |_| None);
+        for &k in CONFIG_ENV_OVERRIDE_KEYS {
+            assert_eq!(
+                unset_env.get(k).map(String::as_str),
+                Some("<unset>"),
+                "config key {k} should be <unset> when not set"
+            );
         }
-        for env in [
-            environment_summary(&lane, &host_cpu),
-            process_environment_summary(&host_cpu),
-        ] {
-            for &k in keys {
-                assert_eq!(
-                    env.get(k).map(String::as_str),
-                    Some("<unset>"),
-                    "config key {k} should be <unset> when not set"
-                );
-            }
-            assert!(env.contains_key(HOST_CPU_MODEL_KEY));
-        }
-
-        // Restore.
-        for (k, v) in prev {
-            // SAFETY: This environment fixture runs alone in a child process and
-            // neither initializes native models nor mutates while a runtime exists.
-            unsafe {
-                match v {
-                    Some(val) => std::env::set_var(&k, val),
-                    None => std::env::remove_var(&k),
-                }
-            }
-        }
+        assert!(unset_env.contains_key(HOST_CPU_MODEL_KEY));
     }
 
     #[test]
     fn environment_block_follows_existing_key_value_pattern() {
-        // Verifies config overrides use the exact same "<unset>"/value
-        // contract as the existing PROVENANCE_ENV_KEYS, and that the host CPU
-        // key follows the dot-notation precedent.
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let lane = resolve(preset("vera-bm25").unwrap()).unwrap();
         let host_cpu = host_cpu_model();
         let env = environment_summary(&lane, &host_cpu);
-        // Existing key still present and uses "<unset>" when not set.
         assert!(env.contains_key("VERA_BACKEND"));
-        // New keys exist.
+        assert!(env.contains_key("EMBEDDING_DOCUMENT_PREFIX"));
         for k in CONFIG_ENV_OVERRIDE_KEYS
             .iter()
             .copied()
@@ -1348,7 +1318,6 @@ microcode\t: 0xb404038
                 "expected provenance key {k} in environment block"
             );
         }
-        // Host key uses dot notation consistent with config_map precedent.
         assert!(HOST_CPU_MODEL_KEY.contains('.'));
     }
 
@@ -1470,6 +1439,7 @@ microcode\t: 0xb404038
             task_set: TaskSetIdentity {
                 count: 0,
                 task_ids_sha256: "test".to_string(),
+                content_sha256: None,
             },
             config: std::collections::BTreeMap::new(),
             environment: env.clone(),

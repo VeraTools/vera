@@ -5,11 +5,10 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::corpus::{ContentClass, classify_content};
 use crate::parsing::signatures;
 use crate::path_containment::canonical_project_root;
 use crate::retrieval::file_scan::{
-    IndexedLanguages, allows_class, line_context_snippet, smallest_symbol_chunk_for_line,
+    CachedSourceFile, IndexedLanguages, line_context_snippet, smallest_symbol_chunk_for_line,
     symbol_for_line,
 };
 use crate::types::{SearchFilters, SearchResult, SymbolType};
@@ -33,6 +32,7 @@ pub fn search_explicit_implementations(
     let relations = store.find_type_relations(&symbol)?;
     let mut results = Vec::new();
     let mut seen = HashSet::new();
+    let mut cached_file = CachedSourceFile::default();
 
     for relation in relations {
         if results.len() >= limit {
@@ -44,28 +44,21 @@ pub fn search_explicit_implementations(
             continue;
         }
 
-        let content = match crate::discovery::read_source_lossy_capped(
+        let Some(loaded) = cached_file.load(
             &root_dir,
-            Path::new(&relation.file_path),
+            &store,
+            &relation.file_path,
+            language,
+            filters,
             max_file_size_bytes,
-        ) {
-            Ok(content) => content,
-            Err(e) => {
-                tracing::debug!("skipping {}: {e}", relation.file_path);
-                continue;
-            }
+        )?
+        else {
+            continue;
         };
-        let class = classify_content(&relation.file_path, language, &content);
-        if !allows_class(filters, class) {
-            continue;
-        }
-        if matches!(filters.include_generated, Some(false))
-            && matches!(class, ContentClass::Generated)
-        {
-            continue;
-        }
+        let live_content = &loaded.content;
+        let chunks = &loaded.chunks;
+        let fresh = loaded.fresh;
 
-        let chunks = store.get_chunks_by_file(&relation.file_path)?;
         let line = relation.line;
         let mut line_start = line;
         let mut line_end = line;
@@ -73,7 +66,7 @@ pub fn search_explicit_implementations(
         let mut symbol_type = None;
         let mut enclosing_part_index: Option<u32> = None;
 
-        if let Some(chunk) = smallest_symbol_chunk_for_line(&chunks, line) {
+        if let Some(chunk) = smallest_symbol_chunk_for_line(chunks, line) {
             line_start = chunk.line_start;
             line_end = chunk.line_end;
             snippet = Some(signatures::extract_signature_for_path(
@@ -88,12 +81,17 @@ pub fn search_explicit_implementations(
             enclosing_part_index = chunk.part_index;
         }
 
-        let content = snippet.unwrap_or_else(|| {
-            let (snippet, start, end) = line_context_snippet(&content, line, 2);
-            line_start = start;
-            line_end = end;
-            snippet
-        });
+        let content = match snippet {
+            Some(s) => s,
+            None if fresh => {
+                let (snippet, start, end) = line_context_snippet(live_content, line, 2);
+                line_start = start;
+                line_end = end;
+                snippet
+            }
+            // Live file edited since indexing and no stored chunk covers the relation line.
+            None => continue,
+        };
 
         let key = format!(
             "{}:{}:{}:{}",
@@ -106,7 +104,7 @@ pub fn search_explicit_implementations(
             continue;
         }
 
-        let fallback_info = symbol_for_line(Some(&chunks), line);
+        let fallback_info = symbol_for_line(Some(chunks), line);
         let fallback_symbol = fallback_info.1;
         if enclosing_part_index.is_none() {
             enclosing_part_index = fallback_info.2;

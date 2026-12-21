@@ -98,12 +98,14 @@ impl From<crate::retrieval::hybrid::HybridTimings> for SearchTimings {
 /// guarantees bounded resident state across arbitrary repo sets.
 const SEARCH_STORES_LRU_CAPACITY: usize = super::cross_index::MAX_SEARCH_INDEXES;
 
+type SearchStoresCache = Arc<Mutex<Vec<(PathBuf, Arc<SearchStores>)>>>;
+
 pub struct SearchContext {
     provider: Option<CachedEmbeddingProvider<DynamicProvider>>,
     model_name: Option<String>,
     provider_error: Option<String>,
     backend: InferenceBackend,
-    stores: Mutex<Vec<(PathBuf, Arc<SearchStores>)>>,
+    stores: SearchStoresCache,
     /// Cross-encoder session, built on first query that actually reranks.
     ///
     /// Failed construction is cached too, so every affected search can report
@@ -140,7 +142,7 @@ impl SearchContext {
             model_name,
             provider_error,
             backend,
-            stores: Mutex::new(Vec::new()),
+            stores: Arc::new(Mutex::new(Vec::new())),
             reranker: OnceCell::new(),
             #[cfg(test)]
             reranker_builds: std::sync::atomic::AtomicUsize::new(0),
@@ -155,7 +157,7 @@ impl SearchContext {
             // Unused: with no embedding provider `search` returns on the
             // BM25-only path before any reranker is resolved.
             backend: InferenceBackend::Api,
-            stores: Mutex::new(Vec::new()),
+            stores: Arc::new(Mutex::new(Vec::new())),
             reranker: OnceCell::new(),
             #[cfg(test)]
             reranker_builds: std::sync::atomic::AtomicUsize::new(0),
@@ -244,54 +246,17 @@ impl SearchContext {
         self.model_name.as_deref()
     }
 
+    #[cfg(test)]
     fn search_stores(&self, index_dir: &Path) -> Result<Arc<SearchStores>> {
-        let cached_stores = {
-            let mut cached = self
-                .stores
-                .lock()
-                .map_err(|_| anyhow::anyhow!("search store cache lock poisoned"))?;
-            cached
-                .iter()
-                .position(|(dir, _)| dir == index_dir)
-                .map(|pos| {
-                    let entry = cached.remove(pos);
-                    let stores = Arc::clone(&entry.1);
-                    cached.insert(0, entry);
-                    stores
-                })
-        };
-        // Revalidate outside the LRU lock: a staging swap leaves cached stores
-        // pointing at the old inode. Check the live marker on every cache hit too.
-        if let Some(stores) = cached_stores {
-            if stores.is_open_stamp_current() {
-                stores.ensure_complete(index_dir)?;
-                return Ok(stores);
-            }
-            // Drop stale readers now so a failed reopen does not keep them cached.
-            self.stores
-                .lock()
-                .map_err(|_| anyhow::anyhow!("search store cache lock poisoned"))?
-                .retain(|(dir, cached)| dir != index_dir || !Arc::ptr_eq(cached, &stores));
-        }
+        open_or_reuse_search_stores(&self.stores, index_dir)
+    }
 
-        // Opening checks completeness before touching the remaining stores and
-        // does not hold the shared cache lock across filesystem/SQLite work.
-        let opened = Arc::new(SearchStores::open(index_dir)?);
-        let mut cached = self
-            .stores
-            .lock()
-            .map_err(|_| anyhow::anyhow!("search store cache lock poisoned"))?;
-        // A concurrent miss may have installed current stores while this one opened.
-        let stores = cached
-            .iter()
-            .find(|(dir, cached)| dir == index_dir && cached.is_open_stamp_current())
-            .map_or(opened, |(_, cached)| Arc::clone(cached));
-        cached.retain(|(dir, _)| dir != index_dir);
-        cached.insert(0, (index_dir.to_path_buf(), Arc::clone(&stores)));
-        if cached.len() > SEARCH_STORES_LRU_CAPACITY {
-            cached.truncate(SEARCH_STORES_LRU_CAPACITY);
-        }
-        Ok(stores)
+    pub(crate) async fn search_stores_async(&self, index_dir: &Path) -> Result<Arc<SearchStores>> {
+        let stores_cache = Arc::clone(&self.stores);
+        let index_dir = index_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || open_or_reuse_search_stores(&stores_cache, &index_dir))
+            .await
+            .map_err(|e| anyhow::anyhow!("search store open task panicked: {e}"))?
     }
 
     #[cfg(test)]
@@ -326,7 +291,7 @@ impl SearchContext {
         let has_intent = matches!(vector_query, std::borrow::Cow::Owned(_));
         let fetch_limit = compute_fetch_limit_with_config(query, filters, result_limit, config);
         let open_start = Instant::now();
-        let stores = self.search_stores(index_dir)?;
+        let stores = self.search_stores_async(index_dir).await?;
         let index_open = Some(open_start.elapsed());
         // `fallback` says why semantic search was skipped, or is `None` when
         // BM25-only search was requested.
@@ -361,10 +326,16 @@ impl SearchContext {
         // query cost ~0.45 ms warm p50, served from stamp-guarded cache.
         // Propagate cache errors to BM25-only rather than silently skipping
         // compatibility checks (vector space mismatch would otherwise be missed).
-        let index_meta = match stores.cached_index_meta() {
-            Ok(meta) => meta,
-            Err(err) => {
-                return bm25_only(Some(format!("failed to read index metadata: {err}"))).await;
+        let index_meta = {
+            let stores_for_meta = Arc::clone(&stores);
+            match tokio::task::spawn_blocking(move || stores_for_meta.cached_index_meta()).await {
+                Ok(Ok(meta)) => meta,
+                Ok(Err(err)) => {
+                    return bm25_only(Some(format!("failed to read index metadata: {err}"))).await;
+                }
+                Err(err) => {
+                    return bm25_only(Some(format!("index metadata task failed: {err}"))).await;
+                }
             }
         };
         if index_meta.full_text_only {
@@ -425,7 +396,6 @@ impl SearchContext {
         let reranker = self
             .reranker_for_query(config, has_intent, query, filters)
             .await;
-        let reranker_enabled = matches!(reranker, Ok(Some(_)));
 
         // Classify query to adapt fusion parameters.
         let query_type = classify_query(query);
@@ -434,12 +404,6 @@ impl SearchContext {
         let vector_candidates = effective_vector_candidates(fetch_limit, query_params);
         let rerank_candidates =
             effective_rerank_candidates(config.retrieval.rerank_candidates, result_limit);
-
-        let ranking_stage = if reranker_enabled {
-            RankingStage::PostRerank
-        } else {
-            RankingStage::Initial
-        };
 
         let filter_flag = config.retrieval.vector_filter_during_scan_enabled();
         let (results, hybrid_timings) = if let Ok(Some(reranker)) = reranker {
@@ -487,27 +451,98 @@ impl SearchContext {
             timings.rerank_outcome = RerankOutcome::fallback(reason.to_string());
         }
 
+        // Only dampen additive priors (`0.55x`) when cross-encoder reranking
+        // actually ran and succeeded; skipped or fallen-back searches keep full
+        // initial-stage prior weights.
+        let ranking_stage = if timings.rerank_outcome == RerankOutcome::Reranked {
+            RankingStage::PostRerank
+        } else {
+            RankingStage::Initial
+        };
+
         let aug_start = Instant::now();
-        let indexed_files = stores.indexed_files()?;
-        let metadata_store = stores
-            .bm25_metadata
-            .lock()
-            .map_err(|_| anyhow::anyhow!("BM25 metadata store lock poisoned"))?;
-        let results = augment_exact_match_candidates_with_store_and_config(
-            &metadata_store,
-            &indexed_files,
-            query,
-            results,
-            ranking_stage,
-            filters,
-            config,
-        )?;
+        let results = {
+            let stores_for_aug = Arc::clone(&stores);
+            let query_owned = query.to_owned();
+            let filters_owned = filters.clone();
+            let config_owned = config.clone();
+            tokio::task::spawn_blocking(move || {
+                let indexed_files = stores_for_aug.indexed_files()?;
+                let metadata_store = stores_for_aug
+                    .bm25_metadata
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("BM25 metadata store lock poisoned"))?;
+                augment_exact_match_candidates_with_store_and_config(
+                    &metadata_store,
+                    &indexed_files,
+                    &query_owned,
+                    results,
+                    ranking_stage,
+                    &filters_owned,
+                    &config_owned,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("exact-match augmentation task panicked: {e}"))??
+        };
         timings.augmentation = Some(aug_start.elapsed());
 
         timings.total = Some(total_start.elapsed());
         let final_results = apply_filters(results, filters, result_limit);
         Ok((final_results, timings))
     }
+}
+
+/// Return cached search stores for `index_dir`, opening and caching them on a miss.
+fn open_or_reuse_search_stores(
+    cache: &Mutex<Vec<(PathBuf, Arc<SearchStores>)>>,
+    index_dir: &Path,
+) -> Result<Arc<SearchStores>> {
+    let cached_stores = {
+        let mut cached = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("search store cache lock poisoned"))?;
+        cached
+            .iter()
+            .position(|(dir, _)| dir == index_dir)
+            .map(|pos| {
+                let entry = cached.remove(pos);
+                let stores = Arc::clone(&entry.1);
+                cached.insert(0, entry);
+                stores
+            })
+    };
+    // Revalidate outside the LRU lock: a staging swap leaves cached stores
+    // pointing at the old inode. Check the live marker on every cache hit too.
+    if let Some(stores) = cached_stores {
+        if stores.is_open_stamp_current() {
+            stores.ensure_complete(index_dir)?;
+            return Ok(stores);
+        }
+        // Drop stale readers now so a failed reopen does not keep them cached.
+        cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("search store cache lock poisoned"))?
+            .retain(|(dir, cached)| dir != index_dir || !Arc::ptr_eq(cached, &stores));
+    }
+
+    // Opening checks completeness before touching the remaining stores and
+    // does not hold the shared cache lock across filesystem/SQLite work.
+    let opened = Arc::new(SearchStores::open(index_dir)?);
+    let mut cached = cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("search store cache lock poisoned"))?;
+    // A concurrent miss may have installed current stores while this one opened.
+    let stores = cached
+        .iter()
+        .find(|(dir, cached)| dir == index_dir && cached.is_open_stamp_current())
+        .map_or(opened, |(_, cached)| Arc::clone(cached));
+    cached.retain(|(dir, _)| dir != index_dir);
+    cached.insert(0, (index_dir.to_path_buf(), Arc::clone(&stores)));
+    if cached.len() > SEARCH_STORES_LRU_CAPACITY {
+        cached.truncate(SEARCH_STORES_LRU_CAPACITY);
+    }
+    Ok(stores)
 }
 
 /// Execute a search against the index at `index_dir`.
@@ -1046,9 +1081,10 @@ mod tests {
                 ),
             );
             if let Err(err) = res {
-                let err_msg = err.to_string();
+                let err_msg = format!("{err:#}");
                 assert!(
                     err_msg.contains("tantivy")
+                        || err_msg.contains("no BM25 index found")
                         || err_msg.contains("Failed to initialize local embedding provider")
                         || err_msg.contains("No such file")
                         || err_msg.contains("not found"),
@@ -1057,6 +1093,12 @@ mod tests {
                 );
             }
         }
+
+        // Create empty BM25 and 123-dim vector stores so step 2 genuinely exercises
+        // opening the vector store with the metadata-inferred dimension (123).
+        let _bm25 = crate::storage::bm25::Bm25Index::open(&index_dir.join("bm25")).unwrap();
+        let _vec =
+            crate::storage::vector::VectorStore::open(&index_dir.join("vectors.db"), 123).unwrap();
 
         // 2. Test metadata-dimension inference path (API provider returns None for expected_dim)
         // The dummy provider credentials are already set by the guard above.

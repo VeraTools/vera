@@ -19,6 +19,7 @@ cap-std = "4.0.3"
 
 # Tree-sitter parsing
 tree-sitter = { workspace = true }
+tree-sitter-language = "0.1"
 
 # Storage backends
 rusqlite = { workspace = true }
@@ -36,7 +37,6 @@ tree-sitter-java = "0.23.5"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-javascript = "0.25.0"
-sqlite-vec = "0.1.9"
 memmap2 = "0.9"
 simsimd = "6.5"
 zerocopy = { version = "0.8", features = ["derive"] }
@@ -102,7 +102,7 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["ndarray
 flate2 = "1"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-tokenizers = { version = "0.23.2" }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 dirs = "7.0.0"
 ndarray = "0.17.2"
 regex = "1"

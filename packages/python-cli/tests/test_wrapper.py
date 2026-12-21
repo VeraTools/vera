@@ -414,6 +414,88 @@ class Fixture(unittest.TestCase):
         ), patch.object(wrapper.os, "listdir", return_value=["ld-musl-x86_64.so.1"]):
             self.assertTrue(wrapper._detect_musl())
 
+    def test_glibc_ldd_short_circuits_even_if_musl_loader_is_present(self):
+        completed = subprocess.CompletedProcess(["ldd", "--version"], 0, "ldd (Ubuntu GLIBC 2.39) 2.39\n", "")
+        with patch.object(wrapper.platform, "system", return_value="Linux"), patch.object(
+            wrapper.subprocess, "run", return_value=completed
+        ), patch.object(wrapper.os, "listdir", return_value=["ld-musl-x86_64.so.1"]):
+            self.assertFalse(wrapper._detect_musl())
+
+    def test_resolve_target_skips_ldd_on_linux_arm64(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VERA_TARGET", None)
+            with patch.object(wrapper.platform, "system", return_value="Linux"), patch.object(
+                wrapper.platform, "machine", return_value="aarch64"
+            ), patch.object(wrapper, "_detect_musl") as detect:
+                self.assertEqual(wrapper.resolve_target(), "aarch64-unknown-linux-gnu")
+                detect.assert_not_called()
+
+    def test_transport_validation_rejects_non_loopback_http_and_downgrades(self):
+        wrapper.validate_url("https://github.com/VeraTools/Vera/releases")
+        wrapper.validate_url("http://127.0.0.1:8080/manifest.json")
+        wrapper.validate_url("http://localhost:8080/manifest.json")
+        wrapper.validate_url("http://[::1]:8080/manifest.json")
+        with self.assertRaisesRegex(RuntimeError, "require HTTPS"):
+            wrapper.validate_url("http://example.com/release-manifest.json")
+        with self.assertRaisesRegex(RuntimeError, "downgrade"):
+            wrapper.validate_url("http://127.0.0.1:8080/archive", previous_scheme="https")
+        with self.assertRaisesRegex(RuntimeError, "HTTP or HTTPS"):
+            wrapper.validate_url("file:///etc/passwd")
+
+    def test_concurrent_cold_start_installs_download_once(self):
+        archive = self.archive(b"parallel binary")
+        value = self.manifest(archive)
+        archive_downloads = []
+
+        def respond(handler):
+            handler.send_response(200)
+            handler.end_headers()
+            if handler.path == "/archive":
+                archive_downloads.append(1)
+                threading.Event().wait(0.05)
+                handler.wfile.write(archive)
+            else:
+                handler.wfile.write(json.dumps(value).encode())
+
+        self.respond = respond
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                results.append(wrapper.ensure_binary_installed())
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(len(archive_downloads), 1)
+        self.assertFalse((results[0][0].parent / ".install.lock").exists())
+
+    def test_custom_manifest_namespaces_cache_preserves_install_method_and_caches_mtime(self):
+        self.serve(self.archive(b"custom binary"), "1.4.0")
+        bin_dir = wrapper.pick_user_bin_dir()
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / wrapper.shim_name()).write_text("existing launcher")
+        metadata = wrapper.install_metadata_path()
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.write_text('{"install_method":"npm"}\n')
+        os.environ["VERA_MANIFEST_URL"] = f"{self.base}/custom"
+        binary, _ = wrapper.ensure_binary_installed()
+        self.assertRegex(str(binary), r"\+m\.[0-9a-f]{12}")
+        self.assertEqual(json.loads(metadata.read_text())["install_method"], "npm")
+        receipt = json.loads(Path(f"{binary}.receipt.json").read_text())
+        self.assertIsInstance(receipt["mtime_ns"], str)
+        with patch.object(wrapper, "sha256", side_effect=AssertionError("should not hash on warm mtime match")):
+            self.assertEqual(wrapper.ensure_binary_installed()[0], binary)
+
     @unittest.skipIf(os.name == "nt", "Unix shell and signal behavior")
     def test_shim_quoting_args_status_and_signals(self):
         binary = self.root / "space ' $VAR `literal` $(touch canary)"

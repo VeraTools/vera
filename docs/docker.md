@@ -9,18 +9,24 @@ Vera publishes images that run the MCP server, or any other Vera command, in a c
 | `ghcr.io/veratools/vera:rocm` | `rocm/dev-ubuntu-24.04:6.4.4` | Jina ONNX, ROCm | AMD GPUs |
 | `ghcr.io/veratools/vera:openvino` | `ubuntu:24.04` with OpenVINO | Jina ONNX, OpenVINO | Intel GPUs and iGPUs |
 
-The `cpu`, `cuda`, `rocm`, and `openvino` tags follow the latest stable release. For repeatable deployments, pin a version tag such as `2.1.3-cpu`.
+The `cpu`, `cuda`, `rocm`, and `openvino` tags follow the latest stable release. For repeatable deployments, pin a version tag such as `3.0.0-cpu`.
 
-Each image sets `VERA_BACKEND`, which takes priority over a backend saved with `vera setup`. Pass `-e VERA_BACKEND=<backend>` to use a different one. If you have indexes built with a `cpu` image from before v2, rebuild them; see [v2 migration](migration-v2.md#docker-images).
+Each image sets `VERA_BACKEND`, which takes priority over a backend saved with `vera setup`. Pass `-e VERA_BACKEND=<backend>` to use a different one (for example, `-e VERA_BACKEND=potion-code-cpu` on the CPU image to keep using Potion Code). Indexes built before v3.0.0 must be rebuilt with `index .`; see [v3 migration](migration-v3.md#docker-images) (or [v2 migration](migration-v2.md#docker-images) if upgrading from 1.x).
 
 ## Run the MCP server
 
-The container starts `vera mcp` by default. Mount your project at `/workspace` and make it the working directory with `-w`. Keep `-i` so the server can read from stdin.
+The container runs as a non-root user (`vera`, UID 10001) with `/workspace` as its default working directory and starts `vera mcp` by default. Mount your project at `/workspace` and keep `-i` so the server can read from stdin. On Linux hosts where the mounted workspace is owned by your user, pass `--user "$(id -u):$(id -g)"` so `.vera/` stays owned by you. For GPU images (`/dev/kfd`, `/dev/dri`), also add `--group-add` for the host device groups (for example `--group-add "$(stat -c '%g' /dev/kfd)" --group-add "$(stat -c '%g' /dev/dri/renderD128)"`).
 
 CPU:
 
 ```bash
 docker run --rm -i -v "$(pwd):/workspace" -w /workspace ghcr.io/veratools/vera:cpu
+```
+
+Linux host permissions (keeps `.vera/` owned by your user instead of UID 10001):
+
+```bash
+docker run --rm -i --user "$(id -u):$(id -g)" -v "$(pwd):/workspace" -w /workspace ghcr.io/veratools/vera:cpu
 ```
 
 NVIDIA:
@@ -29,13 +35,13 @@ NVIDIA:
 docker run --rm -i --gpus all -v "$(pwd):/workspace" -w /workspace ghcr.io/veratools/vera:cuda
 ```
 
-AMD:
+AMD (add `--group-add` for host device groups if needed on Linux):
 
 ```bash
 docker run --rm -i --device=/dev/kfd --device=/dev/dri -v "$(pwd):/workspace" -w /workspace ghcr.io/veratools/vera:rocm
 ```
 
-Intel:
+Intel (add `--group-add` for the host render group if needed on Linux):
 
 ```bash
 docker run --rm -i --device=/dev/dri -v "$(pwd):/workspace" -w /workspace ghcr.io/veratools/vera:openvino
@@ -56,14 +62,16 @@ Point the client at `docker` instead of `vera`:
 }
 ```
 
-For a GPU image, add its device flags to `args`, for example:
+For Linux hosts where the mounted workspace is owned by your user, pass literal numeric IDs in JSON configs (clients do not expand `$(id -u)`), e.g. `"--user", "1000:1000"`. To query an extra indexed mount such as `/deps`, add `"-v", "/path/to/deps:/deps:ro", "-e", "VERA_MCP_ALLOWED_ROOTS=/deps"`.
+
+For a GPU image, add its device flags to `args` (and `--group-add` with numeric host GIDs for `/dev/kfd` and `/dev/dri/renderD128` on ROCm/OpenVINO if needed), for example:
 
 ```json
 {
   "mcpServers": {
     "vera": {
       "command": "docker",
-      "args": ["run", "--rm", "-i", "--gpus", "all", "-v", "/path/to/project:/workspace", "-w", "/workspace", "ghcr.io/veratools/vera:cuda"]
+      "args": ["run", "--rm", "-i", "--gpus", "all", "--user", "1000:1000", "-v", "/path/to/project:/workspace", "-w", "/workspace", "ghcr.io/veratools/vera:cuda"]
     }
   }
 }
@@ -71,18 +79,16 @@ For a GPU image, add its device flags to `args`, for example:
 
 ## Keep downloaded models between runs
 
-Starting with 2.6, the CPU image uses Blink Code. To keep an existing Potion index, pass `-e VERA_BACKEND=potion-code` to `docker run`. To switch models, rebuild with `index --replace .` in the mounted repository.
-
-On first use, the CPU image downloads the selected model, and the GPU images download their ONNX models and runtime. They are stored in `/root/.local/share/vera/` inside the container. Mount a volume there so later runs reuse them:
+On first use, the CPU image downloads the selected model, and the GPU images download their ONNX models and runtime. Images set `VERA_HOME=/var/cache/vera`, so mount a volume there to reuse downloaded models across runs:
 
 ```bash
 docker run --rm -i \
   -v "$(pwd):/workspace" -w /workspace \
-  -v vera-models:/root/.local/share/vera \
+  -v vera-models:/var/cache/vera \
   ghcr.io/veratools/vera:cpu
 ```
 
-Older setups that mount a volume at `/root/.vera/` still work. You can also set `VERA_HOME` to choose the data path.
+If you are migrating from an older setup that mounted a volume at `/root/.local/share/vera` or `/root/.vera`, mount that volume at `/var/cache/vera` instead. Because the container now runs as `vera` (UID 10001), it cannot read `/root`, and root-owned directories inside an existing cache volume must be chowned to UID/GID 10001 (for example, `docker run --rm --user 0:0 -v vera-models:/var/cache/vera alpine chown -R 10001:10001 /var/cache/vera`) or run with `--user "$(id -u):$(id -g)"` matching the volume owner. You can set `VERA_HOME` to any writable path inside the container.
 
 ## Run other commands
 
@@ -99,8 +105,8 @@ docker run --rm -v "$(pwd):/workspace" -w /workspace ghcr.io/veratools/vera:cpu 
 | Image | Host requirements |
 |---|---|
 | `cuda` | NVIDIA driver that supports CUDA 13.1, and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) |
-| `rocm` | AMD GPU with ROCm 6 drivers; `/dev/kfd` and `/dev/dri` accessible |
-| `openvino` | Intel GPU or iGPU with the Intel compute runtime; `/dev/dri` accessible; Linux x86_64 only |
+| `rocm` | AMD GPU with ROCm 6 drivers; `/dev/kfd` and `/dev/dri` accessible (pass numeric host device GIDs such as `--group-add "$(stat -c '%g' /dev/kfd)" --group-add "$(stat -c '%g' /dev/dri/renderD128)"` if host GIDs differ from the image) |
+| `openvino` | Intel GPU or iGPU with the Intel compute runtime; `/dev/dri` accessible (pass the numeric host render GID such as `--group-add "$(stat -c '%g' /dev/dri/renderD128)"` if host GIDs differ from the image); Linux x86_64 only |
 
 ## Build the images yourself
 

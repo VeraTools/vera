@@ -64,9 +64,14 @@ PY
     COMMIT=$(echo "$repo_json" | python3 -c "import json,sys; print(json.load(sys.stdin)['commit'])")
 
     REPO_DIR="$CLONE_ROOT/$NAME"
-    CLONE_ROOT_REAL=$(realpath -m -- "$CLONE_ROOT")
-    REPO_DIR_REAL=$(realpath -m -- "$REPO_DIR")
-    if [[ "$REPO_DIR_REAL" != "$CLONE_ROOT_REAL"/* ]]; then
+    if ! python3 - "$CLONE_ROOT" "$REPO_DIR" <<'PY'
+import os, sys
+root = os.path.realpath(os.path.abspath(sys.argv[1]))
+target = os.path.realpath(os.path.abspath(sys.argv[2]))
+if os.path.commonpath([root, target]) != root or target == root:
+    raise SystemExit(1)
+PY
+    then
         echo "ERROR: repository path escapes clone root: $NAME" >&2
         exit 1
     fi
@@ -99,4 +104,4 @@ done
 echo ""
 echo "=== Semble corpus setup complete ==="
 echo "Repos in $CLONE_ROOT:"
-find "$CLONE_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '.\n' | wc -l
+find "$CLONE_ROOT" -mindepth 1 -maxdepth 1 -type d | wc -l

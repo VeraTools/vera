@@ -1,5 +1,7 @@
 # Migrating to Vera v2
 
+> **Upgrading directly from 1.x to 3.x?** Also read [v3 migration](migration-v3.md) — v3 supersedes v2's index format and Docker defaults.
+
 Upgrade the binary or package wrapper the usual way. Default indexes from v1 keep working, and the JSON fields in search results are unchanged. The sections below cover what does change.
 
 ## Retired settings

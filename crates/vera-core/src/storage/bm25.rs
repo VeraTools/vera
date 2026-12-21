@@ -34,7 +34,6 @@ struct Bm25Schema {
     path_tokens: tantivy::schema::Field,
     content: tantivy::schema::Field,
     symbol_name: tantivy::schema::Field,
-    language: tantivy::schema::Field,
 }
 
 /// A single BM25 search result.
@@ -46,8 +45,12 @@ pub struct Bm25SearchResult {
     pub score: f32,
 }
 
-/// Writer heap size for Tantivy (50MB).
+/// Writer heap size for bulk/large BM25 writes (50MB).
 const WRITER_HEAP_SIZE: usize = 50_000_000;
+/// Smaller writer heap for small incremental or delete-only commits (15MB).
+const SMALL_WRITER_HEAP_SIZE: usize = 15_000_000;
+/// Threshold below which incremental commits use the small single-threaded writer.
+const SMALL_BATCH_THRESHOLD: usize = 256;
 
 /// Custom tokenizer name: SimpleTokenizer + LowerCaser + English stemmer.
 ///
@@ -58,7 +61,7 @@ const STEMMED_TOKENIZER: &str = "code_en_stem";
 
 fn register_stemmed_tokenizer(index: &Index) {
     let analyzer = TextAnalyzer::builder(SimpleTokenizer::default())
-        .filter(RemoveLongFilter::limit(40))
+        .filter(RemoveLongFilter::limit(128))
         .filter(LowerCaser)
         .filter(tantivy::tokenizer::Stemmer::new(
             tantivy::tokenizer::Language::English,
@@ -70,23 +73,50 @@ fn register_stemmed_tokenizer(index: &Index) {
 impl Bm25Index {
     /// Whether `index_dir` contains a Tantivy index whose segment readers open cleanly.
     pub(crate) fn is_valid_dir(index_dir: &Path) -> bool {
-        index_dir.join("meta.json").is_file() && Self::open(index_dir).is_ok()
+        Self::open_existing(index_dir).is_ok()
+    }
+
+    /// Open an existing BM25 index without creating directories or fabricating an empty index.
+    ///
+    /// Resolves field handles dynamically from the opened index's persisted schema so
+    /// schema evolution cannot silently address wrong field ids.
+    pub fn open_existing(index_dir: &Path) -> Result<Self> {
+        if !index_dir.join("meta.json").is_file() {
+            anyhow::bail!(
+                "no BM25 index found at: {}\nRun `vera index <path>` first to create an index.",
+                index_dir.display()
+            );
+        }
+        let index = Index::open_in_dir(index_dir)
+            .with_context(|| format!("failed to open BM25 index: {}", index_dir.display()))?;
+        let schema = resolve_schema(index.schema())?;
+        register_stemmed_tokenizer(&index);
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .context("failed to create BM25 reader")?;
+        Ok(Self {
+            index,
+            schema,
+            reader,
+        })
     }
 
     /// Open (or create) a BM25 index at the given directory path.
     pub fn open(index_dir: &Path) -> Result<Self> {
-        let schema = build_schema();
-
-        let index = if index_dir.exists() && index_dir.join("meta.json").exists() {
+        let index = if index_dir.exists() && index_dir.join("meta.json").is_file() {
             Index::open_in_dir(index_dir)
                 .with_context(|| format!("failed to open BM25 index: {}", index_dir.display()))?
         } else {
+            let schema = build_schema();
             std::fs::create_dir_all(index_dir)
                 .with_context(|| format!("failed to create BM25 dir: {}", index_dir.display()))?;
-            Index::create_in_dir(index_dir, schema.schema.clone())
+            Index::create_in_dir(index_dir, schema.schema)
                 .with_context(|| format!("failed to create BM25 index: {}", index_dir.display()))?
         };
 
+        let schema = resolve_schema(index.schema())?;
         register_stemmed_tokenizer(&index);
         let reader = index
             .reader_builder()
@@ -125,15 +155,35 @@ impl Bm25Index {
     /// writer's lock can outlive that writer for a moment. Vera's index lock
     /// already keeps other processes out, so a short retry hides nothing.
     fn writer(&self) -> tantivy::Result<IndexWriter> {
+        self.writer_with_budget(None, WRITER_HEAP_SIZE)
+    }
+
+    fn writer_with_budget(
+        &self,
+        num_threads: Option<usize>,
+        heap_size: usize,
+    ) -> tantivy::Result<IndexWriter> {
         let mut attempts = 0;
         loop {
-            match self.index.writer(WRITER_HEAP_SIZE) {
+            let result = match num_threads {
+                Some(threads) => self.index.writer_with_num_threads(threads, heap_size),
+                None => self.index.writer(heap_size),
+            };
+            match result {
                 Err(TantivyError::LockFailure(LockError::LockBusy, _)) if attempts < 50 => {
                     attempts += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 result => return result,
             }
+        }
+    }
+
+    fn writer_for_batch(&self, doc_count: usize) -> tantivy::Result<IndexWriter> {
+        if doc_count < SMALL_BATCH_THRESHOLD {
+            self.writer_with_budget(Some(1), SMALL_WRITER_HEAP_SIZE)
+        } else {
+            self.writer()
         }
     }
 
@@ -153,7 +203,7 @@ impl Bm25Index {
 
     fn replace_batch(&self, file_paths: &[&str], docs: &[Bm25Document<'_>]) -> Result<()> {
         let mut writer: IndexWriter = self
-            .writer()
+            .writer_for_batch(docs.len())
             .context("failed to create BM25 index writer")?;
 
         for file_path in file_paths {
@@ -207,25 +257,42 @@ impl Bm25Index {
         if file_paths.is_empty() && chunks.is_empty() {
             return Ok(());
         }
-        let lang_strings: Vec<String> = chunks.iter().map(|c| c.language.to_string()).collect();
-        let docs: Vec<Bm25Document<'_>> = chunks
-            .iter()
-            .zip(lang_strings.iter())
-            .map(|(c, lang)| Bm25Document {
-                chunk_id: &c.id,
-                file_path: &c.file_path,
-                content: &c.content,
-                symbol_name: c.symbol_name.as_deref(),
-                language: lang,
-            })
-            .collect();
-        self.replace_batch(file_paths, &docs)
+        let mut writer: IndexWriter = self
+            .writer_for_batch(chunks.len())
+            .context("failed to create BM25 index writer")?;
+
+        for file_path in file_paths {
+            writer.delete_term(tantivy::Term::from_field_text(
+                self.schema.file_path,
+                file_path,
+            ));
+        }
+        for chunk in chunks {
+            add_chunk(&writer, &self.schema, chunk)?;
+        }
+
+        writer.commit().context("failed to commit BM25 index")?;
+        writer
+            .wait_merging_threads()
+            .map_err(|e| anyhow::anyhow!("BM25 merge failed: {e}"))?;
+
+        Ok(())
     }
 
     /// Search the index with a text query.
     ///
     /// Searches across content and symbol_name fields.
     pub fn search(&self, query_text: &str, limit: usize) -> Result<Vec<Bm25SearchResult>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Sanitize query for tantivy: strip characters that the query parser
+        // interprets as operators (e.g. `:` as field separator, `(`, `)`, etc.).
+        let sanitized = sanitize_query(query_text);
+        if sanitized.is_empty() {
+            return Ok(Vec::new());
+        }
+
         self.reader
             .reload()
             .context("failed to reload BM25 reader")?;
@@ -251,12 +318,13 @@ impl Bm25Index {
         );
         query_parser.set_field_boost(self.schema.filename, if path_weighted { 8.0 } else { 2.0 });
 
-        // Sanitize query for tantivy: strip characters that the query parser
-        // interprets as operators (e.g. `:` as field separator, `(`, `)`, etc.).
-        let sanitized = sanitize_query(query_text);
-        let query = query_parser
-            .parse_query(&sanitized)
-            .with_context(|| format!("failed to parse BM25 query: {query_text}"))?;
+        let (query, errors) = query_parser.parse_query_lenient(&sanitized);
+        if !errors.is_empty() {
+            tracing::debug!(
+                ?errors,
+                "BM25 query parsed leniently; some terms were dropped"
+            );
+        }
 
         let top_docs = searcher
             .search(&query, &TopDocs::with_limit(limit).order_by_score())
@@ -291,7 +359,7 @@ impl Bm25Index {
     /// Delete all documents matching a chunk ID.
     pub fn delete_by_chunk_id(&self, chunk_id: &str) -> Result<()> {
         let mut writer: IndexWriter = self
-            .writer()
+            .writer_with_budget(Some(1), SMALL_WRITER_HEAP_SIZE)
             .context("failed to create BM25 writer for delete")?;
 
         let term = tantivy::Term::from_field_text(self.schema.chunk_id, chunk_id);
@@ -307,10 +375,10 @@ impl Bm25Index {
     /// Delete all documents for every given file path, using one writer.
     ///
     /// The per-call cost here is the writer lifecycle, not the deletion:
-    /// allocating a `WRITER_HEAP_SIZE` writer, committing a segment and
-    /// joining the merge threads costs on the order of tens of milliseconds
-    /// regardless of how many terms are deleted. Callers removing many files
-    /// must therefore batch, or they pay that fixed cost per file.
+    /// allocating a writer, committing a segment and joining the merge threads
+    /// costs on the order of tens of milliseconds regardless of how many terms
+    /// are deleted. Callers removing many files must therefore batch, or they
+    /// pay that fixed cost per file.
     pub fn delete_by_files(&self, file_paths: &[&str]) -> Result<()> {
         if file_paths.is_empty() {
             return Ok(());
@@ -322,7 +390,7 @@ impl Bm25Index {
     /// Clear the entire index (drop and recreate).
     pub fn clear(&self) -> Result<()> {
         let mut writer: IndexWriter = self
-            .writer()
+            .writer_with_budget(Some(1), SMALL_WRITER_HEAP_SIZE)
             .context("failed to create BM25 writer for clear")?;
         writer
             .delete_all_documents()
@@ -355,9 +423,10 @@ impl Bm25BulkWriter {
     /// Buffer one window of chunks. Nothing is committed here; segments flush
     /// to disk automatically as the writer heap fills.
     pub fn insert_chunks(&self, chunks: &[crate::types::Chunk]) -> Result<()> {
-        for_each_chunk_document(chunks, |doc_data| {
-            add_document(&self.writer, &self.schema, doc_data)
-        })
+        for chunk in chunks {
+            add_chunk(&self.writer, &self.schema, chunk)?;
+        }
+        Ok(())
     }
 
     /// Commit the index once and wait for the final merge to finish.
@@ -371,22 +440,40 @@ impl Bm25BulkWriter {
     }
 }
 
-/// Borrow each chunk as a BM25 document for the duration of `f`, avoiding a
-/// materialized document vector for callers that stream into a writer.
-fn for_each_chunk_document(
-    chunks: &[crate::types::Chunk],
-    mut f: impl FnMut(&Bm25Document<'_>) -> Result<()>,
-) -> Result<()> {
-    let lang_strings: Vec<String> = chunks.iter().map(|c| c.language.to_string()).collect();
-    for (chunk, language) in chunks.iter().zip(lang_strings.iter()) {
-        f(&Bm25Document {
-            chunk_id: &chunk.id,
-            file_path: &chunk.file_path,
-            content: &chunk.content,
-            symbol_name: chunk.symbol_name.as_deref(),
-            language,
-        })?;
+fn symbol_name_with_parts(symbol_name: &str) -> String {
+    if symbol_name.is_empty() {
+        return String::new();
     }
+    let parts = chunk_text::split_identifier(symbol_name);
+    if parts.len() <= 1 {
+        return symbol_name.to_string();
+    }
+    let mut out = String::with_capacity(symbol_name.len() * 2 + parts.len());
+    out.push_str(symbol_name);
+    for part in parts {
+        out.push(' ');
+        out.push_str(&part);
+    }
+    out
+}
+
+fn add_chunk(writer: &IndexWriter, schema: &Bm25Schema, chunk: &crate::types::Chunk) -> Result<()> {
+    let sym_name = chunk
+        .symbol_name
+        .as_deref()
+        .map(symbol_name_with_parts)
+        .unwrap_or_default();
+    let searchable_text = chunk_text::build_bm25_text(chunk);
+    writer
+        .add_document(doc!(
+            schema.chunk_id => chunk.id.as_str(),
+            schema.file_path => chunk.file_path.as_str(),
+            schema.filename => chunk_text::file_name(&chunk.file_path),
+            schema.path_tokens => chunk_text::normalize_path_tokens(&chunk.file_path),
+            schema.content => searchable_text,
+            schema.symbol_name => sym_name,
+        ))
+        .context("failed to add document to BM25 index")?;
     Ok(())
 }
 
@@ -395,7 +482,6 @@ fn add_document(
     schema: &Bm25Schema,
     doc_data: &Bm25Document<'_>,
 ) -> Result<()> {
-    let sym_name = doc_data.symbol_name.unwrap_or("");
     let chunk = crate::types::Chunk {
         id: doc_data.chunk_id.to_string(),
         file_path: doc_data.file_path.to_string(),
@@ -410,40 +496,48 @@ fn add_document(
         symbol_name: doc_data.symbol_name.map(ToString::to_string),
         part_index: None,
     };
-    let searchable_text = chunk_text::build_bm25_text(&chunk);
-    writer
-        .add_document(doc!(
-            schema.chunk_id => doc_data.chunk_id.to_string(),
-            schema.file_path => doc_data.file_path.to_string(),
-            schema.filename => chunk_text::file_name(doc_data.file_path).to_string(),
-            schema.path_tokens => chunk_text::normalize_path_tokens(doc_data.file_path),
-            schema.content => searchable_text,
-            schema.symbol_name => sym_name.to_string(),
-            schema.language => doc_data.language.to_string(),
-        ))
-        .context("failed to add document to BM25 index")?;
-    Ok(())
+    add_chunk(writer, schema, &chunk)
+}
+
+fn resolve_schema(schema: Schema) -> Result<Bm25Schema> {
+    let get = |name: &str| {
+        schema.get_field(name).map_err(|_| {
+            anyhow::anyhow!(
+                "BM25 index schema is missing required field `{name}`\nRun `vera index <path>` to rebuild the index."
+            )
+        })
+    };
+    Ok(Bm25Schema {
+        chunk_id: get("chunk_id")?,
+        file_path: get("file_path")?,
+        filename: get("filename")?,
+        path_tokens: get("path_tokens")?,
+        content: get("content")?,
+        symbol_name: get("symbol_name")?,
+        schema,
+    })
 }
 
 /// Build the Tantivy schema for BM25 indexing.
 fn build_schema() -> Bm25Schema {
     let mut builder = Schema::builder();
 
-    // Stemmed text: indexed with English stemmer so "dependency" matches "dependencies".
+    // Stemmed text: indexed with English stemmer and positions so multi-token
+    // identifiers and dotted filenames (`format_output`, `turbo.json`) resolve
+    // via Tantivy's QueryParser phrase matching.
     let stemmed_indexing = TextFieldIndexing::default()
         .set_tokenizer(STEMMED_TOKENIZER)
         .set_index_option(IndexRecordOption::WithFreqsAndPositions);
-    let stemmed = TextOptions::default().set_indexing_options(stemmed_indexing.clone());
-    let stemmed_stored = stemmed.clone() | STORED;
+    let stemmed = TextOptions::default().set_indexing_options(stemmed_indexing);
 
-    // chunk_id and file_path use STRING (exact match, no tokenization) for deletion.
+    // Only `chunk_id` is stored; full chunk payloads live in metadata.db.
+    // `file_path` uses STRING (exact match, no tokenization) for file-scoped deletion.
     let chunk_id = builder.add_text_field("chunk_id", STRING | STORED);
-    let file_path = builder.add_text_field("file_path", STRING | STORED);
-    let filename = builder.add_text_field("filename", stemmed_stored.clone());
+    let file_path = builder.add_text_field("file_path", STRING);
+    let filename = builder.add_text_field("filename", stemmed.clone());
     let path_tokens = builder.add_text_field("path_tokens", stemmed.clone());
-    let content = builder.add_text_field("content", stemmed_stored.clone());
-    let symbol_name = builder.add_text_field("symbol_name", stemmed_stored);
-    let language = builder.add_text_field("language", stemmed);
+    let content = builder.add_text_field("content", stemmed.clone());
+    let symbol_name = builder.add_text_field("symbol_name", stemmed);
     let schema = builder.build();
 
     Bm25Schema {
@@ -454,7 +548,6 @@ fn build_schema() -> Bm25Schema {
         path_tokens,
         content,
         symbol_name,
-        language,
     }
 }
 
@@ -462,7 +555,8 @@ fn sanitize_query(query_text: &str) -> String {
     let sanitized = query_text
         .chars()
         .map(|c| match c {
-            ':' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '~' | '!' | '\'' | '"' | '`' => ' ',
+            ':' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '~' | '!' | '\'' | '"' | '`' | '\\'
+            | '*' | '?' => ' ',
             _ => c,
         })
         .collect::<String>();
@@ -470,11 +564,10 @@ fn sanitize_query(query_text: &str) -> String {
     sanitized
         .split_whitespace()
         .map(|token| {
-            // Tantivy treats a leading `-`/`+` as must-not/must and `*`/`?`
-            // as wildcards. Strip them only at token edges so hyphenated
-            // identifiers like `e-mail` survive as single terms.
+            // Tantivy treats a leading `-`/`+` as must-not/must. Strip them
+            // only at token edges so hyphenated identifiers like `e-mail`
+            // survive as single terms.
             let token = token.trim_start_matches(['-', '+']);
-            let token = token.trim_end_matches(['*', '?']);
             match token {
                 "AND" => "and",
                 "OR" => "or",
@@ -961,5 +1054,44 @@ mod tests {
         assert_eq!(ids("-null"), ids("null"));
         assert_eq!(ids("+null"), ids("null"));
         assert_eq!(ids("* null?"), ids("null"));
+        assert_eq!(ids("foo\\bar"), ids("foo bar"));
+        assert_eq!(ids("a*b?c"), ids("a b c"));
+        assert!(index.search("null", 0).unwrap().is_empty());
+        assert!(index.search("   ::()\\*?  ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_existing_refuses_missing_index_without_creating_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("bm25");
+        assert!(Bm25Index::open_existing(&missing).is_err());
+        assert!(!missing.exists(), "open_existing must not create bm25 dir");
+    }
+
+    #[test]
+    fn symbol_name_indexes_camel_case_parts_and_long_identifiers() {
+        let index = Bm25Index::open_in_memory().unwrap();
+        let long_sym = "superlongidentifiernamethatexceedsfortycharacterseasily";
+        index
+            .insert_chunks(&[crate::types::Chunk {
+                id: "src/svc.rs:0".to_string(),
+                file_path: "src/svc.rs".to_string(),
+                line_start: 1,
+                line_end: 3,
+                content: format!("pub fn {long_sym}() {{}}"),
+                language: crate::types::Language::Rust,
+                symbol_type: Some(crate::types::SymbolType::Function),
+                symbol_name: Some("handlePaymentWebhook".to_string()),
+                part_index: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            index.search("webhook", 5).unwrap()[0].chunk_id,
+            "src/svc.rs:0"
+        );
+        assert_eq!(
+            index.search(long_sym, 5).unwrap()[0].chunk_id,
+            "src/svc.rs:0"
+        );
     }
 }

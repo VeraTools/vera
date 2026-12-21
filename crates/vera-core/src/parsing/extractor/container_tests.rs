@@ -191,6 +191,38 @@ namespace App {
     assert_nested(namespace, class);
     assert_nested(class, require(&braced, "Render", SymbolType::Method));
 
+    // Nested namespaces + struct_declaration must not drop methods to the depth cap.
+    let nested = extracted(
+        r#"
+namespace Outer {
+    namespace Inner {
+        struct Point {
+            public int Norm() { return 1; }
+        }
+        class Widget {
+            public int Render() { return 2; }
+        }
+    }
+}
+"#,
+        Language::CSharp,
+    );
+    let point = require(&nested, "Point", SymbolType::Struct);
+    assert_nested(point, require(&nested, "Norm", SymbolType::Method));
+    let widget = require(&nested, "Widget", SymbolType::Class);
+    assert_nested(widget, require(&nested, "Render", SymbolType::Method));
+
+    let ts = extracted(
+        r#"
+class Service {
+    fetch(): number { return 1; }
+}
+"#,
+        Language::TypeScript,
+    );
+    let service = require(&ts, "Service", SymbolType::Class);
+    assert_nested(service, require(&ts, "fetch", SymbolType::Method));
+
     // The file-scoped spelling parses as a header ending at its semicolon, not
     // as a node spanning the file, so its members are siblings rather than
     // children. Recursing into it finds nothing; it is listed alongside the

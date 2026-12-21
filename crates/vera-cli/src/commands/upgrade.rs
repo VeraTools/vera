@@ -74,12 +74,20 @@ pub fn run(apply: bool, json_output: bool) -> Result<()> {
         &report.current_version,
         current_executable.as_deref(),
     );
+    if baseline_version.is_none() {
+        let message = "refusing to apply upgrade because install provenance is missing or does not identify the running binary";
+        if !json_output {
+            eprintln!("Warning: {message}.");
+        }
+        print_report(&report, json_output)?;
+        bail!(message);
+    }
 
     let latest = report
         .latest_version
         .as_deref()
         .expect("an available update has a latest version");
-    update_check::apply_update(method, latest)?;
+    update_check::apply_update_with_output(method, latest, json_output)?;
 
     // The installer command exiting 0 does not mean the new version landed. A
     // package registry can lag behind a GitHub release, in which case the
@@ -143,7 +151,7 @@ fn same_version(left: &str, right: &str) -> bool {
 fn version_order(baseline: &str, installed: &str) -> Option<Ordering> {
     let baseline = Version::parse(normalize_version(baseline)).ok()?;
     let installed = Version::parse(normalize_version(installed)).ok()?;
-    Some(installed.cmp(&baseline))
+    Some(installed.cmp_precedence(&baseline))
 }
 
 /// Describe why an applied upgrade did not take effect, or `None` when it did.
@@ -226,7 +234,17 @@ fn verification_outcome(
         Some(Ordering::Less) => VerificationOutcome::Mismatch(applied_version_downgrade(
             method, baseline, latest, installed,
         )),
-        Some(Ordering::Equal | Ordering::Greater) => VerificationOutcome::Confirmed,
+        // Semver ignores `+build` metadata when comparing precedence, so
+        // `1.0.0` vs `1.0.0+build` compares `Equal` and is NOT a newer release.
+        Some(Ordering::Equal) => {
+            let target = latest.unwrap_or("new version");
+            VerificationOutcome::Mismatch(format!(
+                "upgrade did not advance version precedence: baseline {baseline} and installed {installed} have equal semver precedence.\n\
+                 Hint: retry later, or install the {target} binary from \
+                 https://github.com/VeraTools/Vera/releases"
+            ))
+        }
+        Some(Ordering::Greater) => VerificationOutcome::Confirmed,
         None => VerificationOutcome::Unknown,
     }
 }
@@ -489,5 +507,13 @@ mod tests {
             verification_outcome("bun", None, Some("1.0.0"), Some("1.0.0")),
             VerificationOutcome::Unknown
         );
+    }
+
+    #[test]
+    fn rejects_equal_semver_precedence_build_metadata_change() {
+        assert!(matches!(
+            verification_outcome("bun", Some("1.0.0"), Some("1.1.0"), Some("1.0.0+build.2")),
+            VerificationOutcome::Mismatch(_)
+        ));
     }
 }

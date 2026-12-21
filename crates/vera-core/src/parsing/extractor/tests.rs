@@ -1247,10 +1247,57 @@ fn objectivec_extracts_classes_and_methods() {
         symbols.iter().any(|s| s.symbol_type == SymbolType::Class),
         "ObjC should extract class interface/implementation"
     );
-    // Methods are extracted inside class body
-    assert!(
-        symbols.iter().any(|s| s.symbol_type == SymbolType::Method),
-        "ObjC should extract methods"
+    // Methods are extracted inside class body without duplicating the whole
+    // `implementation_definition` wrapper as a Method.
+    let methods: Vec<_> = symbols
+        .iter()
+        .filter(|s| s.symbol_type == SymbolType::Method)
+        .collect();
+    assert_eq!(
+        methods.len(),
+        2,
+        "ObjC should extract exactly the interface declaration and implementation definition methods: {methods:?}"
+    );
+}
+
+#[test]
+fn go_type_aliases_with_struct_or_interface_in_name_stay_type_aliases() {
+    let source = r#"
+package main
+
+type ConstructID int
+type UserInterface string
+type RealStruct struct { X int }
+type RealInterface interface { Run() }
+"#;
+    let symbols = parse_and_extract(source, Language::Go);
+    let kind_of = |name: &str| {
+        symbols
+            .iter()
+            .find(|s| s.name.as_deref() == Some(name))
+            .map(|s| s.symbol_type)
+    };
+    assert_eq!(kind_of("ConstructID"), Some(SymbolType::TypeAlias));
+    assert_eq!(kind_of("UserInterface"), Some(SymbolType::TypeAlias));
+    assert_eq!(kind_of("RealStruct"), Some(SymbolType::Struct));
+    assert_eq!(kind_of("RealInterface"), Some(SymbolType::Interface));
+}
+
+#[test]
+fn rust_extracts_unsafe_and_multiline_impl_names() {
+    let source = r#"
+unsafe impl<T>
+    Send for Boxed<T>
+where
+    T: Send,
+{
+    fn check(&self) {}
+}
+"#;
+    let symbols = parse_and_extract(source, Language::Rust);
+    assert_eq!(
+        symbols[0].name.as_deref(),
+        Some("unsafe impl<T> Send for Boxed<T>")
     );
 }
 

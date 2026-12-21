@@ -11,12 +11,13 @@ Most users should start with one of the first two rows below:
 | **Offline, zero API cost, any machine** | Blink Code on CPU (default) | `vera setup --blink-code` | ~17 MB one-time download, full local privacy, no GPU or ONNX Runtime needed. |
 | **Highest retrieval quality and agent context savings** | API mode (`qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b`) | `vera setup --api` | Highest measured nDCG@10 (`0.8647` vs `0.8538` on the 320-task slice) and `-48%` prompt tokens in the Flask agent benchmark. Requires network access, provider billing, and sending chunk text and queries to configured endpoints. |
 | **Local neural embeddings on a GPU** | Jina ONNX on GPU | `vera setup --onnx-jina-cuda` (or ROCm, CoreML, DirectML, OpenVINO) | Runs Jina v5 nano, CodeRankEmbed, or custom ONNX models locally on supported accelerators. |
+| **No model / huge dependency trees** | Keyword-only | `vera index . --full-text-only` | BM25, regex, references, and structural search with zero embedding model or downloads. |
 
-Blink Code ([`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8)) is MinishLab's int8 static code embedding model and the default local backend. `vera setup --yes`, `vera backend --yes`, the setup wizard, and the CPU fallback when no usable GPU is detected all select it; `--blink-code` (accepted by `vera setup`, `vera backend`, `vera repair`, `vera index`, `vera search`, and `vera update`) or `VERA_BACKEND=blink-code-cpu` selects it explicitly. It runs directly on any supported CPU with the Model2Vec runtime, uses a ~17 MB one-time download pinned to revision `fab6ed20c9564d7c2b285cabcb977b21544bcd2c` with SHA-256-verified assets, stores 256-dim vectors, and works offline once cached.
+Blink Code ([`minishlab/blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8)) is the default local CPU backend (Model2Vec runtime, 256-dim int8 static embeddings, SHA-256-verified assets; pinned revision in [Manual install](manual-install.md)). Select it explicitly with `--blink-code` or `VERA_BACKEND=blink-code-cpu`.
 
-Potion Code ([`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2)) is the previous default and the model behind the published local measurements. Saved Potion Code configs keep working, and `--potion-code` or `VERA_BACKEND=potion-code-cpu` selects it explicitly. Blink and Potion vectors are not interchangeable, so switching between them requires `vera index --replace .`.
+Potion Code ([`minishlab/potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2)) is the previous default (`--potion-code` or `VERA_BACKEND=potion-code-cpu`). Saved Potion Code configs keep working; switching between Blink and Potion requires `vera index --replace .`.
 
-API mode accepts any OpenAI-compatible `/embeddings` endpoint plus optional generic or Voyage-style `/rerank` endpoints. The built-in Qwen preset configures `qwen/qwen3-embedding-8b` and `qwen/qwen3-reranker-8b` through OpenRouter with a single API key, or you can point the embedding and reranker URLs at separate providers (for example, OpenRouter for embeddings and SiliconFlow for lower-cost reranking, or a local [llama.cpp](llama-cpp-setup.md) server). On the 320-task Semble subset, the Qwen pair scored `0.8647` nDCG@10 against `0.8538` for local Potion Code, lifting Recall@1 by three percentage points, and in the 4-arm Flask agent evaluation it cut total prompt tokens by 48% (see [benchmarks](benchmarks.md#evaluations-at-a-glance)).
+API mode accepts any OpenAI-compatible `/embeddings` endpoint plus optional generic or Voyage-style `/rerank` endpoints. You can mix providers (for example, OpenRouter for embeddings and SiliconFlow for reranking, or a local [llama.cpp](llama-cpp-setup.md) server). See [benchmarks](benchmarks.md#evaluations-at-a-glance) for the Qwen vs local measurements.
 
 Local backends download their assets into Vera's data directory (see [Installation](installation.md)). Jina ONNX backends also download the matching ONNX Runtime library into `lib/`, and some GPU providers need drivers or Python packages; see [Troubleshooting](troubleshooting.md#onnx-runtime-or-gpu-backend-fails).
 
@@ -59,7 +60,7 @@ A reranker rescores the top candidates after retrieval. It is off by default for
 vera config set retrieval.reranking_enabled true
 ```
 
-With reranking on, Vera uses the API reranker if one is configured. Otherwise local backends download and run [`jinaai/jina-reranker-v2-base-multilingual`](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) through ONNX Runtime (on CPU for Potion Code).
+With reranking on, Vera uses the API reranker if one is configured. Otherwise local backends download and run [`jinaai/jina-reranker-v2-base-multilingual`](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) through ONNX Runtime (on CPU for Blink Code and Potion Code).
 
 In local mode you can leave it off. In the 2026-08-23 screening, no tested local cross-encoder beat the default ranking without a reranker (nDCG@10, 320-task subset / independent set):
 
@@ -105,7 +106,11 @@ Check pricing, quotas, and data retention policies with your chosen provider. Be
 
 For a reranker, setup also asks for the wire protocol (`auto`, `generic`, or `voyage`), an optional endpoint path, and an optional task instruction. The Qwen preset sets the `generic` protocol for you and skips these questions. Switching to Qwen clears endpoint and task overrides left over from another provider.
 
-When you configure a reranker, setup turns reranking on; setup without a reranker turns it off. Switching to a local backend later drops the saved API reranker. If one was saved, reranking turns off with it, unless your shell sets all three `RERANKER_MODEL_*` variables; then reranking stays on and uses that reranker. If you turned reranking on for a local backend and no API reranker was saved, it stays on.
+Reranking persistence rules:
+
+- Configuring an API reranker turns reranking on; API setup without a reranker turns it off.
+- Switching to a local backend drops the saved API reranker and turns reranking off unless all three `RERANKER_MODEL_*` environment variables are set (in which case reranking stays on using that reranker).
+- If you enabled reranking for a local backend with no saved API reranker, it stays on.
 
 ### Non-interactive setup
 
@@ -155,7 +160,7 @@ Some models expect a prefix on queries or documents. In API mode, Vera picks a p
 
 ## Custom local embedding models
 
-The Jina ONNX backend can load another ONNX embedding model. These flags do not affect Potion Code or API mode.
+The Jina ONNX backend can load another ONNX embedding model. These flags do not affect Blink Code, Potion Code, or API mode.
 
 From a Hugging Face repository (a full `https://huggingface.co/...` URL also works):
 

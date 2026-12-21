@@ -44,11 +44,11 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | Name | Default | What it does |
 |---|---|---|
 | `VERA_BACKEND` | saved backend, then API | Selects `potion-code-cpu`, `blink-code-cpu`, `api`, or `onnx-jina-<provider>`; explicit CLI backend flags take precedence. |
-| `VERA_LOCAL` | unset | Legacy `1` or `true` selects ONNX CPU when no explicit or saved backend applies. |
+| `VERA_LOCAL` | unset | Legacy `1` or `true` selects ONNX CPU when neither an explicit CLI flag nor `VERA_BACKEND` is set (takes precedence over a saved backend in `config.json`). |
 | `VERA_HOME` | platform default | Overrides Vera's data directory. |
 | `EMBEDDING_MODEL_ID` | unset (required for API) | Selects the embedding model. |
 | `EMBEDDING_MODEL_BASE_URL` | unset (required for API) | Sets the embedding API base URL. |
-| `EMBEDDING_MODEL_API_KEY` | unset (required for API) | Credentials for the embedding API. |
+| `EMBEDDING_MODEL_API_KEY` | unset (required for API) | Credentials for the embedding API. Saved keys are bound to their endpoint origin and are not reused when `EMBEDDING_MODEL_BASE_URL` targets a different origin. |
 | `EMBEDDING_QUERY_PREFIX` | unset | Prefixes embedding queries. |
 | `EMBEDDING_DOCUMENT_PREFIX` | unset | Prefixes embedded documents. |
 | `VERA_EMBEDDING_QUERY_PREFIX` | unset | Vera-specific query-prefix override. |
@@ -56,14 +56,14 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | `VERA_EMBEDDING_MODEL_ALIASES` | unset | Defines semicolon-separated, comma-separated embedding alias groups. |
 | `RERANKER_MODEL_ID` | unset | Selects the reranker model. |
 | `RERANKER_MODEL_BASE_URL` | unset | Sets the reranker API base URL. |
-| `RERANKER_MODEL_API_KEY` | unset | Credentials for the reranker API. |
+| `RERANKER_MODEL_API_KEY` | unset | Credentials for the reranker API. Saved keys are bound to their endpoint origin and are not reused when `RERANKER_MODEL_BASE_URL` targets a different origin. |
 | `VERA_COMPLETION_MODEL_ID` | unset | Selects the completion model used by completion features. |
 | `VERA_COMPLETION_BASE_URL` | unset | Sets the completion API base URL. |
 | `VERA_COMPLETION_API_KEY` | `none` | Credentials for the completion API. |
 | `VERA_COMPLETION_MAX_TOKENS` | 16384 | Limits completion output tokens. |
 | `VERA_COMPLETION_MAX_ALTERNATIVES` | 2 | Limits completion alternatives. |
 | `VERA_COMPLETION_TIMEOUT_SECS` | 120 | Sets the completion request timeout. |
-| `VERA_SERVE_KEY` | unset | Authenticates requests to `vera serve`. |
+| `VERA_SERVE_KEY` | unset | Authenticates requests to `vera serve`. An empty value fails at startup; omit it to run without auth. |
 
 ## Retrieval/ranking
 
@@ -91,7 +91,7 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | `retrieval.ranking_filename_stem_skip_symbol_queries` | `false` | Skips filename-stem boosting for symbol queries. |
 | `retrieval.ranking_definition_boost` | `true` | Boosts matching definitions. |
 | `retrieval.ranking_recall_pool_expansion` | `true` | Expands the recall pool before final ranking. |
-| `retrieval.vector_filter_during_scan` | `true` | Applies eligible path and language filters during vector scanning. |
+| `retrieval.vector_filter_during_scan` | `true` | Applies eligible path, language, `scope`, and `include_generated` filters during vector scanning. |
 
 ### Environment variables
 
@@ -109,7 +109,6 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | `VERA_RANKING_DEFINITION_BOOST` | `true` | Enables definition-content boosting. |
 | `VERA_RANKING_RECALL_POOL_EXPANSION` | `true` | Enables recall-pool expansion. |
 | `VERA_VECTOR_FILTER_DURING_SCAN` | `true` | Enables filtering during flat vector scans. |
-| `VERA_VECTOR_SCAN` | flat | Selects the flat SIMD scan or `vec0` fallback. |
 
 ## Indexing
 
@@ -135,11 +134,19 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 
 | Name | Default | What it does |
 |---|---:|---|
+| `VERA_MCP_ALLOWED_ROOTS` | workspace only | `PATH`-separated list of directories (or `*`) permitted for `repo`, `repos`, and legacy `path` arguments in `vera mcp`. |
+| `VERA_MCP_IDLE_TIMEOUT_SECS` | 900 | Idle eviction timeout in seconds for cached local inference sessions in `vera mcp`; `0` disables eviction. |
+| `ORT_DYLIB_PATH` | auto-downloaded | Path to a preinstalled ONNX Runtime shared library for Jina ONNX or local reranker backends. |
 | `VERA_LOG` | warn | Sets the logging filter. |
 | `VERA_STALE_WARNING_ALWAYS` | unset | Prints the stale-index warning on every run. Otherwise an identical warning is shown at most once per 10 minutes per index; a changed file count warns right away. |
 | `VERA_NO_UPDATE_CHECK` | unset | Disables the daily GitHub update check when set to `1`. |
 | `VERA_USER_BIN_DIR` | platform default | Selects the user binary directory used by installers. |
 | `VERA_USER_HOME` | platform default | Overrides the user home used by the CLI. |
+
+### Local model overrides
+
+| Name | Default | What it does |
+|---|---:|---|
 | `VERA_LOCAL_EMBEDDING_DIM` | model default | Sets local embedding dimensionality. |
 | `VERA_LOCAL_EMBEDDING_DIR` | data directory | Sets the local embedding asset directory. |
 | `VERA_LOCAL_EMBEDDING_MAX_LENGTH` | model default | Sets the local model input length. |

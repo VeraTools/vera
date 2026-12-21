@@ -16,6 +16,12 @@ pub struct EmbeddingsRequest {
     /// Texts to embed — accepts both a bare string and an array of strings.
     #[serde(deserialize_with = "string_or_seq")]
     pub input: Vec<String>,
+    /// Optional encoding format (only `"float"` is supported).
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+    /// Optional target output dimensionality (Matryoshka truncation + L2 renorm).
+    #[serde(default)]
+    pub dimensions: Option<usize>,
 }
 
 fn string_or_seq<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>

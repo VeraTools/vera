@@ -663,6 +663,14 @@ mod protocol_wire_tests {
         cfg
     }
 
+    struct ServerGuard(tokio::task::JoinHandle<()>);
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     #[tokio::test]
     async fn single_response_indices_must_refer_to_submitted_documents() {
         for batch_size in [0, 2] {
@@ -752,7 +760,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(serde_json::Value::Null));
         let cap = Arc::clone(&captured);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap.lock().unwrap() = body;
@@ -768,7 +776,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         let base = format!("http://{addr}");
         let retrieval =
             make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
@@ -813,7 +821,7 @@ mod protocol_wire_tests {
         let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
         let cap2 = Arc::clone(&captured);
-        tokio::spawn(async move {
+        let _server2 = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener2.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap2.lock().unwrap() = body;
@@ -829,7 +837,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         let cfg2 = RerankerConfig::new(format!("http://{addr2}"), "m".to_string(), "k".to_string());
         let mut retrieval2 = retrieval.clone();
         retrieval2.reranker_protocol = Some(RerankerProtocol::Voyage);
@@ -898,7 +906,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(serde_json::Value::Null));
         let cap = Arc::clone(&captured);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap.lock().unwrap() = body;
@@ -914,7 +922,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         let retrieval = make_retrieval_with(
             Some(RerankerProtocol::Voyage),
             None,
@@ -944,7 +952,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let captured_path = Arc::new(Mutex::new(String::new()));
         let cap = Arc::clone(&captured_path);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (first, _body) = read_http_request(&mut stream).await;
             *cap.lock().unwrap() = first.clone();
@@ -960,7 +968,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         let retrieval = make_retrieval_with(
             None,
             Some("/v1/reranking"),
@@ -1007,7 +1015,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(serde_json::Value::Null));
         let cap = Arc::clone(&captured);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap.lock().unwrap() = body;
@@ -1023,7 +1031,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         // Generic default should send return_documents false
         let retrieval = make_retrieval_with(
             None,
@@ -1048,7 +1056,7 @@ mod protocol_wire_tests {
         let addr2 = listener2.local_addr().unwrap();
         let cap2 = Arc::new(Mutex::new(serde_json::Value::Null));
         let cap2c = Arc::clone(&cap2);
-        tokio::spawn(async move {
+        let _server2 = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener2.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap2c.lock().unwrap() = body;
@@ -1064,7 +1072,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         let retrieval2 = make_retrieval_with(
             None,
             None,
@@ -1091,7 +1099,7 @@ mod protocol_wire_tests {
     async fn document_echo_tolerated() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = read_http_request(&mut stream).await;
             // Response echoes document field
@@ -1108,7 +1116,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         let retrieval =
             make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
         let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string());
@@ -1125,7 +1133,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(serde_json::Value::Null));
         let cap = Arc::clone(&captured);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap.lock().unwrap() = body;
@@ -1141,7 +1149,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         let retrieval =
             make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
         let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string());
@@ -1160,7 +1168,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(serde_json::Value::Null));
         let cap = Arc::clone(&captured);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap.lock().unwrap() = body;
@@ -1176,7 +1184,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         // Voyage does not support instruction by default
         let retrieval = make_retrieval_with(
             Some(RerankerProtocol::Voyage),
@@ -1206,7 +1214,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(serde_json::Value::Null));
         let cap = Arc::clone(&captured);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap.lock().unwrap() = body;
@@ -1222,7 +1230,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         let retrieval = make_retrieval_with(
             Some(RerankerProtocol::Generic),
             None,
@@ -1256,7 +1264,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(serde_json::Value::Null));
         let cap = Arc::clone(&captured);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             *cap.lock().unwrap() = body;
@@ -1272,7 +1280,7 @@ mod protocol_wire_tests {
                 )
                 .await
                 .unwrap();
-        });
+        }));
         // Voyage normally omits, but explicit field forces serialization
         let retrieval = make_retrieval_with(
             Some(RerankerProtocol::Voyage),
@@ -1351,7 +1359,7 @@ mod protocol_wire_tests {
         let cnt = Arc::clone(&count);
         let max_docs = Arc::new(Mutex::new(Vec::new()));
         let md = Arc::clone(&max_docs);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let (_first, body) = read_http_request(&mut stream).await;
@@ -1380,7 +1388,7 @@ mod protocol_wire_tests {
                     .await
                     .unwrap();
             }
-        });
+        }));
         let retrieval = make_retrieval_with(
             None,
             None,
@@ -1407,7 +1415,7 @@ mod protocol_wire_tests {
         let addr2 = listener2.local_addr().unwrap();
         let count2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cnt2 = Arc::clone(&count2);
-        tokio::spawn(async move {
+        let _server2 = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener2.accept().await.unwrap();
             let (_first, body) = read_http_request(&mut stream).await;
             cnt2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1426,7 +1434,7 @@ mod protocol_wire_tests {
                     .await
                     .unwrap();
             // Send minimal response for rest if any
-        });
+        }));
         let retrieval2 = make_retrieval_with(
             None,
             None,
@@ -1456,7 +1464,7 @@ mod protocol_wire_tests {
         // Verify global indices are correct after remapping and final ordering is by global score.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             // Batch 0: docs 0,1 -> return local 1 with score 0.9, local 0 with 0.5
             // Batch 1: docs 2,3 -> local 0 score 0.8, local1 score 0.6
             // Batch 2: docs 4 -> local0 score 1.0 (global 4)
@@ -1480,7 +1488,7 @@ mod protocol_wire_tests {
                     .await
                     .unwrap();
             }
-        });
+        }));
         let retrieval = make_retrieval_with(
             None,
             None,
@@ -1509,7 +1517,7 @@ mod protocol_wire_tests {
     async fn duplicate_and_out_of_range_ignored() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = read_http_request(&mut stream).await;
             // Duplicate index 0, out-of-range 10, valid 1
@@ -1525,7 +1533,7 @@ mod protocol_wire_tests {
                     )
                     .await
                     .unwrap();
-        });
+        }));
         let retrieval =
             make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
         let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string());
@@ -1561,7 +1569,7 @@ mod protocol_wire_tests {
         // Server returns only 2 of 5 candidates
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = read_http_request(&mut stream).await;
             let resp = r#"{"results":[{"index":1,"relevance_score":0.9},{"index":3,"relevance_score":0.8}]}"#;
@@ -1576,7 +1584,7 @@ mod protocol_wire_tests {
                     )
                     .await
                     .unwrap();
-        });
+        }));
         let retrieval =
             make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
         let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string());
@@ -1612,7 +1620,7 @@ mod protocol_wire_tests {
         // Score alias test: both relevance_score and score produce same ordering
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = read_http_request(&mut stream).await;
             let resp = r#"{"results":[{"index":0,"score":0.9},{"index":1,"score":0.5}]}"#;
@@ -1627,7 +1635,7 @@ mod protocol_wire_tests {
                     )
                     .await
                     .unwrap();
-        });
+        }));
         let retrieval =
             make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
         let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string());
@@ -1641,7 +1649,7 @@ mod protocol_wire_tests {
         // Malformed JSON should error without leaking key
         let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
-        tokio::spawn(async move {
+        let _server2 = ServerGuard(tokio::spawn(async move {
             let (mut stream, _) = listener2.accept().await.unwrap();
             let _ = read_http_request(&mut stream).await;
             let resp = r#"{"results":[{"index":0,"#; // truncated
@@ -1656,7 +1664,7 @@ mod protocol_wire_tests {
                     )
                     .await
                     .unwrap();
-        });
+        }));
         let cfg2 = RerankerConfig::new(
             format!("http://{addr2}"),
             "m".to_string(),
@@ -1683,7 +1691,7 @@ mod protocol_wire_tests {
             let addr = listener.local_addr().unwrap();
             let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let cnt = Arc::clone(&count);
-            tokio::spawn(async move {
+            let _server = ServerGuard(tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let _ = read_http_request(&mut stream).await;
                 cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1700,7 +1708,7 @@ mod protocol_wire_tests {
                     .await
                     .unwrap();
                 // For transient we would accept multiple connections; for permanent we only count 1
-            });
+            }));
             let retrieval =
                 make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
             let mut cfg =
@@ -1738,7 +1746,7 @@ mod protocol_wire_tests {
             let addr = listener.local_addr().unwrap();
             let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let cnt = Arc::clone(&count);
-            tokio::spawn(async move {
+            let _server = ServerGuard(tokio::spawn(async move {
                 for i in 0..2 {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let _ = read_http_request(&mut stream).await;
@@ -1773,7 +1781,7 @@ mod protocol_wire_tests {
                             .unwrap();
                     }
                 }
-            });
+            }));
             let retrieval =
                 make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
             let cfg =
@@ -1823,7 +1831,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cnt = Arc::clone(&count);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             for i in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let _ = read_http_request(&mut stream).await;
@@ -1850,7 +1858,7 @@ mod protocol_wire_tests {
                         .unwrap();
                 }
             }
-        });
+        }));
         let retrieval =
             make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
         let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
@@ -1872,7 +1880,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cnt = Arc::clone(&count);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             for i in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let _ = read_http_request(&mut stream).await;
@@ -1899,7 +1907,7 @@ mod protocol_wire_tests {
                         .unwrap();
                 }
             }
-        });
+        }));
         let retrieval = RetrievalConfig {
             reranker_rate_limit_wait_secs: Some(5),
             ..make_retrieval_with(None, None, None, None, None, None, None, None, None, None)
@@ -1927,7 +1935,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cnt = Arc::clone(&count);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             for i in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let _ = read_http_request(&mut stream).await;
@@ -1950,7 +1958,7 @@ mod protocol_wire_tests {
                         .unwrap();
                 }
             }
-        });
+        }));
         let retrieval =
             make_retrieval_with(None, None, None, None, None, None, None, None, None, None);
         let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
@@ -1973,7 +1981,7 @@ mod protocol_wire_tests {
         let addr = listener.local_addr().unwrap();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cnt = Arc::clone(&count);
-        tokio::spawn(async move {
+        let _server = ServerGuard(tokio::spawn(async move {
             for i in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 8192];
@@ -2032,7 +2040,7 @@ mod protocol_wire_tests {
                         .unwrap();
                 }
             }
-        });
+        }));
         let retrieval = RetrievalConfig {
             reranker_rate_limit_wait_secs: Some(2),
             ..make_retrieval_with(None, None, None, None, None, None, None, None, None, None)

@@ -201,10 +201,11 @@ pub fn run(
 
     if results.is_empty() && !json_output {
         for i in searched {
-            if cross_mode {
-                eprintln!("note: path filters for {}", roots[i].display());
-            }
-            print_path_glob_hint(&prepared[i].2, &prepared[i].1);
+            print_path_glob_hint(
+                &prepared[i].2,
+                &prepared[i].1,
+                cross_mode.then_some(roots[i].as_path()),
+            );
         }
     }
 
@@ -219,7 +220,11 @@ pub fn run(
 /// matches no files under strict glob semantics, silently. When the search
 /// came back empty and such a pattern would have acted as a directory filter,
 /// say so once on stderr so the empty result is explainable.
-fn print_path_glob_hint(filters: &SearchFilters, index_dir: &Path) {
+fn print_path_glob_hint(
+    filters: &SearchFilters,
+    index_dir: &Path,
+    cross_repo_header: Option<&Path>,
+) {
     if filters.path_glob.is_empty() {
         return;
     }
@@ -234,6 +239,9 @@ fn print_path_glob_hint(filters: &SearchFilters, index_dir: &Path) {
     let misses = vera_core::types::directory_prefix_near_misses(&filters.path_glob, &indexed_files);
     if misses.is_empty() {
         return;
+    }
+    if let Some(root) = cross_repo_header {
+        eprintln!("note: path filters for {}", root.display());
     }
     eprintln!(
         "Hint: '{}' matched no files directly: wildcarded directory patterns do not get prefix matching, but appending '/**' would select everything beneath them.",

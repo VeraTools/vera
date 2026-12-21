@@ -3,7 +3,9 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::corpus::{ContentClass, classify_path};
+use cap_std::fs::Dir;
+
+use crate::corpus::{ContentClass, classify_content, classify_path};
 use crate::storage::metadata::MetadataStore;
 use crate::types::{Chunk, Language, SearchFilters, SymbolType};
 
@@ -104,6 +106,94 @@ pub(crate) fn sort_files_by_scan_priority(
         );
         left_key.cmp(&right_key).then_with(|| left.cmp(right))
     });
+}
+
+pub(crate) fn live_content_matches_index(
+    store: &MetadataStore,
+    file_rel: &str,
+    _language: Language,
+    live_content: &str,
+) -> bool {
+    match store.get_file_hash(file_rel) {
+        Ok(Some(stored)) if !stored.is_empty() => {
+            crate::indexing::ingest::content_hash(live_content) == stored
+        }
+        // Synthetic fixtures without a file_hashes entry retain stored chunk metadata.
+        Ok(None) => true,
+        // Empty sentinel (dirty file) or hash lookup failure cannot prove freshness.
+        Ok(Some(_)) | Err(_) => false,
+    }
+}
+
+pub(crate) struct LoadedSourceFile {
+    pub(crate) content: String,
+    pub(crate) chunks: Vec<Chunk>,
+    pub(crate) fresh: bool,
+}
+
+/// 1-entry cache for filtered source reads and stored chunks shared across
+/// caller and type-relation scans.
+#[derive(Default)]
+pub(crate) struct CachedSourceFile {
+    entry: Option<(String, Option<LoadedSourceFile>)>,
+}
+
+impl CachedSourceFile {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Shared scan helper keeps root, store, filters, and size cap explicit."
+    )]
+    pub(crate) fn load(
+        &mut self,
+        root_dir: &Dir,
+        store: &MetadataStore,
+        file_path: &str,
+        language: Language,
+        filters: &SearchFilters,
+        max_file_size_bytes: u64,
+    ) -> Result<Option<&LoadedSourceFile>> {
+        let cache_hit = self
+            .entry
+            .as_ref()
+            .is_some_and(|(path, _)| path == file_path);
+        if !cache_hit {
+            let loaded = match crate::discovery::read_source_lossy_capped(
+                root_dir,
+                Path::new(file_path),
+                max_file_size_bytes,
+            ) {
+                Ok(content) => {
+                    let class = classify_content(file_path, language, &content);
+                    let allowed = allows_class(filters, class)
+                        && !(matches!(filters.include_generated, Some(false))
+                            && matches!(class, ContentClass::Generated));
+                    if allowed {
+                        let fresh =
+                            live_content_matches_index(store, file_path, language, &content);
+                        let chunks = if fresh {
+                            store.get_chunks_by_file(file_path)?
+                        } else {
+                            Vec::new()
+                        };
+                        Some(LoadedSourceFile {
+                            content,
+                            chunks,
+                            fresh,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("skipping {}: {e}", file_path);
+                    None
+                }
+            };
+            self.entry = Some((file_path.to_string(), loaded));
+        }
+
+        Ok(self.entry.as_ref().and_then(|(_, loaded)| loaded.as_ref()))
+    }
 }
 
 pub(crate) fn smallest_symbol_chunk_for_line(chunks: &[Chunk], line: u32) -> Option<&Chunk> {

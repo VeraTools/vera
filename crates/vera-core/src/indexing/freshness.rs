@@ -13,7 +13,7 @@ use crate::config::IndexingConfig;
 use crate::discovery;
 use crate::storage::metadata::{FileFingerprint, MetadataStore, StampedFileHash};
 
-use super::update::{detect_language_for_path, hash_for_indexing_source};
+use super::ingest::{detect_language_for_path, hash_for_indexing_source_with_config};
 use super::{file_stamp, index_dir};
 
 pub const INDEXING_CONFIG_KEY: &str = "indexing_config";
@@ -22,7 +22,7 @@ pub const INDEX_FORMAT_VERSION_KEY: &str = "index_format_version";
 /// Increment this when the on-disk chunk or index format changes incompatibly.
 /// Eval harness `reuse_index` gates on this value; a missing or mismatched
 /// version forces a full re-index so stale chunk identity is never reused.
-pub const INDEX_FORMAT_VERSION: &str = "2";
+pub const INDEX_FORMAT_VERSION: &str = "3";
 /// Written last during index publication; its absence means the index was not
 /// fully written (interrupted build). `reuse_index` refuses to reuse an index
 /// lacking this marker.
@@ -155,30 +155,29 @@ pub(crate) fn record_index_snapshot(
     metadata_store: &MetadataStore,
     indexing_config: &IndexingConfig,
 ) -> Result<()> {
-    metadata_store
-        .set_index_meta(
-            INDEXING_CONFIG_KEY,
-            &serde_json::to_string(indexing_config).context("failed to encode indexing config")?,
-        )
-        .context("failed to store indexing config metadata")?;
-    metadata_store
-        .set_index_meta(
-            INDEX_REFRESHED_AT_KEY,
-            &current_time_millis()
-                .context("failed to compute index refresh timestamp")?
-                .to_string(),
-        )
-        .context("failed to store index refresh timestamp")?;
-    metadata_store
-        .set_index_meta(INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION)
-        .context("failed to store index format version")?;
-    // Written last: if this key is absent, the index was interrupted before
-    // publication completed. Must be last so a crash before it leaves a
-    // recognizably incomplete index.
-    metadata_store
-        .set_index_meta(INDEX_COMPLETE_KEY, INDEX_COMPLETE_VALUE)
-        .context("failed to store index completeness marker")?;
-    Ok(())
+    let encoded_config =
+        serde_json::to_string(indexing_config).context("failed to encode indexing config")?;
+    let refreshed_at = current_time_millis()
+        .context("failed to compute index refresh timestamp")?
+        .to_string();
+    metadata_store.in_transaction(|store| {
+        store
+            .set_index_meta(INDEXING_CONFIG_KEY, &encoded_config)
+            .context("failed to store indexing config metadata")?;
+        store
+            .set_index_meta(INDEX_REFRESHED_AT_KEY, &refreshed_at)
+            .context("failed to store index refresh timestamp")?;
+        store
+            .set_index_meta(INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION)
+            .context("failed to store index format version")?;
+        // Written last: if this key is absent, the index was interrupted before
+        // publication completed. Must be last so a crash before it leaves a
+        // recognizably incomplete index.
+        store
+            .set_index_meta(INDEX_COMPLETE_KEY, INDEX_COMPLETE_VALUE)
+            .context("failed to store index completeness marker")?;
+        Ok(())
+    })
 }
 
 /// Compare the current repo contents against the index metadata.
@@ -200,50 +199,63 @@ pub fn detect_staleness(
 
     let indexing_config = load_indexing_config(&metadata_store, fallback_config);
     let stored = metadata_store.file_fingerprints()?;
-    let stamps = known_stamps(&stored);
     let cancellation = CancellationToken::new();
-    let discovery = discovery::discover_files_with_stamps(
+    let discovery = discovery::discover_files_with_fingerprints(
         &repo_root,
         &indexing_config,
         &cancellation,
-        Some(&stamps),
+        Some(&stored),
     )
     .context("failed to discover files for freshness scan")?;
     let classified = classify_files(
         &discovery,
         &stored,
         &repo_root,
-        indexing_config.max_file_size_bytes,
+        &indexing_config,
         false,
         &cancellation,
     )?;
-    if let Err(error) =
-        MetadataStore::try_backfill_file_stamps(&metadata_path, &classified.backfills)
-    {
-        tracing::debug!(%error, "could not backfill freshness file stamps");
+    // Guard best-effort stamp backfill with a non-blocking index lock so
+    // freshness scans never mutate `metadata.db` while a writer or worktree
+    // seeder holds `IndexLock`.
+    if !classified.backfills.is_empty() {
+        let idx_dir = index_dir(&repo_root);
+        match super::lock::IndexLock::try_acquire_for_index_dir(&idx_dir) {
+            Ok(Some(_guard)) => {
+                if let Err(error) =
+                    MetadataStore::try_backfill_file_stamps(&metadata_path, &classified.backfills)
+                {
+                    tracing::debug!(%error, "could not backfill freshness file stamps");
+                }
+            }
+            Ok(None) => {
+                tracing::debug!("skipping freshness stamp backfill while index lock is held");
+            }
+            Err(error) => {
+                tracing::debug!(%error, "could not check index lock for freshness backfill");
+            }
+        }
     }
     Ok(IndexFreshness {
         files_added: classified.added.len(),
-        files_modified: classified.modified.len() + classified.unreadable.len(),
+        files_modified: classified.modified.len()
+            + classified.unreadable.len()
+            + classified.error_deferred.len().max(discovery.error_skipped),
         files_deleted: classified.deleted.len(),
     })
 }
 
-pub(crate) fn known_stamps(stored: &HashMap<String, FileFingerprint>) -> HashMap<String, String> {
-    stored
-        .iter()
-        .filter_map(|(path, fingerprint)| {
-            // RST hashes include dependencies, so its own stat can never certify it.
-            (detect_language_for_path(path) != crate::types::Language::Rst)
-                .then(|| {
-                    fingerprint
-                        .file_stamp
-                        .as_ref()
-                        .map(|stamp| (path.clone(), stamp.clone()))
-                })
-                .flatten()
-        })
-        .collect()
+fn path_covered_by_error_prefix(path: &str, prefixes: &[String]) -> bool {
+    #[cfg(windows)]
+    let normalized = path.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = path;
+    prefixes.iter().any(|prefix| {
+        prefix.is_empty()
+            || normalized == *prefix
+            || (normalized.starts_with(prefix.as_str())
+                && normalized.as_bytes().get(prefix.len()) == Some(&b'/'))
+    })
 }
 
 #[derive(Default)]
@@ -253,6 +265,7 @@ pub(crate) struct FileClassification {
     pub deleted: Vec<String>,
     pub unchanged: Vec<String>,
     pub unreadable: Vec<String>,
+    pub error_deferred: Vec<String>,
     pub backfills: Vec<StampedFileHash>,
 }
 
@@ -262,7 +275,7 @@ pub(crate) fn classify_files(
     discovery: &discovery::DiscoveryResult,
     stored: &HashMap<String, FileFingerprint>,
     repo_root: &Path,
-    max_file_size_bytes: u64,
+    indexing_config: &IndexingConfig,
     verify: bool,
     cancellation: &CancellationToken,
 ) -> Result<FileClassification> {
@@ -282,19 +295,23 @@ pub(crate) fn classify_files(
                 return Ok((rel_path.clone(), Status::Added));
             };
             let language = detect_language_for_path(rel_path);
-            if !verify
-                && language != crate::types::Language::Rst
-                && let Some(known) = &previous.file_stamp
-                && file_stamp::at(&discovery.root_dir, Path::new(rel_path))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|stamp| stamp.value() == known)
-            {
-                return Ok((rel_path.clone(), Status::Unchanged(None)));
+            if !verify && language != crate::types::Language::Rst {
+                if file.stamp_matched {
+                    return Ok((rel_path.clone(), Status::Unchanged(None)));
+                }
+                if let Some(known) = &previous.file_stamp
+                    && file_stamp::at(&discovery.root_dir, Path::new(rel_path))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|stamp| stamp.value() == known)
+                {
+                    return Ok((rel_path.clone(), Status::Unchanged(None)));
+                }
             }
             let (content, stamp) = match file_stamp::read_source_with_stamp_at(
                 &discovery.root_dir,
                 Path::new(rel_path),
+                indexing_config.max_file_size_bytes,
             ) {
                 Ok(read) => read,
                 Err(err) => {
@@ -306,12 +323,12 @@ pub(crate) fn classify_files(
                     return Ok((rel_path.clone(), Status::Unreadable));
                 }
             };
-            let current_hash = hash_for_indexing_source(
+            let current_hash = hash_for_indexing_source_with_config(
                 &content,
                 rel_path,
                 language,
                 repo_root,
-                max_file_size_bytes,
+                indexing_config,
             );
             let status = if current_hash == previous.content_hash {
                 let stamp = stamp.filter(|_| language != crate::types::Language::Rst);
@@ -331,12 +348,17 @@ pub(crate) fn classify_files(
         .iter()
         .map(|file| file.relative_path.as_str())
         .collect();
-    classified.deleted = stored
-        .keys()
-        .filter(|path| !current.contains(path.as_str()))
-        .cloned()
-        .collect();
+    for path in stored.keys() {
+        if !current.contains(path.as_str()) {
+            if path_covered_by_error_prefix(path, &discovery.error_prefixes) {
+                classified.error_deferred.push(path.clone());
+            } else {
+                classified.deleted.push(path.clone());
+            }
+        }
+    }
     classified.deleted.sort();
+    classified.error_deferred.sort();
     for (path, status) in results {
         match status {
             Status::Added => classified.added.push(path),
@@ -620,12 +642,13 @@ mod tests {
             relative_path: "src/unreadable.rs".into(),
             absolute_path: read_failure_path,
             size: 1,
+            stamp_matched: false,
         });
         let classified = classify_files(
             &discovery,
             &metadata.file_fingerprints().unwrap(),
             dir.path(),
-            IndexingConfig::default().max_file_size_bytes,
+            &IndexingConfig::default(),
             false,
             &CancellationToken::new(),
         )

@@ -146,10 +146,21 @@ impl LocalReranker {
         for (i, candidate) in candidates.iter().enumerate() {
             let ids = candidate.encoding.get_ids();
             let mask = candidate.encoding.get_attention_mask();
-            let len = std::cmp::min(ids.len(), max_len);
-            for j in 0..len {
-                input_ids[[i, j]] = ids[j] as i64;
-                attention_mask[[i, j]] = mask[j] as i64;
+            if ids.len() > max_len && max_len >= 2 {
+                // Preserve the trailing `[SEP]` token if an encoding exceeded `max_len`.
+                let prefix_len = max_len - 1;
+                for j in 0..prefix_len {
+                    input_ids[[i, j]] = ids[j] as i64;
+                    attention_mask[[i, j]] = mask[j] as i64;
+                }
+                input_ids[[i, max_len - 1]] = ids[ids.len() - 1] as i64;
+                attention_mask[[i, max_len - 1]] = mask[mask.len() - 1] as i64;
+            } else {
+                let len = std::cmp::min(ids.len(), max_len);
+                for j in 0..len {
+                    input_ids[[i, j]] = ids[j] as i64;
+                    attention_mask[[i, j]] = mask[j] as i64;
+                }
             }
         }
 
@@ -216,11 +227,7 @@ impl LocalReranker {
             combined.extend(scores);
         }
 
-        combined.sort_by(|a, b| {
-            b.relevance_score
-                .partial_cmp(&a.relevance_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        combined.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
         Ok(combined)
     }
 }
@@ -243,11 +250,15 @@ fn rerank_scores_from_tensor(
         anyhow::bail!("Unexpected tensor shape for reranker: {:?}", shape);
     };
 
-    results.sort_by(|a, b| {
-        b.relevance_score
-            .partial_cmp(&a.relevance_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    if let Some(bad) = results.iter().find(|r| !r.relevance_score.is_finite()) {
+        anyhow::bail!(
+            "reranker produced non-finite relevance score ({}) for candidate {}",
+            bad.relevance_score,
+            bad.index
+        );
+    }
+
+    results.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
 
     Ok(results)
 }
@@ -292,8 +303,16 @@ fn default_asset_paths() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
 }
 
 fn load_tokenizer(tokenizer_path: std::path::PathBuf) -> Result<Tokenizer> {
-    Tokenizer::from_file(&tokenizer_path)
-        .map_err(|e| anyhow::anyhow!("Tokenizer init failed: {}", e))
+    let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
+        .map_err(|e| anyhow::anyhow!("Tokenizer init failed: {}", e))?;
+    // Configure LongestFirst truncation to 512 tokens so both query and
+    // document retain budget and the trailing `[SEP]` token is preserved.
+    let _ = tokenizer.with_truncation(Some(tokenizers::TruncationParams {
+        max_length: 512,
+        strategy: tokenizers::TruncationStrategy::LongestFirst,
+        ..Default::default()
+    }));
+    Ok(tokenizer)
 }
 
 /// Build a session on an already-resolved execution provider.
@@ -452,6 +471,8 @@ mod tests {
             let result = rerank_scores_from_tensor(&candidates, &shape, &vec![1.0; len]);
             assert!(result.is_err(), "shape {shape:?} must return an error");
         }
+        assert!(rerank_scores_from_tensor(&candidates, &[2], &[f32::NAN, 1.0]).is_err());
+        assert!(rerank_scores_from_tensor(&candidates, &[2], &[f32::INFINITY, 1.0]).is_err());
     }
 
     #[test]

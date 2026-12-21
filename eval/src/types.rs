@@ -77,6 +77,9 @@ pub struct RetrievalResult {
     /// Relevance score from the tool (higher = more relevant).
     #[serde(default)]
     pub score: f64,
+    /// Returned snippet length in UTF-8 bytes (`String::len`) for token estimation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_chars: Option<usize>,
 }
 
 /// Results from running a single tool on a single task.
@@ -88,6 +91,12 @@ pub struct TaskResult {
     pub results: Vec<RetrievalResult>,
     /// Query latency in milliseconds.
     pub latency_ms: f64,
+    /// Present when vector search fell back to keyword-only (BM25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_fallback: Option<String>,
+    /// Present when reranking failed and fell back to unreranked order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_fallback: Option<String>,
 }
 
 /// Computed retrieval quality metrics for a single task.
@@ -137,6 +146,10 @@ pub struct TaskEvaluation {
     pub result_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<RetrievalResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_fallback: Option<String>,
 }
 
 /// Aggregate metrics across all tasks or a category.
@@ -236,11 +249,15 @@ pub struct LaneProvenance {
     pub rerank: bool,
 }
 
-/// Stable identity for the selected task IDs.
+/// Stable identity for the selected task IDs and their content/answers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSetIdentity {
     pub count: usize,
     pub task_ids_sha256: String,
+    /// SHA-256 over sorted task definitions (query, repo, category, ground truth)
+    /// so edits to benchmark answers or queries invalidate prior comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
 /// Identity of the upstream Semble task snapshot used by a corpus manifest.

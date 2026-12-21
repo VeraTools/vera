@@ -138,9 +138,6 @@ and selects it only when the whole file parses cleanly and contains a C++-specif
 construct (for example, a class, template, namespace, reference, or constructor
 initializer). Valid C headers remain C. Explicit `.c` files never switch to C++.
 The selected language is recorded in both chunks and index-health metadata.
-Callers extracting references without chunking can pass the source path to
-`parse_and_extract_references_for_path` for identical header and dialect
-selection; the legacy pathless API retains its original signature.
 
 For erroneous C/C++ parses, Vera also retries a byte- and line-preserving view
 of the source for these common constructs:
@@ -156,6 +153,3 @@ Recovery is accepted only if the complete retry has no syntax errors. It does
 not expand macros, select build configurations, or replace compiler-based
 analysis. Other errors remain visible. Indexed content and line numbers always
 come from the original source, including annotations and linkage guards.
-
-Rebuild existing indexes with `vera index . --replace` after upgrading to pick up parser
-changes in unchanged files. `vera update .` alone skips unchanged source files.

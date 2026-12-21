@@ -20,6 +20,14 @@ In CI or any other non-interactive shell, the installer skips the agent step. Ex
 
 Supported platforms: Linux (x86_64, aarch64), macOS (x86_64, Apple Silicon), and Windows (x86_64). Linux builds need glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8, and later). On x86_64 Alpine and other systems without glibc, the installer picks the static musl build automatically. There is no musl build for aarch64, so Linux aarch64 needs glibc.
 
+### Non-interactive / CI setup
+
+```bash
+npx -y @vera-ai/cli install --client all --scope global
+vera setup --yes --index .
+vera doctor
+```
+
 ### Other install methods
 
 **Prebuilt binaries.** Download an archive from [GitHub Releases](https://github.com/VeraTools/Vera/releases) and put `vera` on your `PATH`. Use the `x86_64-unknown-linux-musl` archive on systems without glibc. To force a target with the package installers, set `VERA_TARGET`, for example `VERA_TARGET=x86_64-unknown-linux-musl npx -y @vera-ai/cli install`.
@@ -59,9 +67,7 @@ vera setup --blink-code --index .
 vera setup --blink-code
 ```
 
-Downloads [`blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8), a ~17 MB int8 static code embedding model from MinishLab. It runs on any supported CPU, needs no GPU, ONNX Runtime, or API account, and works offline after the initial download. Pick this when you want zero ongoing cost, offline operation, or local-only privacy.
-
-The previous default, [`potion-code-16M-v2`](https://huggingface.co/minishlab/potion-code-16M-v2), remains supported: saved Potion Code configs keep working, and `vera setup --potion-code` selects it explicitly. The two models use different embedding spaces, so rebuild existing indexes with `vera index --replace .` after switching.
+Downloads Blink Code (~17 MB, offline after first download, no GPU or ONNX Runtime). Use `vera setup --potion-code` to keep the previous default; switching models requires `vera index --replace .`. See [Models](models.md).
 
 ### API mode
 
@@ -69,13 +75,11 @@ The previous default, [`potion-code-16M-v2`](https://huggingface.co/minishlab/po
 vera setup --api
 ```
 
-Sends embedding (and optional reranking) requests to any OpenAI-compatible endpoint while keeping indexing, storage, BM25 search, and code-aware ranking local. The first and recommended preset is Qwen (`qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b`) through OpenRouter, where one paid key covers both models; this pair achieved the highest retrieval score in our subset benchmark and a 48% prompt-token reduction in our agent benchmark. Presets for OpenAI, Jina, and Voyage are included, and custom endpoints let you mix providers (for example, OpenRouter for embeddings and SiliconFlow for lower-cost reranking) or point at a self-hosted [llama.cpp](llama-cpp-setup.md) server. Configuring a reranker enables reranking automatically.
-
-Provider details, privacy notes, and non-interactive setup are in [models: API mode](models.md#api-mode).
+Uses any OpenAI-compatible embedding endpoint plus optional reranking (Qwen preset recommended). Provider details, privacy notes, and non-interactive setup are in [models: API mode](models.md#api-mode).
 
 ### Local GPU
 
-Jina ONNX backends run the [Jina v5 nano](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano-retrieval) embedding model (or a custom ONNX model) on your GPU. Vera downloads the model and the matching ONNX Runtime build.
+Jina ONNX backends run on supported GPUs (CUDA, ROCm, CoreML, DirectML, OpenVINO). See [models](models.md) for benchmarks and custom ONNX models.
 
 | Hardware | Command |
 |---|---|
@@ -85,7 +89,7 @@ Jina ONNX backends run the [Jina v5 nano](https://huggingface.co/jinaai/jina-emb
 | Intel GPU or iGPU on Linux (OpenVINO) | `vera setup --onnx-jina-openvino` |
 | Any DirectX 12 GPU on Windows (DirectML) | `vera setup --onnx-jina-directml` |
 
-The ROCm and OpenVINO runtimes are installed with pip into a Python environment that Vera manages. A GPU is optional: in model screening, Potion Code scored within about 0.01 nDCG@10 of Jina and indexed faster. See [models](models.md) for the comparison and for custom ONNX models.
+The ROCm and OpenVINO runtimes are installed with pip into a Python environment that Vera manages.
 
 ## Index and search
 
@@ -107,11 +111,11 @@ vera doctor           # config, models, index, and version checks
 vera doctor --probe   # also loads the local backend to test it
 ```
 
-`vera doctor` exits with status 1 if a check fails, so `vera doctor && vera index .` stops early on a broken setup. If model files are missing or damaged, it tells you which `vera repair` command to run.
+`vera doctor` exits with status 1 if a check fails (including API mode when no `EMBEDDING_MODEL_*` variables are set), so `vera doctor && vera index .` stops early on a broken setup. If model files are missing or damaged, it tells you which `vera repair` command to run.
 
 ## Set up agent skills
 
-For coding agents that already have shell access (including Claude Code, OpenCode, Codex, Factory Droid, Cursor, Gemini CLI, GitHub Copilot, Windsurf, Cline, and Roo Code), the CLI paired with the Vera skill is the recommended integration. A skill exposes a short discovery description and loads detailed command instructions on demand, which can be lighter than exposing seven MCP tool schemas in clients that load MCP tool definitions upfront. It also teaches the agent how to choose between `vera search`, `vera structural`, `vera references`, `rg`, and direct file reads.
+For coding agents with shell access, the CLI paired with the Vera skill is recommended: it loads command details on demand instead of registering seven MCP tool schemas upfront. Use [MCP](mcp.md) when your client is MCP-centered or lacks shell access.
 
 ```bash
 vera agent install                                 # interactive: pick agents and global/project scope
@@ -119,7 +123,7 @@ vera agent install --client all                    # install globally across sup
 vera agent install --client claude --scope project # one client, this repository only
 ```
 
-Installing in `global` scope covers future repositories automatically; `vera agent install` writes to the shared `.agents/skills/` convention and client-specific skill directories without building an index. The interactive picker preselects clients where the Vera skill is already installed (Space toggles, Enter confirms) and never removes unselected ones. Use `vera agent status` to inspect installed locations, `vera agent remove` to uninstall, and `vera agent sync` to refresh outdated copies.
+Installing in `global` scope covers future repositories automatically; `vera agent install` writes to the shared `.agents/skills/` convention and client-specific skill directories without building an index. Both `vera agent install` and `vera agent remove` refuse symlinked directories and non-Vera skill directories lacking Vera ownership markers (`.version` / `.vera-manifest.json`). The interactive picker preselects clients where the Vera skill is already installed (Space toggles, Enter confirms) and never removes unselected ones. Use `vera agent status` to inspect installed locations, `vera agent remove` to uninstall, and `vera agent sync` to refresh outdated copies.
 
 In a terminal, the installer (with or without `--client`) also offers to add a short Vera section to your project's `AGENTS.md`, `CLAUDE.md`, `COPILOT.md`, `.cursorrules`, `.clinerules`, or `.windsurfrules`. Vera keeps that section up to date between its `<!-- vera:begin -->` and `<!-- vera:end -->` markers and leaves the rest of the file alone.
 
@@ -140,7 +144,7 @@ vera upgrade --apply   # run it
 
 After an upgrade, Vera refreshes outdated agent skill copies on its own. Set `VERA_NO_UPDATE_CHECK=1` to turn off the daily check.
 
-`vera upgrade --apply` updates the binary installed by the `install` command. It does not touch a global npm or Bun package; update that with your package manager if you use its `vera-ai` command. If an upgrade fails, rerun the installer you used originally:
+`vera upgrade --apply` updates the binary installed by the `install` command when verified `install.json` provenance matches the running binary (manual, prebuilt, and source builds are refused). It does not touch a global npm or Bun package; update that with your package manager if you use its `vera-ai` command. If an upgrade fails, rerun the installer you used originally:
 
 ```bash
 bunx @vera-ai/cli@latest install
@@ -149,7 +153,7 @@ uvx vera-ai@latest install
 pip install --upgrade vera-ai && vera-ai install
 ```
 
-Coming from 1.x? Read the [v2 migration notes](migration-v2.md) first.
+Upgrading from 2.x? Read the [v3 migration notes](migration-v3.md). Coming from 1.x? Read the [v2 migration notes](migration-v2.md) first.
 
 ## Uninstall
 
@@ -157,7 +161,7 @@ Coming from 1.x? Read the [v2 migration notes](migration-v2.md) first.
 vera uninstall
 ```
 
-This removes the Vera binary, downloaded models and runtimes, configuration and saved credentials, installed agent skills, and the `vera` command shim. If the data directory contains files Vera did not create, it is left in place and reported. Project indexes (`.vera/` in each project) are not touched; delete them yourself if you want them gone.
+This removes the Vera binary, downloaded models and runtimes, configuration and saved credentials, installed agent skills, and the `vera` command shim. It requires Vera-specific markers in the data directory (leaving generic `models/` or `venv/` directories and foreign symlink targets untouched). If the data directory contains files Vera did not create, it is left in place and reported. Project indexes (`.vera/` in each project) are not touched; delete them yourself if you want them gone.
 
 ## Where Vera keeps files
 

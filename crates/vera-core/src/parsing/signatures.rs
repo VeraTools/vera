@@ -4,8 +4,6 @@
 //! details. Parses the content with tree-sitter, finds the outermost symbol
 //! node, and returns everything before the body.
 
-use tree_sitter::Parser;
-
 use crate::types::Language;
 
 use super::languages::tree_sitter_grammar_for_path;
@@ -91,9 +89,10 @@ fn extract_signature_inner(content: &str, lang: Language, file_path: &str) -> Op
         return None;
     }
 
-    let mut parser = Parser::new();
-    parser.set_language(&grammar).ok()?;
-    let (tree, _) = super::parse_tree(&mut parser, content, file_path, lang)?;
+    let (tree, _) = super::with_parser(&grammar, |parser| {
+        super::parse_tree(parser, content, file_path, lang)
+    })
+    .ok()??;
 
     // Walk the tree looking for the first body node at depth <= 3.
     let mut cursor = tree.root_node().walk();

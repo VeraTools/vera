@@ -9,26 +9,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use rayon::prelude::*;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use super::checkpoint::EmbeddingCheckpoint;
+use super::ingest::{
+    ParsedFileOutcome, bounded_embedding_parallelism, embed_chunks_with_checkpoint,
+    parse_paths_parallel,
+};
 use super::telemetry::{PhaseSecs, rounded_secs};
 use crate::CancellationToken;
 use crate::config::VeraConfig;
 use crate::discovery::{self, DiscoveryResult};
-use crate::embedding::{
-    EmbeddingError, EmbeddingProvider, EmbeddingRequestStats,
-    embed_chunks_concurrent_with_progress_and_cancellation,
-};
-use crate::indexing::update::{content_hash, detect_language_for_path};
-use crate::parsing;
+use crate::embedding::{EmbeddingProvider, EmbeddingRequestStats};
 use crate::parsing::references::RawReference;
 use crate::parsing::type_relations::RawTypeRelation;
 use crate::storage::bm25::Bm25Index;
 use crate::storage::metadata::{FileIndexState, FileIndexStatus, MetadataStore};
 use crate::storage::vector::VectorStore;
-use crate::types::{Chunk, Language};
+use crate::types::Chunk;
 
 // ── Index summary ────────────────────────────────────────────────────
 
@@ -101,8 +99,9 @@ pub enum IndexProgress {
 pub(crate) const INDEX_DIR_NAME: &str = ".vera";
 
 const INDEX_BUILD_SUFFIX: &str = "build";
-const INDEX_OLD_SUFFIX: &str = "old";
+pub(crate) const INDEX_OLD_SUFFIX: &str = "old";
 pub(crate) const INDEX_RESUME_SUFFIX: &str = "resume";
+const INDEX_LOCK_SUFFIX: &str = "lock";
 pub(crate) const INDEX_STAGING_SUFFIXES: [&str; 3] =
     [INDEX_BUILD_SUFFIX, INDEX_OLD_SUFFIX, INDEX_RESUME_SUFFIX];
 
@@ -147,13 +146,14 @@ pub(crate) fn store_is_full_text_only(store: &MetadataStore) -> Result<bool> {
     Ok(store.get_index_meta(INDEX_MODE_KEY)?.as_deref() == Some(FULL_TEXT_ONLY_MODE))
 }
 
-/// True when `path` lives inside the live index directory or one of the
-/// staging/checkpoint siblings (`.vera.build`, `.vera.old`, `.vera.resume`).
-/// Watchers and file discovery must treat these as internal artifacts:
-/// reacting to staging writes re-triggers watchers, and indexing them
-/// duplicates index content as source.
+/// True when `path` lives inside the live index directory, the index lock file,
+/// or one of the staging/checkpoint siblings (`.vera.build`, `.vera.old`,
+/// `.vera.resume`, `.vera.lock`). Watchers and file discovery must treat these
+/// as internal artifacts: reacting to staging or lock writes re-triggers
+/// watchers, and indexing them duplicates index content as source.
 pub fn path_in_index_artifacts(idx_dir: &Path, path: &Path) -> bool {
     path.starts_with(idx_dir)
+        || path == sibling_index_dir(idx_dir, INDEX_LOCK_SUFFIX)
         || INDEX_STAGING_SUFFIXES
             .iter()
             .any(|suffix| path.starts_with(sibling_index_dir(idx_dir, suffix)))
@@ -357,26 +357,47 @@ where
     info!(path = %repo_root.display(), "starting indexing");
 
     let idx_dir = index_dir(&repo_root);
-    // Serialize concurrent writers for this repo. The lock is held for the
-    // entire build so a concurrent `reuse_index` check sees a held lock and
-    // refuses to reuse a half-written live index. `flock` releases
-    // automatically on process exit, so a crashed writer cannot leave a stale
-    // lock that blocks forever (unlike a plain `.lock` file).
-    let _index_lock = crate::indexing::lock::IndexLock::acquire_blocking_for_index_dir(&idx_dir)
-        .context("failed to acquire index lock")?;
-    recover_index_directories(&idx_dir).context("failed to recover index directories")?;
-    super::ensure_replaceable_under_lock(&repo_root, replace_existing)?;
+    super::ensure_not_vera_home(&idx_dir)?;
+
+    // Acquire lock, recover interrupted directories, and verify replaceability
+    // off the async reactor thread so cancellation and timers stay responsive.
+    let (_index_lock, discovery, discovery_elapsed) = {
+        let idx_dir = idx_dir.clone();
+        let repo_root = repo_root.clone();
+        let indexing_config = config.indexing.clone();
+        let cancellation = cancellation.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let index_lock =
+                crate::indexing::lock::IndexLock::acquire_blocking_for_index_dir_cancellable(
+                    &idx_dir,
+                    &cancellation,
+                )
+                .context("failed to acquire index lock")?;
+            recover_index_directories(&idx_dir).context("failed to recover index directories")?;
+            super::ensure_replaceable_under_lock(&repo_root, replace_existing)?;
+            let discovery_start = Instant::now();
+            let discovery = discovery::discover_files_with_cancellation(
+                &repo_root,
+                &indexing_config,
+                &cancellation,
+            )
+            .context("file discovery failed")?;
+            Ok((index_lock, discovery, discovery_start.elapsed()))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("index setup task panicked: {error}"))??
+    };
+    phase_secs.discovery = rounded_secs(discovery_elapsed);
     let checkpoint = provider
         .and_then(|provider| EmbeddingCheckpoint::for_provider(&idx_dir, provider, model_name));
 
-    // ── 2. Discover files ────────────────────────────────────────
-    let discovery_start = Instant::now();
-    let discovery =
-        discovery::discover_files_with_cancellation(&repo_root, &config.indexing, cancellation)
-            .context("file discovery failed")?;
-    phase_secs.discovery = rounded_secs(discovery_start.elapsed());
-
     if discovery.files.is_empty() {
+        if discovery.error_skipped > 0 {
+            bail!(
+                "file discovery encountered {} read/traversal errors and found no indexable files; keeping any existing index intact",
+                discovery.error_skipped
+            );
+        }
         drop(checkpoint);
         EmbeddingCheckpoint::remove(&idx_dir);
         // An index of files that no longer exist would keep serving them.
@@ -421,31 +442,17 @@ where
     // cancellation, leaving the previous live index untouched until swap.
     let mut staging = StagingIndex::new(&idx_dir).context("failed to create staging index")?;
 
-    // Store windows on a dedicated blocking thread. Parsing, embedding, and
-    // storing are each CPU-heavy, so serializing stores behind embedding
-    // idles whole stages at every window boundary. The worker owns the
-    // staging stores, applies windows in send order, and reports back through
-    // the Finish command, so store order and the crash contract are
-    // unchanged: a failed build discards the staging directory either way.
+    // Store windows on a dedicated blocking thread. Every error/cancel exit
+    // below awaits `stores.abort().await` and any in-flight `parse_ahead` task
+    // before `staging` or `_index_lock` drops.
     let mut stores = StoreHandle::spawn(
         staging.build_dir.clone(),
         provider.map(|provider| (model_name.to_string(), provider.document_prefix_identity())),
+        cancellation.clone(),
     );
 
     // ── 3. Parse, embed, and store bounded windows ───────────────
-    let (batch_size, max_concurrent_requests) = config.embedding.bounded_parallelism();
-    if batch_size != config.embedding.batch_size
-        || max_concurrent_requests != config.embedding.max_concurrent_requests
-    {
-        info!(
-            configured_batch_size = config.embedding.batch_size,
-            configured_concurrency = config.embedding.max_concurrent_requests,
-            max_in_flight_inputs = config.embedding.max_in_flight_inputs,
-            batch_size,
-            max_concurrent_requests,
-            "clamped embedding parallelism to the in-flight input bound"
-        );
-    }
+    let (batch_size, max_concurrent_requests) = bounded_embedding_parallelism(config, "index");
 
     let parse_group_size = window_chunk_target.min(MAX_PARSE_FILE_GROUP);
     let discovery = Arc::new(discovery);
@@ -454,16 +461,11 @@ where
     let mut embedded_count = 0;
     let mut parse_errors = Vec::new();
     let mut file_hashes = Vec::new();
-    let mut file_states = Vec::new();
+    let mut files_with_tree_sitter_errors = 0usize;
+    let mut files_using_tier0_fallback = 0usize;
     let mut parse_busy = Duration::ZERO;
     let mut embed_busy = Duration::ZERO;
 
-    // Parse one window ahead of the embed+store stage. Parsing is pure (it
-    // only reads source files), so running window N+1 on a blocking thread
-    // while window N embeds and stores keeps the CPU busy across window
-    // boundaries without changing store order or the crash contract. A build
-    // that fails or is cancelled drops the in-flight handle; the detached
-    // task only reads sources, observes the cancellation token, and exits.
     let spawn_parse = |start_file_index: usize| {
         let discovery = Arc::clone(&discovery);
         let repo_root = Arc::clone(&repo_root);
@@ -486,98 +488,97 @@ where
 
     let total_files = discovery.files.len();
     let mut parse_ahead = (0 < total_files).then(|| spawn_parse(0));
-    while let Some(handle) = parse_ahead.take() {
-        cancellation.check()?;
-        let (window, parse_duration) = handle
-            .await
-            .map_err(|error| anyhow::anyhow!("parse task panicked: {error}"))??;
-        parse_busy += parse_duration;
-        let next_file_index = window.next_file_index;
-        parse_ahead = (next_file_index < total_files).then(|| spawn_parse(next_file_index));
 
-        parsed_chunk_count += window.chunks.len();
-        if next_file_index == total_files {
-            info!(
-                chunks = parsed_chunk_count,
-                parse_errors = window.parse_errors.len() + parse_errors.len(),
-                "parsing complete"
-            );
-            on_progress(IndexProgress::ParsingDone {
-                chunk_count: parsed_chunk_count,
-            });
-        }
+    let loop_result: Result<()> = async {
+        while let Some(handle) = parse_ahead.take() {
+            cancellation.check()?;
+            let (window, parse_duration) = handle
+                .await
+                .map_err(|error| anyhow::anyhow!("parse task panicked: {error}"))??;
+            parse_busy += parse_duration;
+            let next_file_index = window.next_file_index;
+            parse_ahead = (next_file_index < total_files).then(|| spawn_parse(next_file_index));
 
-        parse_errors.extend(window.parse_errors);
-        file_hashes.extend(window.file_hashes);
-        file_states.extend(window.file_states.iter().cloned());
-
-        cancellation.check()?;
-        let mut embeddings = if let Some(provider) = provider.filter(|_| !window.chunks.is_empty())
-        {
-            let embedded_before_window = embedded_count;
-            let parsed_through_window = parsed_chunk_count;
-            let window_batch_size = batch_size.min(window_chunk_target);
-            let progress_cb = |done: usize, _total: usize| {
-                on_progress(IndexProgress::EmbeddingProgress {
-                    done: embedded_before_window + done,
-                    total: parsed_through_window,
+            parsed_chunk_count += window.chunks.len();
+            if next_file_index == total_files {
+                info!(
+                    chunks = parsed_chunk_count,
+                    parse_errors = window.parse_errors.len() + parse_errors.len(),
+                    "parsing complete"
+                );
+                on_progress(IndexProgress::ParsingDone {
+                    chunk_count: parsed_chunk_count,
                 });
-            };
-            progress_cb(0, window.chunks.len());
-            let embed_start = Instant::now();
-            let embedding_result = embed_chunks_concurrent_with_progress_and_cancellation(
-                provider,
-                &window.chunks,
-                window_batch_size,
-                max_concurrent_requests,
-                config.indexing.max_chunk_bytes,
-                cancellation.as_async_token(),
-                checkpoint.as_ref(),
-                progress_cb,
-            )
-            .await;
-            embed_busy += embed_start.elapsed();
-            let embeddings = match embedding_result {
-                Ok(embeddings) => embeddings,
-                Err(error) => {
-                    // A completed provider error outranks a simultaneous cancellation,
-                    // mirroring the biased select in the CLI's cancel_task_on_signal.
-                    if matches!(error, EmbeddingError::Cancelled) {
-                        cancellation.check()?;
-                    }
-                    stores.abort().await;
-                    let resume_command =
+            }
+
+            parse_errors.extend(window.parse_errors);
+            file_hashes.extend(window.file_hashes);
+            files_with_tree_sitter_errors += count_tree_sitter_error_files(&window.file_states);
+            files_using_tier0_fallback += count_tier0_fallback_files(&window.file_states);
+
+            cancellation.check()?;
+            let mut embeddings = if let Some(provider) =
+                provider.filter(|_| !window.chunks.is_empty())
+            {
+                let embedded_before_window = embedded_count;
+                let parsed_through_window = parsed_chunk_count;
+                let window_batch_size = batch_size.min(window_chunk_target);
+                let progress_cb = |done: usize, _total: usize| {
+                    on_progress(IndexProgress::EmbeddingProgress {
+                        done: embedded_before_window + done,
+                        total: parsed_through_window,
+                    });
+                };
+                let embed_start = Instant::now();
+                let embeddings = embed_chunks_with_checkpoint(
+                    provider,
+                    &window.chunks,
+                    window_batch_size,
+                    max_concurrent_requests,
+                    config.indexing.max_chunk_bytes,
+                    cancellation,
+                    checkpoint.as_ref(),
+                    || {
                         if replace_existing && super::usable_index_exists_under_lock(&repo_root) {
                             "index --replace"
                         } else {
                             "index"
-                        };
-                    return Err(error).context(EmbeddingCheckpoint::failure_context(
-                        checkpoint.as_ref(),
-                        resume_command,
-                    ));
-                }
+                        }
+                    },
+                    progress_cb,
+                )
+                .await;
+                embed_busy += embed_start.elapsed();
+                embeddings?
+            } else {
+                Vec::new()
             };
-            cancellation.check()?;
-            embeddings
-        } else {
-            Vec::new()
-        };
-        let window_dim =
-            super::truncate_embeddings(&mut embeddings, config.embedding.max_stored_dim);
-        embedded_count += embeddings.len();
-        stores
-            .send_window(WindowStore {
-                chunks: window.chunks,
-                embeddings,
-                window_dim,
-                file_states: window.file_states,
-                refs: window.refs,
-                type_relations: window.type_relations,
-            })
-            .await?;
+            let window_dim =
+                super::truncate_embeddings(&mut embeddings, config.embedding.max_stored_dim);
+            embedded_count += embeddings.len();
+            stores
+                .send_window(WindowStore {
+                    chunks: window.chunks,
+                    embeddings,
+                    window_dim,
+                    file_states: window.file_states,
+                    refs: window.refs,
+                    type_relations: window.type_relations,
+                })
+                .await?;
 
-        cancellation.check()?;
+            cancellation.check()?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = loop_result {
+        if let Some(handle) = parse_ahead.take() {
+            let _ = handle.await;
+        }
+        stores.abort().await;
+        return Err(error);
     }
 
     if parsed_chunk_count == 0 {
@@ -585,6 +586,11 @@ where
         phase_secs.store = rounded_secs(stores.abort().await);
         drop(checkpoint);
         EmbeddingCheckpoint::remove(&idx_dir);
+        if parse_errors.is_empty() && discovery.error_skipped == 0 && idx_dir.exists() {
+            std::fs::remove_dir_all(&idx_dir).with_context(|| {
+                format!("failed to remove outdated index: {}", idx_dir.display())
+            })?;
+        }
         return Ok(IndexSummary {
             files_parsed: discovery.files.len() - parse_errors.len(),
             chunks_created: 0,
@@ -599,8 +605,8 @@ where
             large_skipped: discovery.large_skipped,
             large_skipped_paths: discovery.large_skipped_paths.clone(),
             error_skipped: discovery.error_skipped,
-            files_with_tree_sitter_errors: count_tree_sitter_error_files(&file_states),
-            files_using_tier0_fallback: count_tier0_fallback_files(&file_states),
+            files_with_tree_sitter_errors,
+            files_using_tier0_fallback,
             parse_errors,
             elapsed_secs: start.elapsed().as_secs_f64(),
         });
@@ -611,16 +617,27 @@ where
     });
 
     // Publication is synchronous, so cancellation must win before any artifact is replaced.
-    cancellation.check()?;
+    if let Err(error) = cancellation.check() {
+        stores.abort().await;
+        return Err(error);
+    }
     // The worker commits the BM25 index, applies the empty-vector
     // dimensionality fallback, and certifies the build before replying.
     let store_busy = stores
         .finish(provider.is_some(), file_hashes, config.indexing.clone())
         .await?;
+    cancellation.check()?;
 
     let publication_start = Instant::now();
-    swap_staging_index(&idx_dir, &staging.build_dir, &staging.old_dir)
-        .context("failed to publish staged index")?;
+    {
+        let idx_dir = idx_dir.clone();
+        let build_dir = staging.build_dir.clone();
+        let old_dir = staging.old_dir.clone();
+        tokio::task::spawn_blocking(move || swap_staging_index(&idx_dir, &build_dir, &old_dir))
+            .await
+            .map_err(|error| anyhow::anyhow!("index publication task panicked: {error}"))?
+            .context("failed to publish staged index")?;
+    }
     staging.committed = true;
     // A published full build supersedes saved progress from any backend.
     let embeddings_reused = checkpoint
@@ -651,8 +668,8 @@ where
         large_skipped: discovery.large_skipped,
         large_skipped_paths: discovery.large_skipped_paths.clone(),
         error_skipped: discovery.error_skipped,
-        files_with_tree_sitter_errors: count_tree_sitter_error_files(&file_states),
-        files_using_tier0_fallback: count_tier0_fallback_files(&file_states),
+        files_with_tree_sitter_errors,
+        files_using_tier0_fallback,
         parse_errors,
         elapsed_secs: start.elapsed().as_secs_f64(),
     };
@@ -764,12 +781,17 @@ struct StoreHandle {
 }
 
 impl StoreHandle {
-    fn spawn(build_dir: PathBuf, embedding_identity: Option<(String, String)>) -> Self {
+    fn spawn(
+        build_dir: PathBuf,
+        embedding_identity: Option<(String, String)>,
+        cancellation: CancellationToken,
+    ) -> Self {
         // Capacity bounds in-flight windows to one being stored plus one
         // queued, applying backpressure to the embed stage if stores lag.
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let worker =
-            tokio::task::spawn_blocking(move || store_worker(&build_dir, embedding_identity, rx));
+        let worker = tokio::task::spawn_blocking(move || {
+            store_worker(&build_dir, embedding_identity, cancellation, rx)
+        });
         Self {
             tx,
             worker: Some(worker),
@@ -792,14 +814,19 @@ impl StoreHandle {
         file_hashes: Vec<crate::storage::metadata::StampedFileHash>,
         indexing_config: crate::config::IndexingConfig,
     ) -> Result<Duration> {
-        self.tx
+        if self
+            .tx
             .send(StoreCommand::Finish {
                 create_fallback_vector_store,
                 file_hashes,
                 indexing_config,
             })
             .await
-            .map_err(|_| anyhow::anyhow!("store worker stopped before finalization"))?;
+            .is_err()
+        {
+            self.join().await?;
+            anyhow::bail!("store worker stopped before finalization");
+        }
         self.join().await
     }
 
@@ -831,63 +858,86 @@ impl StoreHandle {
 /// the single BM25 commit and index certification — or at the first failure.
 /// A channel hangup without `Finish` means the build was abandoned; nothing
 /// is committed and the staging guard removes the directory.
+fn open_staging_metadata<'a>(
+    slot: &'a mut Option<MetadataStore>,
+    build_dir: &Path,
+    embedding_identity: &Option<(String, String)>,
+) -> Result<&'a MetadataStore> {
+    if slot.is_none() {
+        let store = MetadataStore::open(&build_dir.join(METADATA_DB))
+            .context("failed to open staging metadata store")?;
+        store.in_transaction(|store| {
+            if let Some((model_name, document_prefix)) = embedding_identity {
+                store
+                    .set_index_meta("model_name", model_name)
+                    .context("failed to store model_name")?;
+                store
+                    .set_index_meta("document_prefix", document_prefix)
+                    .context("failed to store document_prefix")?;
+            } else {
+                store
+                    .set_index_meta(INDEX_MODE_KEY, FULL_TEXT_ONLY_MODE)
+                    .context("failed to store index mode")?;
+            }
+            Ok(())
+        })?;
+        *slot = Some(store);
+    }
+    Ok(slot.as_ref().expect("metadata store initialized"))
+}
+
 fn store_worker(
     build_dir: &Path,
     embedding_identity: Option<(String, String)>,
+    cancellation: CancellationToken,
     mut rx: tokio::sync::mpsc::Receiver<StoreCommand>,
 ) -> Result<Duration> {
-    let setup_start = Instant::now();
-    let metadata_store = MetadataStore::open(&build_dir.join(METADATA_DB))
-        .context("failed to open staging metadata store")?;
-    if let Some((model_name, document_prefix)) = embedding_identity {
-        metadata_store
-            .set_index_meta("model_name", &model_name)
-            .context("failed to store model_name")?;
-        metadata_store
-            .set_index_meta("document_prefix", &document_prefix)
-            .context("failed to store document_prefix")?;
-    } else {
-        metadata_store
-            .set_index_meta(INDEX_MODE_KEY, FULL_TEXT_ONLY_MODE)
-            .context("failed to store index mode")?;
+    if cancellation.is_cancelled() {
+        return Ok(Duration::ZERO);
     }
-    let bm25_index = Bm25Index::open(&build_dir.join(BM25_SUBDIR))
-        .context("failed to open staging BM25 index")?;
-    // One writer for the whole build: a writer per window would pay creation,
-    // commit, and a merge-thread join for every window and serialize segment
-    // merges with embedding.
-    let bm25_writer = bm25_index
-        .begin_bulk_build()
-        .context("failed to open bulk BM25 writer")?;
-    let mut vector_store = None;
+    // Open staging stores lazily on the first window/finish command so early
+    // cancellations and zero-chunk runs avoid SQLite WAL fsyncs and Tantivy
+    // writer allocations/teardown altogether.
+    let mut metadata_store: Option<MetadataStore> = None;
+    let mut bm25_writer: Option<crate::storage::bm25::Bm25BulkWriter> = None;
+    let mut vector_writer: Option<crate::storage::vector::VectorBulkWriter> = None;
     let mut stored_dim = None;
-    let mut busy = setup_start.elapsed();
+    let mut busy = Duration::ZERO;
 
     while let Some(command) = rx.blocking_recv() {
         let command_start = Instant::now();
         match command {
             StoreCommand::Window(job) => {
+                cancellation.check()?;
+                let metadata_store =
+                    open_staging_metadata(&mut metadata_store, build_dir, &embedding_identity)?;
                 if job.chunks.is_empty() {
                     // Parse-error-only windows still need their file state and
                     // parse artifacts persisted if a later window has chunks.
-                    metadata_store
-                        .insert_file_states(&job.file_states)
-                        .context("failed to store file index states")?;
-                    metadata_store
-                        .insert_parse_artifacts_batch(&job.refs, &job.type_relations)
-                        .context("failed to store references and type relations")?;
+                    metadata_store.in_transaction(|store| {
+                        store
+                            .insert_file_states(&job.file_states)
+                            .context("failed to store file index states")?;
+                        store
+                            .insert_parse_artifacts_batch(&job.refs, &job.type_relations)
+                            .context("failed to store references and type relations")?;
+                        Ok(())
+                    })?;
                     busy += command_start.elapsed();
                     continue;
                 }
-                metadata_store
-                    .insert_chunks(&job.chunks)
-                    .context("failed to insert chunk metadata")?;
-                metadata_store
-                    .insert_file_states(&job.file_states)
-                    .context("failed to store file index states")?;
-                metadata_store
-                    .insert_parse_artifacts_batch(&job.refs, &job.type_relations)
-                    .context("failed to store references and type relations")?;
+                metadata_store.in_transaction(|store| {
+                    store
+                        .insert_chunks(&job.chunks)
+                        .context("failed to insert chunk metadata")?;
+                    store
+                        .insert_file_states(&job.file_states)
+                        .context("failed to store file index states")?;
+                    store
+                        .insert_parse_artifacts_batch(&job.refs, &job.type_relations)
+                        .context("failed to store references and type relations")?;
+                    Ok(())
+                })?;
 
                 if !job.embeddings.is_empty() {
                     if let Some(existing_dim) = stored_dim {
@@ -898,16 +948,19 @@ fn store_worker(
                             job.window_dim
                         );
                     } else {
-                        let store = VectorStore::open(&build_dir.join(VECTOR_DB), job.window_dim)
-                            .context("failed to open staging vector store")?;
+                        let writer = VectorStore::begin_bulk_build(
+                            &build_dir.join(VECTOR_DB),
+                            job.window_dim,
+                        )
+                        .context("failed to open staging vector bulk writer")?;
                         metadata_store
                             .set_index_meta("embedding_dim", &job.window_dim.to_string())
                             .context("failed to store embedding_dim")?;
-                        vector_store = Some(store);
+                        vector_writer = Some(writer);
                         stored_dim = Some(job.window_dim);
                     }
                 }
-                if let Some(vector_store) = vector_store.as_ref() {
+                if let Some(vector_writer) = vector_writer.as_mut() {
                     let batch: Vec<(&str, &[f32])> = job
                         .embeddings
                         .iter()
@@ -916,11 +969,22 @@ fn store_worker(
                     // The staging store is freshly created, so every chunk id
                     // is new and the re-insert defenses of insert_batch
                     // cannot match.
-                    vector_store
+                    vector_writer
                         .insert_batch_fresh(&batch)
                         .context("failed to insert vectors")?;
                 }
-                bm25_writer
+                let writer = match bm25_writer.as_mut() {
+                    Some(writer) => writer,
+                    None => {
+                        let bm25_index = Bm25Index::open(&build_dir.join(BM25_SUBDIR))
+                            .context("failed to open staging BM25 index")?;
+                        let writer = bm25_index
+                            .begin_bulk_build()
+                            .context("failed to open bulk BM25 writer")?;
+                        bm25_writer.insert(writer)
+                    }
+                };
+                writer
                     .insert_chunks(&job.chunks)
                     .context("failed to insert BM25 documents")?;
             }
@@ -929,6 +993,9 @@ fn store_worker(
                 file_hashes,
                 indexing_config,
             } => {
+                cancellation.check()?;
+                let metadata_store =
+                    open_staging_metadata(&mut metadata_store, build_dir, &embedding_identity)?;
                 // A provider returning no vectors is not expected, but
                 // preserve the empty-vector dimensionality fallback for a
                 // non-empty parsed corpus.
@@ -940,13 +1007,21 @@ fn store_worker(
                         .set_index_meta("embedding_dim", &fallback_dim.to_string())
                         .context("failed to store embedding_dim")?;
                 }
+                if let Some(writer) = vector_writer.take() {
+                    writer
+                        .finish()
+                        .context("failed to finalize staging vector sidecar")?;
+                }
                 // Commit the BM25 index once for the whole build.
                 // Certification stays last: it attests that every staged
                 // insert, BM25 included, landed.
-                bm25_writer
-                    .finish()
-                    .context("failed to commit BM25 index")?;
-                publish_index_certification(&metadata_store, &file_hashes, &indexing_config)
+                if let Some(writer) = bm25_writer.take() {
+                    writer.finish().context("failed to commit BM25 index")?;
+                } else {
+                    let _bm25_index = Bm25Index::open(&build_dir.join(BM25_SUBDIR))
+                        .context("failed to open staging BM25 index")?;
+                }
+                publish_index_certification(metadata_store, &file_hashes, &indexing_config)
                     .context("failed to publish index freshness metadata")?;
                 return Ok(busy + command_start.elapsed());
             }
@@ -980,191 +1055,41 @@ pub(crate) fn parse_discovered_files_parallel(
     Vec<(String, Vec<RawTypeRelation>)>,
     Vec<FileIndexState>,
 )> {
-    let config = Arc::new(config.clone());
-    let repo_root = Arc::new(repo_root.to_path_buf());
+    let rel_paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+    let outcomes = parse_paths_parallel(
+        &discovery.root_dir,
+        &rel_paths,
+        repo_root,
+        config,
+        cancellation,
+    )?;
 
-    struct ParsedFileResult {
-        chunks: Vec<Chunk>,
-        parse_error: Option<FileError>,
-        file_hash: Option<crate::storage::metadata::StampedFileHash>,
-        refs: Option<(String, Vec<RawReference>)>,
-        type_relations: Option<(String, Vec<RawTypeRelation>)>,
-        file_state: Option<FileIndexState>,
-    }
-
-    let results: Vec<ParsedFileResult> = files
-        .par_iter()
-        .map(|file| {
-            if cancellation.is_cancelled() {
-                return ParsedFileResult {
-                    chunks: Vec::new(),
-                    parse_error: None,
-                    file_hash: None,
-                    refs: None,
-                    type_relations: None,
-                    file_state: None,
-                };
-            }
-
-            let (source, stamp) = match super::file_stamp::read_source_with_stamp_at(
-                &discovery.root_dir,
-                Path::new(&file.relative_path),
-            ) {
-                Ok(source) => source,
-                Err(err) => {
-                    warn!(
-                        file = %file.relative_path,
-                        error = %err,
-                        "failed to read file for parsing"
-                    );
-                    return ParsedFileResult {
-                        chunks: Vec::new(),
-                        parse_error: Some(FileError {
-                            file_path: file.relative_path.clone(),
-                            error: err.to_string(),
-                        }),
-                        file_hash: None,
-                        refs: None,
-                        type_relations: None,
-                        file_state: None,
-                    };
-                }
-            };
-
-            let language = detect_language_for_path(&file.absolute_path);
-            let stamp = stamp.filter(|_| language != Language::Rst);
-
-            // RST files need preprocessing before chunking, but refs
-            // come from the raw source, so they can't share a single parse.
-            // The hash is computed before the parse so the error branch can
-            // store the hash of the source that was actually attempted;
-            // otherwise a parse-failing RST file looks modified on every
-            // update and is re-parsed forever.
-            let hash;
-            let parsed = if language == Language::Rst {
-                let refs = parsing::parse_and_extract_references_for_path(
-                    &source,
-                    &file.relative_path,
-                    language,
-                );
-                let normalized_source = match parsing::sphinx::preprocess_rst_with_limit(
-                    &source,
-                    &file.absolute_path,
-                    repo_root.as_path(),
-                    config.indexing.max_file_size_bytes,
-                ) {
-                    Ok(preprocessed) => Some(preprocessed),
-                    Err(err) => {
-                        warn!(
-                            file = %file.relative_path,
-                            error = %err,
-                            "failed to preprocess rst; falling back to raw source"
-                        );
-                        None
-                    }
-                };
-                let src = normalized_source.as_deref().unwrap_or(&source);
-                hash = content_hash(src);
-                parsing::parse_file_with_diagnostics(
-                    src,
-                    &file.relative_path,
-                    language,
-                    &config.indexing,
-                )
-                .map(|(chunks, _ignored_refs, diagnostics)| (chunks, refs, diagnostics))
-            } else {
-                hash = content_hash(&source);
-                parsing::parse_file_with_diagnostics(
-                    &source,
-                    &file.relative_path,
-                    language,
-                    &config.indexing,
-                )
-            };
-
-            match parsed {
-                Ok((chunks, refs, diagnostics)) => {
-                    let language = chunks.first().map_or(language, |chunk| chunk.language);
-                    let chunk_count = chunks.len() as u64;
-                    let type_relations = parsing::type_relations::extract_type_relations(&chunks);
-                    debug!(
-                        file = %file.relative_path,
-                        chunks = chunk_count,
-                        refs = refs.len(),
-                        type_relations = type_relations.len(),
-                        "parsed file"
-                    );
-                    ParsedFileResult {
-                        chunks,
-                        parse_error: None,
-                        file_hash: Some((file.relative_path.clone(), hash, stamp)),
-                        refs: (!refs.is_empty()).then_some((file.relative_path.clone(), refs)),
-                        type_relations: (!type_relations.is_empty())
-                            .then_some((file.relative_path.clone(), type_relations)),
-                        file_state: Some(FileIndexState {
-                            file_path: file.relative_path.clone(),
-                            language: language.to_string(),
-                            status: FileIndexStatus::Indexed,
-                            tree_has_error: diagnostics.tree_has_error,
-                            tier0_fallback: diagnostics.used_tier0_fallback,
-                            chunk_count,
-                        }),
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        file = %file.relative_path,
-                        error = %err,
-                        "parse error"
-                    );
-                    ParsedFileResult {
-                        chunks: Vec::new(),
-                        parse_error: Some(FileError {
-                            file_path: file.relative_path.clone(),
-                            error: err.to_string(),
-                        }),
-                        file_hash: Some((file.relative_path.clone(), hash, stamp)),
-                        refs: None,
-                        type_relations: None,
-                        file_state: Some(FileIndexState {
-                            file_path: file.relative_path.clone(),
-                            language: language.to_string(),
-                            status: FileIndexStatus::ParseError,
-                            tree_has_error: false,
-                            tier0_fallback: false,
-                            chunk_count: 0,
-                        }),
-                    }
-                }
-            }
-        })
-        .collect();
-
-    cancellation.check()?;
-
-    // Flatten results into chunks, errors, file hashes, and references.
     let mut all_chunks = Vec::new();
     let mut parse_errors = Vec::new();
     let mut file_hashes = Vec::new();
     let mut all_refs = Vec::new();
     let mut all_type_relations = Vec::new();
     let mut file_states = Vec::new();
-    for result in results {
-        all_chunks.extend(result.chunks);
-        if let Some(error) = result.parse_error {
-            parse_errors.push(error);
-        }
-        if let Some(file_hash) = result.file_hash {
-            file_hashes.push(file_hash);
-        }
-        if let Some(file_refs) = result.refs {
-            all_refs.push(file_refs);
-        }
-        if let Some(type_relations) = result.type_relations {
-            all_type_relations.push(type_relations);
-        }
-        if let Some(file_state) = result.file_state {
-            file_states.push(file_state);
+    for outcome in outcomes {
+        match outcome {
+            ParsedFileOutcome::Parsed { file, parse_error } => {
+                let file = *file;
+                all_chunks.extend(file.chunks);
+                if let Some(error) = parse_error {
+                    parse_errors.push(error);
+                }
+                file_hashes.push((file.path.clone(), file.hash, file.stamp));
+                if !file.references.is_empty() {
+                    all_refs.push((file.path.clone(), file.references));
+                }
+                if !file.type_relations.is_empty() {
+                    all_type_relations.push((file.path.clone(), file.type_relations));
+                }
+                file_states.push(file.state);
+            }
+            ParsedFileOutcome::ReadError { file_path, error } => {
+                parse_errors.push(FileError { file_path, error });
+            }
         }
     }
 
@@ -1251,7 +1176,7 @@ pub(crate) fn recover_index_directories(idx_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn swap_staging_index(idx_dir: &Path, build_dir: &Path, old_dir: &Path) -> Result<()> {
+pub(crate) fn swap_staging_index(idx_dir: &Path, build_dir: &Path, old_dir: &Path) -> Result<()> {
     if old_dir.exists() {
         std::fs::remove_dir_all(old_dir)
             .with_context(|| format!("failed to remove old index: {}", old_dir.display()))?;
@@ -1271,9 +1196,17 @@ fn swap_staging_index(idx_dir: &Path, build_dir: &Path, old_dir: &Path) -> Resul
         return Err(error)
             .with_context(|| format!("failed to publish staging index as {}", idx_dir.display()));
     }
-    if old_dir.exists() {
-        std::fs::remove_dir_all(old_dir)
-            .with_context(|| format!("failed to remove old index: {}", old_dir.display()))?;
+    if old_dir.exists()
+        && let Err(error) = std::fs::remove_dir_all(old_dir)
+    {
+        // The new index is already live at `idx_dir`. A concurrent reader
+        // holding an open handle in `old_dir` (especially on Windows) must not
+        // fail the already-published build; startup recovery cleans it up.
+        warn!(
+            path = %old_dir.display(),
+            %error,
+            "published new index, but could not immediately remove previous index directory"
+        );
     }
     Ok(())
 }
@@ -1292,12 +1225,14 @@ fn publish_index_certification(
         .iter()
         .map(|(path, hash, stamp)| (path.as_str(), hash.as_str(), stamp.as_deref()))
         .collect();
-    metadata_store
-        .set_file_hashes_with_stamps(&borrowed)
-        .context("failed to store file hashes")?;
-    super::freshness::record_index_snapshot(metadata_store, indexing_config)
-        .context("failed to store index freshness metadata")?;
-    Ok(())
+    metadata_store.in_transaction(|store| {
+        store
+            .set_file_hashes_with_stamps(&borrowed)
+            .context("failed to store file hashes")?;
+        super::freshness::record_index_snapshot(store, indexing_config)
+            .context("failed to store index freshness metadata")?;
+        Ok(())
+    })
 }
 
 pub(crate) fn count_tree_sitter_error_files(file_states: &[FileIndexState]) -> usize {
@@ -1321,6 +1256,7 @@ mod tests;
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+    use crate::embedding::EmbeddingError;
     use crate::embedding::test_helpers::{CheckpointProvider, MockProvider};
     use crate::retrieval::search_service::SearchContext;
     use crate::types::SearchFilters;
@@ -1344,12 +1280,10 @@ mod resume_tests {
         }
     }
 
-    /// Read actual stored bytes, not search distances, to compare builds exactly.
-    fn vectors(idx_dir: &Path) -> Vec<(String, Vec<u8>)> {
-        let connection = rusqlite::Connection::open(idx_dir.join(VECTOR_DB)).unwrap();
-        connection.prepare(
-            "SELECT m.chunk_id, v.embedding FROM chunk_id_map m JOIN vec_chunks v ON m.rowid = v.rowid ORDER BY m.chunk_id"
-        ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    /// Read actual stored vectors, not search distances, to compare builds exactly.
+    fn vectors(idx_dir: &Path) -> Vec<(String, Vec<f32>)> {
+        let store = VectorStore::open_existing_readonly(&idx_dir.join(VECTOR_DB), 2).unwrap();
+        store.read_all_vectors().unwrap()
     }
 
     async fn windowed(
@@ -1642,9 +1576,11 @@ mod resume_tests {
                 .iter()
                 .any(|text| saved_texts.contains(text))
         );
-        assert!(vectors(&index_dir(root.path())).iter().all(|(_, bytes)| {
-            *bytes == [0.25_f32.to_le_bytes(), (-0.5_f32).to_le_bytes()].concat()
-        }));
+        assert!(
+            vectors(&index_dir(root.path()))
+                .iter()
+                .all(|(_, values)| *values == [0.25_f32, -0.5_f32])
+        );
         assert!(!root.path().join(".vera.resume").exists());
         server.abort();
     }

@@ -24,83 +24,14 @@ use crate::retrieval::ranking::is_path_weighted_query;
 use crate::retrieval::reranker::{Reranker, rerank_results};
 use crate::retrieval::vector::{
     VectorSearchError, search_vector_with_cached_stores_filtered_timed,
-    search_vector_with_cached_stores_timed, search_vector_with_stores_timed,
+    search_vector_with_cached_stores_post_filtered_timed, search_vector_with_cached_stores_timed,
+    search_vector_with_stores_timed,
 };
 use crate::storage::bm25::Bm25Index;
 use crate::storage::eligibility::{EligibilityMap, is_map_evaluable, resolve_query_eligibility};
 use crate::storage::metadata::MetadataStore;
-use crate::storage::vector::{MAX_KNN_K, VectorStore};
+use crate::storage::vector::VectorStore;
 use crate::types::{SearchFilters, SearchResult};
-
-fn emit_vec0_truncation_warning(
-    is_flat: bool,
-    index_count: usize,
-    clamped_requested: usize,
-    fetched: usize,
-    filters_empty: bool,
-    filter_has_matches: bool,
-) {
-    if !should_emit_vec0_truncation_warning(
-        is_flat,
-        index_count,
-        clamped_requested,
-        fetched,
-        filters_empty,
-        filter_has_matches,
-    ) {
-        return;
-    }
-    if filters_empty {
-        warn!(
-            backend = "vec0",
-            index_count = index_count,
-            requested = clamped_requested,
-            cap = MAX_KNN_K,
-            "vec0 vector search truncated at sqlite-vec KNN cap (4096); results may be incomplete. Use the default flat vector scan (unset VERA_VECTOR_SCAN) for complete results"
-        );
-    } else {
-        warn!(
-            backend = "vec0",
-            index_count = index_count,
-            requested = clamped_requested,
-            cap = MAX_KNN_K,
-            "vec0 vector search truncated at sqlite-vec KNN cap (4096) with active filters; results may be incomplete. Use the default flat vector scan (unset VERA_VECTOR_SCAN) for complete results"
-        );
-    }
-}
-
-/// Whether a vec0 truncation warning should be emitted.
-///
-/// Pinned decision matrix (VAL-FILTER-008):
-/// - Only vec0 (flat never warns)
-/// - Only when index > cap and the request was actually clamped at the cap
-/// - For filtered queries, only when the filter matches at least one chunk index-wide
-///   (true negatives stay quiet, including scope/include_generated filtered negatives)
-/// - For unfiltered queries, the truncated case indicates plausible loss (deep limit)
-/// - Below-cap indexes never warn (pool clamped to index size first)
-pub(crate) fn should_emit_vec0_truncation_warning(
-    is_flat: bool,
-    index_count: usize,
-    clamped_requested: usize,
-    fetched: usize,
-    filters_empty: bool,
-    filter_has_matches: bool,
-) -> bool {
-    if is_flat {
-        return false;
-    }
-    if index_count <= MAX_KNN_K {
-        return false;
-    }
-    let truncated = clamped_requested > MAX_KNN_K && fetched == MAX_KNN_K;
-    if !truncated {
-        return false;
-    }
-    if filters_empty {
-        return true;
-    }
-    filter_has_matches
-}
 
 /// Open search stores reused for the active index directory.
 pub(crate) struct SearchStores {
@@ -117,6 +48,8 @@ pub(crate) struct SearchStores {
     cached_index_meta: Mutex<Option<CachedIndexMeta>>,
     open_stamp: MetadataDbStamp,
     eligibility: Mutex<Option<CachedEligibility>>,
+    #[cfg(test)]
+    eligibility_builds: std::sync::atomic::AtomicUsize,
 }
 
 struct CachedEligibility {
@@ -140,36 +73,60 @@ pub(crate) struct CachedIndexMeta {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct MetadataDbStamp {
-    db_len: Option<u64>,
-    db_mtime: Option<SystemTime>,
-    wal_len: Option<u64>,
-    wal_mtime: Option<SystemTime>,
+struct FileStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
-fn metadata_db_stamp(db_path: &Path) -> MetadataDbStamp {
-    // WAL-mode commits append to the -wal file without touching the main
-    // database file until a checkpoint, so both files must contribute.
-    let wal_path = db_path.with_file_name(format!(
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(FileStamp {
+        len: metadata.len(),
+        mtime: metadata.modified().ok(),
+        #[cfg(unix)]
+        dev: metadata.dev(),
+        #[cfg(unix)]
+        ino: metadata.ino(),
+    })
+}
+
+fn wal_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_file_name(format!(
         "{}-wal",
         db_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
-    ));
-    let stats = |path: &Path| {
-        std::fs::metadata(path)
-            .ok()
-            .map(|metadata| (metadata.len(), metadata.modified().ok()))
-    };
-    let (db_len, db_mtime) = stats(db_path).map_or((None, None), |(len, mtime)| (Some(len), mtime));
-    let (wal_len, wal_mtime) =
-        stats(&wal_path).map_or((None, None), |(len, mtime)| (Some(len), mtime));
+    ))
+}
+
+fn wal_file_stamp(path: &Path) -> Option<FileStamp> {
+    // A missing WAL and a 0-byte WAL represent identical committed state;
+    // read-only SQLite opens can create/remove 0-byte WAL files.
+    let stamp = file_stamp(path)?;
+    (stamp.len > 0).then_some(stamp)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MetadataDbStamp {
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
+}
+
+fn metadata_db_stamp(db_path: &Path) -> MetadataDbStamp {
+    // WAL-mode commits append to the -wal file without touching the main
+    // database file until a checkpoint, so both files (and Unix dev/ino)
+    // must contribute.
+    let wal_path = wal_path_for(db_path);
     MetadataDbStamp {
-        db_len,
-        db_mtime,
-        wal_len,
-        wal_mtime,
+        db: file_stamp(db_path),
+        wal: wal_file_stamp(&wal_path),
     }
 }
 
@@ -181,18 +138,15 @@ struct CachedVectorStore {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VectorStoreStamp {
-    db_len: Option<u64>,
-    db_mtime: Option<SystemTime>,
-    manifest_mtime: Option<SystemTime>,
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
+    manifest: Option<FileStamp>,
     manifest_generation: Option<u64>,
 }
 
 fn vector_store_stamp(vector_path: &Path) -> VectorStoreStamp {
-    let db_metadata = std::fs::metadata(vector_path).ok();
+    let wal_path = wal_path_for(vector_path);
     let manifest_path = vector_path.with_file_name("vectors.manifest");
-    let manifest_mtime = std::fs::metadata(&manifest_path)
-        .and_then(|metadata| metadata.modified())
-        .ok();
     let manifest_generation = std::fs::read(&manifest_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -202,9 +156,9 @@ fn vector_store_stamp(vector_path: &Path) -> VectorStoreStamp {
                 .and_then(serde_json::Value::as_u64)
         });
     VectorStoreStamp {
-        db_len: db_metadata.as_ref().map(std::fs::Metadata::len),
-        db_mtime: db_metadata.and_then(|metadata| metadata.modified().ok()),
-        manifest_mtime,
+        db: file_stamp(vector_path),
+        wal: wal_file_stamp(&wal_path),
+        manifest: file_stamp(&manifest_path),
         manifest_generation,
     }
 }
@@ -212,6 +166,9 @@ fn vector_store_stamp(vector_path: &Path) -> VectorStoreStamp {
 impl SearchStores {
     pub(crate) fn open(index_dir: &Path) -> Result<Self> {
         let metadata_path = index_dir.join("metadata.db");
+        // Capture stamp BEFORE opening handles so concurrent swaps/commits
+        // during open invalidate this instance rather than certifying stale handles.
+        let open_stamp = metadata_db_stamp(&metadata_path);
         let completeness_metadata = MetadataStore::open_existing(&metadata_path)
             .context("failed to open index completeness metadata")?;
         // Preserve the repair hint even if an interrupted update left the
@@ -220,12 +177,11 @@ impl SearchStores {
             index_dir,
             &completeness_metadata,
         )?;
-        let bm25 = Bm25Index::open(&index_dir.join("bm25"))
+        let bm25 = Bm25Index::open_existing(&index_dir.join("bm25"))
             .context("failed to open BM25 index for search")?;
         let bm25_metadata = super::open_search_metadata(index_dir)?;
         let vector_metadata = MetadataStore::open_existing(&metadata_path)
             .context("failed to open vector metadata store for search")?;
-        let open_stamp = metadata_db_stamp(&metadata_path);
         Ok(Self {
             bm25,
             bm25_metadata: Mutex::new(bm25_metadata),
@@ -238,6 +194,8 @@ impl SearchStores {
             cached_index_meta: Mutex::new(None),
             open_stamp,
             eligibility: Mutex::new(None),
+            #[cfg(test)]
+            eligibility_builds: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -356,6 +314,9 @@ impl SearchStores {
         }
         let map = EligibilityMap::build(&self.metadata_path, &self.vector_path)
             .context("failed to build eligibility map")?;
+        #[cfg(test)]
+        self.eligibility_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let arc = Arc::new(map);
         let mut guard = self
             .eligibility
@@ -367,6 +328,12 @@ impl SearchStores {
             vector_stamp: vec_stamp,
         });
         Ok(arc)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eligibility_build_count(&self) -> usize {
+        self.eligibility_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -382,6 +349,8 @@ impl SearchStores {
             .vector
             .lock()
             .map_err(|_| anyhow::anyhow!("vector store cache lock poisoned"))?;
+        // Capture stamp BEFORE opening so concurrent updates during open
+        // invalidate this cached handle on the next lookup.
         let stamp = vector_store_stamp(&self.vector_path);
         if let Some(cached_store) = cached.as_ref()
             && cached_store.dim == dim
@@ -391,9 +360,9 @@ impl SearchStores {
         }
 
         let store = Arc::new(Mutex::new(
-            VectorStore::open(&self.vector_path, dim).context("failed to open vector store")?,
+            VectorStore::open_existing_readonly(&self.vector_path, dim)
+                .context("failed to open vector store")?,
         ));
-        let stamp = vector_store_stamp(&self.vector_path);
         *cached = Some(CachedVectorStore {
             dim,
             stamp,
@@ -568,7 +537,14 @@ async fn search_hybrid_inner(
     stores: Option<Arc<SearchStores>>,
 ) -> Result<(Vec<SearchResult>, HybridTimings), HybridSearchError> {
     if stores.is_none() {
-        super::open_search_metadata(index_dir)?;
+        let check_dir = index_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || super::open_search_metadata(&check_dir))
+            .await
+            .map_err(|e| {
+                HybridSearchError::PipelineError(anyhow::anyhow!(
+                    "metadata validation task panicked: {e}"
+                ))
+            })??;
     }
     let query_type = classify_query(bm25_query);
     let query_params = params_for_query_type(query_type);
@@ -599,7 +575,7 @@ async fn search_hybrid_inner(
                         bm25_candidates,
                     )
                 }),
-            None => Bm25Index::open(&bm25_dir)
+            None => Bm25Index::open_existing(&bm25_dir)
                 .context("failed to open BM25 index for search")
                 .and_then(|index| {
                     let store = MetadataStore::open_existing(&metadata_path)
@@ -617,171 +593,158 @@ async fn search_hybrid_inner(
     });
 
     // Run vector search concurrently on the async runtime.
-    // Flat vs vec0 handling: flat honors the requested depth up to the real index size,
-    // vec0 is bounded by MAX_KNN_K. For filtered queries on the flat path we fetch the
-    // entire index so a low-ranking island is reachable independent of rank position.
-    // The pool sizing never requests more candidates than the index holds, keeping
-    // below-cap indexes quiet and preventing spurious truncation warnings.
-    // Regression bisect (issue #197 correction comment 5485896644): re-measured
-    // 072c725 mean p50 7.879 ms / p95 60.880 ms (same-host, 3 runs) vs fc20352
-    // 11.694 / 124.825 (+48%/+105%, nDCG parity). LRU thrashing hypothesis
-    // rejected by deterministic task-order simulation (1251 tasks, 63 repos,
-    // 62 switches, hit rate 95% at capacities 4/63 — grouped order, not
-    // round-robin). Dominant warm regression is per-query vector-store
-    // reopen: this function previously opened the vector store twice per
-    // query (once for is_flat/index_count sizing, once for the search), each
-    // doing a manifest JSON read + stamp check. Deduplicate to a single
-    // open per query to save the ~0.02–0.05 ms manifest stall and halve lock
-    // contention on large indexes.
+    // The flat SIMD store honors the requested depth up to the real index size.
+    // For filtered queries that cannot use filter-during-scan we fetch the
+    // entire index so a low-ranking island is reachable independent of rank
+    // position. The pool sizing never requests more candidates than the index
+    // holds.
     let vector_start = Instant::now();
 
-    // Deduplicate vector-store open: single successful open supplies both
-    // backend detection (is_flat, index_count) and the later vector search.
-    // This halves manifest reads + Mutex contention per warm query while
-    // preserving stamp-guarded staleness (the single open already checked).
-    // Retain the original error as context so failures remain debuggable
-    // (fallback to BM25 is unchanged; the error is surfaced via the warn! log
-    // and the BothFailed variant).
-    let mut vector_store_error: Option<anyhow::Error> = None;
-    let vector_store_cached: Option<Arc<Mutex<VectorStore>>> = match &stores {
-        Some(s) => match s.vector_store(stored_dim) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                vector_store_error = Some(e);
+    // Deduplicate vector-store open and offload blocking SQLite/filesystem I/O
+    // onto `spawn_blocking` so Tokio async workers are never stalled.
+    let need_eligibility_map =
+        filter_during_scan_enabled && !filters.is_empty() && is_map_evaluable(filters);
+    let prep = {
+        let stores_for_prep = stores.clone();
+        let index_dir_for_prep = index_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut vector_store_error: Option<anyhow::Error> = None;
+            let vector_store_cached: Option<Arc<Mutex<VectorStore>>> = match &stores_for_prep {
+                Some(s) => match s.vector_store(stored_dim) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        vector_store_error = Some(e);
+                        None
+                    }
+                },
+                None => None,
+            };
+            let vector_store_direct: Option<VectorStore> = if stores_for_prep.is_none() {
+                match VectorStore::open_existing_readonly(
+                    &index_dir_for_prep.join("vectors.db"),
+                    stored_dim,
+                ) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        vector_store_error = Some(e);
+                        None
+                    }
+                }
+            } else {
                 None
-            }
-        },
-        None => None,
-    };
-    let vector_store_direct: Option<VectorStore> = if stores.is_none() {
-        match VectorStore::open(&index_dir.join("vectors.db"), stored_dim) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                vector_store_error = Some(e);
+            };
+            let vector_count: Option<Result<u64>> =
+                match (&vector_store_cached, &vector_store_direct) {
+                    (Some(vs), _) => match vs.lock() {
+                        Ok(g) => Some(g.count()),
+                        Err(_) => Some(Err(anyhow::anyhow!("vector store lock poisoned"))),
+                    },
+                    (None, Some(vs)) => Some(vs.count()),
+                    _ => None,
+                };
+            let vectors_missing = matches!(vector_count, Some(Ok(0)))
+                && index_has_chunks(stores_for_prep.as_deref(), &index_dir_for_prep);
+            let eligibility_map = if need_eligibility_map {
+                stores_for_prep
+                    .as_ref()
+                    .and_then(|s| s.eligibility_map().ok())
+            } else {
                 None
-            }
-        }
-    } else {
-        None
+            };
+            (
+                vector_store_error,
+                vector_store_cached,
+                vector_store_direct,
+                vector_count,
+                vectors_missing,
+                eligibility_map,
+            )
+        })
+        .await
+        .map_err(|e| {
+            HybridSearchError::PipelineError(anyhow::anyhow!(
+                "vector store preparation task panicked: {e}"
+            ))
+        })?
     };
-    // `None` when no store could be read: the search runs unclamped and
-    // reports the store error itself. A failed count clamps to zero.
-    let (is_flat, vector_count) = match (&vector_store_cached, &vector_store_direct) {
-        (Some(vs), _) => vs
-            .lock()
-            .ok()
-            .map(|g| (g.is_flat(), Some(g.count())))
-            .unwrap_or((true, None)),
-        (None, Some(vs)) => (vs.is_flat(), Some(vs.count())),
-        _ => (true, None),
+    let (
+        vector_store_error,
+        vector_store_cached,
+        vector_store_direct,
+        vector_count,
+        vectors_missing,
+        eligibility_map,
+    ) = prep;
+
+    // Propagate vector count failures as degraded search (semantic fallback)
+    // instead of silently clamping `index_count = 0` and returning empty success.
+    let (index_count, vector_count_error) = match vector_count {
+        Some(Ok(count)) => (count as usize, None),
+        Some(Err(err)) => (0, Some(err)),
+        None => (usize::MAX, None),
     };
-    let index_count = match &vector_count {
-        Some(Ok(count)) => *count as usize,
-        Some(Err(_)) => 0,
-        None => usize::MAX,
-    };
-    // Indexing stores a vector for every chunk, so chunks over an empty vector
-    // store mean the vector database was lost or emptied.
-    let vectors_missing =
-        matches!(vector_count, Some(Ok(0))) && index_has_chunks(stores.as_deref(), index_dir);
 
     // Filter-during-scan fast path (default ON since PR #268, overridable via config+env).
     // When eligible, this builds (or reuses) the per-store EligibilityMap,
-    // resolves the query's path/language eligibility via the DISTINCT table,
+    // resolves the query's path/language/scope/generated eligibility,
     // and scans only eligible rows, hydrating only top-K.
-    // Any doubt (stale map, resolution error, generation mismatch, vec0)
-    // falls back to the legacy whole-index fetch below.
+    // Any doubt (stale map, resolution error, generation mismatch)
+    // falls back to the paged post-filtered fetch below.
     let mut optimized_outcome: Option<Result<(Vec<SearchResult>, Duration), VectorSearchError>> =
-        None;
-    #[allow(
-        clippy::collapsible_if,
-        reason = "Keep cached-store availability separate from filter eligibility so fallback cases remain explicit."
-    )]
-    if filter_during_scan_enabled && !filters.is_empty() && is_flat && is_map_evaluable(filters) {
-        if let Some(stores_arc) = &stores {
-            // Eligibility map is per-store+generation, lazily built on first
-            // supported filtered query and invalidated via MetadataDbStamp and
-            // VectorStoreStamp (generation/manifest).
-            match stores_arc.eligibility_map() {
-                Ok(map) => {
-                    match resolve_query_eligibility(&map, filters) {
-                        Ok(query_elig) if query_elig.is_empty() => {
-                            // Honest empty: nothing can match, no scan, no warning.
-                            optimized_outcome = Some(Ok((Vec::new(), Duration::ZERO)));
+        vector_count_error.map(|err| {
+            Err(VectorSearchError::StorageError(
+                err.context("failed to read vector store count"),
+            ))
+        });
+    if optimized_outcome.is_none()
+        && need_eligibility_map
+        && let (Some(stores_arc), Some(map)) = (&stores, eligibility_map)
+    {
+        match resolve_query_eligibility(&map, filters) {
+            Ok(query_elig) if query_elig.is_empty() => {
+                // Honest empty: nothing can match, no scan, no warning.
+                optimized_outcome = Some(Ok((Vec::new(), Duration::ZERO)));
+            }
+            Ok(query_elig) => {
+                // Limit for filtered scan: same candidate pool that an
+                // unfiltered query would have used, clamped to the index.
+                let filtered_limit = vector_candidates.min(index_count);
+                if let Some(cached_vs) = &vector_store_cached {
+                    let filtered_res = search_vector_with_cached_stores_filtered_timed(
+                        Arc::clone(cached_vs),
+                        Arc::clone(&stores_arc.vector_metadata),
+                        provider,
+                        vector_query,
+                        filtered_limit,
+                        map,
+                        query_elig,
+                    )
+                    .await;
+                    match filtered_res {
+                        Ok(ok) => optimized_outcome = Some(Ok(ok)),
+                        Err(crate::retrieval::vector::VectorSearchError::EligibilityDoubt(_)) => {
+                            // Any eligibility doubt (stale/corrupted/inconsistent/IO) -> post-filtered fallback
+                            optimized_outcome = None;
                         }
-                        Ok(query_elig) => {
-                            // Limit for filtered scan: same candidate pool that an
-                            // unfiltered query would have used, clamped to the index.
-                            // This keeps hydration to 1-2 batches (filtered top-K)
-                            // instead of 567 batches for a 509k index.
-                            let filtered_limit = vector_candidates.min(index_count);
-                            if let Some(cached_vs) = &vector_store_cached {
-                                let filtered_res = search_vector_with_cached_stores_filtered_timed(
-                                    Arc::clone(cached_vs),
-                                    Arc::clone(&stores_arc.vector_metadata),
-                                    provider,
-                                    vector_query,
-                                    filtered_limit,
-                                    map,
-                                    query_elig,
-                                )
-                                .await;
-                                match filtered_res {
-                                Ok(ok) => optimized_outcome = Some(Ok(ok)),
-                                Err(crate::retrieval::vector::VectorSearchError::EligibilityDoubt(_)) => {
-                                    // Any eligibility doubt (stale/corrupted/inconsistent/IO) -> legacy whole-index fetch
-                                    optimized_outcome = None;
-                                }
-                                Err(e) => {
-                                    optimized_outcome = Some(Err(e));
-                                }
-                            }
-                            }
-                        }
-                        Err(_) => {
-                            // Resolution doubt -> fallback
+                        Err(e) => {
+                            optimized_outcome = Some(Err(e));
                         }
                     }
                 }
-                Err(_) => {
-                    // Missing/stale/inconsistent map -> fallback
-                }
+            }
+            Err(_) => {
+                // Resolution doubt -> fallback
             }
         }
     }
 
     let vector_outcome = if let Some(outcome) = optimized_outcome {
         outcome
-    } else {
-        let vector_fetch = if filters.is_empty() {
-            // Unfiltered: use the query-type-aware candidate count, clamped to the index.
-            let base = vector_candidates.min(index_count);
-            if is_flat { base } else { base.min(MAX_KNN_K) }
-        } else if is_flat {
-            // Flat filtered: fetch the whole index so post-filtering can reach any chunk.
-            index_count
-        } else {
-            // vec0 filtered: fetch as many as the backend allows (cap) to maximize recall.
-            index_count.min(MAX_KNN_K)
-        };
-
-        // Use the shared candidate_pool helper so the diagnostic cap arithmetic cannot drift from the
-        // vector layer's actual fetching logic.
-        let (clamped_requested, fetched_for_diag) =
-            crate::retrieval::vector::candidate_pool(vector_fetch, index_count, is_flat);
-        let needs_filter_matches = !filters.is_empty()
-            && should_emit_vec0_truncation_warning(
-                is_flat,
-                index_count,
-                clamped_requested,
-                fetched_for_diag,
-                false,
-                true,
-            );
-
+    } else if filters.is_empty() {
+        let vector_fetch = vector_candidates.min(index_count);
         match (stores, vector_store_cached, vector_store_direct) {
             (Some(stores), Some(vector_store), _) => {
-                match search_vector_with_cached_stores_timed(
+                search_vector_with_cached_stores_timed(
                     Arc::clone(&vector_store),
                     Arc::clone(&stores.vector_metadata),
                     provider,
@@ -789,33 +752,6 @@ async fn search_hybrid_inner(
                     vector_fetch,
                 )
                 .await
-                {
-                    Ok((mut results, embed_elapsed)) => {
-                        if !filters.is_empty() {
-                            results.retain(|result| filters.matches(result));
-                        }
-                        let has_matches = if needs_filter_matches {
-                            stores
-                                .vector_metadata
-                                .lock()
-                                .ok()
-                                .and_then(|m| m.has_filter_matches(filters).ok())
-                                .unwrap_or(false)
-                        } else {
-                            false
-                        };
-                        emit_vec0_truncation_warning(
-                            is_flat,
-                            index_count,
-                            clamped_requested,
-                            fetched_for_diag,
-                            filters.is_empty(),
-                            has_matches,
-                        );
-                        Ok((results, embed_elapsed))
-                    }
-                    Err(err) => Err(err),
-                }
             }
             (Some(_), None, _) => Err(VectorSearchError::StorageError(
                 vector_store_error
@@ -828,7 +764,7 @@ async fn search_hybrid_inner(
                         .context("failed to open metadata store");
                 match vector_metadata_result {
                     Ok(vector_metadata) => {
-                        match search_vector_with_stores_timed(
+                        search_vector_with_stores_timed(
                             &vector_store,
                             &vector_metadata,
                             provider,
@@ -836,28 +772,63 @@ async fn search_hybrid_inner(
                             vector_fetch,
                         )
                         .await
-                        {
-                            Ok((mut results, embed_elapsed)) => {
-                                if !filters.is_empty() {
-                                    results.retain(|result| filters.matches(result));
-                                }
-                                let has_matches = if needs_filter_matches {
-                                    vector_metadata.has_filter_matches(filters).unwrap_or(false)
-                                } else {
-                                    false
-                                };
-                                emit_vec0_truncation_warning(
-                                    is_flat,
-                                    index_count,
-                                    clamped_requested,
-                                    fetched_for_diag,
-                                    filters.is_empty(),
-                                    has_matches,
-                                );
-                                Ok((results, embed_elapsed))
-                            }
-                            Err(err) => Err(err),
-                        }
+                    }
+                    Err(err) => Err(VectorSearchError::StorageError(err)),
+                }
+            }
+            (None, _, None) => Err(VectorSearchError::StorageError(
+                vector_store_error
+                    .map(|e| e.context("failed to open vector store"))
+                    .unwrap_or_else(|| anyhow::anyhow!("failed to open vector store")),
+            )),
+        }
+    } else {
+        // Filtered fallback: scan up to `index_count` but hydrate in bounded
+        // pages and stop once `filtered_limit` matching results are found,
+        // maintaining parity with filter-during-scan without dumping the entire
+        // corpus into RRF.
+        let filtered_limit = vector_candidates.min(index_count);
+        match (stores, vector_store_cached, vector_store_direct) {
+            (Some(stores), Some(vector_store), _) => {
+                search_vector_with_cached_stores_post_filtered_timed(
+                    Arc::clone(&vector_store),
+                    Arc::clone(&stores.vector_metadata),
+                    provider,
+                    vector_query,
+                    index_count,
+                    filtered_limit,
+                    filters.clone(),
+                )
+                .await
+            }
+            (Some(_), None, _) => Err(VectorSearchError::StorageError(
+                vector_store_error
+                    .map(|e| e.context("failed to open vector store"))
+                    .unwrap_or_else(|| anyhow::anyhow!("failed to open vector store")),
+            )),
+            (None, _, Some(vector_store)) => {
+                let vector_metadata_result =
+                    MetadataStore::open_existing(&index_dir.join("metadata.db"))
+                        .context("failed to open metadata store")
+                        .and_then(|meta| {
+                            crate::indexing::freshness::ensure_index_chunking_compatible(
+                                &meta,
+                                index_dir.parent().unwrap_or(index_dir),
+                            )?;
+                            Ok(meta)
+                        });
+                match vector_metadata_result {
+                    Ok(vector_metadata) => {
+                        search_vector_with_cached_stores_post_filtered_timed(
+                            Arc::new(Mutex::new(vector_store)),
+                            Arc::new(Mutex::new(vector_metadata)),
+                            provider,
+                            vector_query,
+                            index_count,
+                            filtered_limit,
+                            filters.clone(),
+                        )
+                        .await
                     }
                     Err(err) => Err(VectorSearchError::StorageError(err)),
                 }
@@ -1224,13 +1195,28 @@ pub fn fuse_rrf_multi_weighted(
         warn!(rrf_k, "invalid retrieval.rrf_k, using the default");
         crate::config::DEFAULT_RRF_K
     };
-    let mut fused: HashMap<String, (f64, &SearchResult)> = HashMap::new();
+    let mut fused: HashMap<(&str, u32, u32), (f64, &SearchResult)> = HashMap::new();
 
     for (set_idx, result_set) in result_sets.iter().enumerate() {
         let weight = weights.get(set_idx).copied().unwrap_or(1.0);
-        for (rank_0, result) in result_set.iter().enumerate() {
-            let key = result_key(result);
-            let rrf_score = weight / (rrf_k + (rank_0 + 1) as f64);
+        if !weight.is_finite() || weight <= 0.0 {
+            continue;
+        }
+        // Deduplicate within a single ranked list so two entries sharing
+        // `(file_path, line_start, line_end)` are not double-counted.
+        let mut seen_in_set: HashSet<(&str, u32, u32)> = HashSet::with_capacity(result_set.len());
+        let mut effective_rank: usize = 0;
+        for result in *result_set {
+            let key = (
+                result.file_path.as_str(),
+                result.line_start,
+                result.line_end,
+            );
+            if !seen_in_set.insert(key) {
+                continue;
+            }
+            effective_rank += 1;
+            let rrf_score = weight / (rrf_k + effective_rank as f64);
 
             fused
                 .entry(key)
@@ -1247,15 +1233,13 @@ pub fn fuse_rrf_multi_weighted(
     // (file_path, line_start, line_end) triple that keys the map, which is distinct for
     // every surviving entry and therefore a total order.
     ranked.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                (&a.1.file_path, a.1.line_start, a.1.line_end).cmp(&(
-                    &b.1.file_path,
-                    b.1.line_start,
-                    b.1.line_end,
-                ))
-            })
+        b.0.total_cmp(&a.0).then_with(|| {
+            (&a.1.file_path, a.1.line_start, a.1.line_end).cmp(&(
+                &b.1.file_path,
+                b.1.line_start,
+                b.1.line_end,
+            ))
+        })
     });
 
     ranked
@@ -1346,5 +1330,39 @@ mod shortfall_tests {
                 "candidate 12",
             ]
         );
+    }
+
+    #[test]
+    fn rrf_deduplicates_within_single_list_and_ignores_non_finite_weights() {
+        let dup = SearchResult {
+            file_path: "src/dup.rs".to_string(),
+            line_start: 1,
+            line_end: 5,
+            content: "fn a() {}".to_string(),
+            language: Language::Rust,
+            score: 1.0,
+            symbol_name: Some("a".to_string()),
+            symbol_type: None,
+            part_index: None,
+        };
+        let other = SearchResult {
+            file_path: "src/other.rs".to_string(),
+            line_start: 1,
+            line_end: 5,
+            content: "fn b() {}".to_string(),
+            language: Language::Rust,
+            score: 1.0,
+            symbol_name: Some("b".to_string()),
+            symbol_type: None,
+            part_index: None,
+        };
+        let list_a = vec![dup.clone(), dup.clone(), other.clone()];
+        let list_b = vec![other.clone()];
+        // Second list has NaN weight and must be ignored cleanly without panic.
+        let fused = fuse_rrf_multi_weighted(&[&list_a, &list_b], &[1.0, f64::NAN], 60.0, 10);
+        assert_eq!(fused.len(), 2);
+        // `dup` must only receive its rank-1 contribution once, not rank 1 + rank 2.
+        let expected_dup = 1.0 / 61.0;
+        assert!((fused[0].score - expected_dup).abs() < 1e-12);
     }
 }

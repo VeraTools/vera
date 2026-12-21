@@ -44,6 +44,24 @@ impl fmt::Display for RerankerProtocol {
 /// Default RRF fusion constant.
 pub const DEFAULT_RRF_K: f64 = 60.0;
 
+/// Reserved reranker request wire field names that `reranker_task_field` must
+/// never collide with.
+pub const RESERVED_RERANKER_TASK_FIELDS: &[&str] = &[
+    "model",
+    "query",
+    "documents",
+    "top_n",
+    "top_k",
+    "return_documents",
+];
+
+/// Return true if `field` collides with a reserved reranker wire field name.
+pub fn is_reserved_reranker_task_field(field: &str) -> bool {
+    RESERVED_RERANKER_TASK_FIELDS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(field.trim()))
+}
+
 /// Configuration for the retrieval pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalConfig {
@@ -82,14 +100,17 @@ pub struct RetrievalConfig {
     /// instruction is serialized under this field regardless of protocol
     /// capability; when `None`, the protocol's default field is used if
     /// supported, otherwise the instruction is omitted.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_reranker_task_field")]
     pub reranker_task_field: Option<String>,
     /// Per-document character budget for reranker input. 2000 default,
     /// newline-safe truncation; 0 means unlimited (no truncation).
     #[serde(default = "default_reranker_max_doc_chars")]
     pub reranker_max_doc_chars: usize,
     /// Reranker request timeout in seconds. 30s default.
-    #[serde(default = "default_reranker_timeout_secs")]
+    #[serde(
+        default = "default_reranker_timeout_secs",
+        deserialize_with = "deserialize_reranker_timeout_secs"
+    )]
     pub reranker_timeout_secs: u64,
     /// Reranker max retries on transient errors. 2 default.
     #[serde(default = "default_reranker_max_retries")]
@@ -129,7 +150,10 @@ pub struct RetrievalConfig {
     /// literally named `json` matching one generic word) while preserving
     /// genuine multi-keyword file-name signals.
     /// Default 0.05 (env `VERA_RANKING_FILENAME_STEM_MIN_RATIO` authoritative).
-    #[serde(default = "default_ranking_filename_stem_min_ratio")]
+    #[serde(
+        default = "default_ranking_filename_stem_min_ratio",
+        deserialize_with = "deserialize_ranking_filename_stem_min_ratio"
+    )]
     pub ranking_filename_stem_min_ratio: f64,
     /// Skip the filename-stem boost for symbol queries (issue #196 gating knob).
     ///
@@ -194,6 +218,56 @@ fn default_reranker_max_retries() -> u32 {
 
 fn default_reranker_rate_limit_wait_secs() -> Option<u64> {
     None
+}
+
+fn deserialize_reranker_task_field<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.and_then(|field| {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            Some(String::new())
+        } else if is_reserved_reranker_task_field(trimmed) {
+            tracing::warn!(
+                field = trimmed,
+                "ignoring reserved reranker_task_field in saved config"
+            );
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }))
+}
+
+fn deserialize_reranker_timeout_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    if value == 0 {
+        tracing::warn!("reranker_timeout_secs=0 in saved config is invalid; using default 30s");
+        Ok(default_reranker_timeout_secs())
+    } else {
+        Ok(value)
+    }
+}
+
+fn deserialize_ranking_filename_stem_min_ratio<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Ok(value)
+    } else {
+        tracing::warn!(
+            value,
+            "invalid ranking_filename_stem_min_ratio in saved config; using default"
+        );
+        Ok(default_ranking_filename_stem_min_ratio())
+    }
 }
 
 fn deserialize_reranker_rate_limit_wait_secs<'de, D>(
@@ -282,8 +356,25 @@ impl RetrievalConfig {
     /// Minimum ratio for filename-stem boost, with env-var override.
     /// Default 0.05; env `VERA_RANKING_FILENAME_STEM_MIN_RATIO` authoritative.
     pub fn ranking_filename_stem_min_ratio_effective(&self) -> f64 {
-        env_parse("VERA_RANKING_FILENAME_STEM_MIN_RATIO")
-            .unwrap_or(self.ranking_filename_stem_min_ratio)
+        let base = if self.ranking_filename_stem_min_ratio.is_finite()
+            && (0.0..=1.0).contains(&self.ranking_filename_stem_min_ratio)
+        {
+            self.ranking_filename_stem_min_ratio
+        } else {
+            default_ranking_filename_stem_min_ratio()
+        };
+        match env_parse::<f64>("VERA_RANKING_FILENAME_STEM_MIN_RATIO") {
+            Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+            Some(v) => {
+                tracing::warn!(
+                    key = "VERA_RANKING_FILENAME_STEM_MIN_RATIO",
+                    value = v,
+                    "out-of-range environment override; retaining configured value"
+                );
+                base
+            }
+            None => base,
+        }
     }
 
     /// Whether to skip filename-stem boost for symbol queries, with env-var override.
@@ -1240,5 +1331,30 @@ mod tests {
             ..Default::default()
         };
         assert!(!cfg.ranking_filename_stem_skip_symbol_queries_enabled());
+    }
+
+    #[test]
+    fn saved_retrieval_config_sanitizers_handle_reserved_empty_zero_and_out_of_range() {
+        let base = serde_json::to_value(RetrievalConfig::default()).unwrap();
+
+        let mut reserved_val = base.clone();
+        reserved_val["reranker_task_field"] = serde_json::json!("model");
+        let reserved: RetrievalConfig = serde_json::from_value(reserved_val).unwrap();
+        assert_eq!(reserved.reranker_task_field, None);
+
+        let mut empty_val = base.clone();
+        empty_val["reranker_task_field"] = serde_json::json!("   ");
+        let empty: RetrievalConfig = serde_json::from_value(empty_val).unwrap();
+        assert_eq!(empty.reranker_task_field, Some(String::new()));
+
+        let mut zero_val = base.clone();
+        zero_val["reranker_timeout_secs"] = serde_json::json!(0);
+        let zero_timeout: RetrievalConfig = serde_json::from_value(zero_val).unwrap();
+        assert_eq!(zero_timeout.reranker_timeout_secs, 30);
+
+        let mut bad_ratio_val = base;
+        bad_ratio_val["ranking_filename_stem_min_ratio"] = serde_json::json!(2.0);
+        let bad_ratio: RetrievalConfig = serde_json::from_value(bad_ratio_val).unwrap();
+        assert!((bad_ratio.ranking_filename_stem_min_ratio - 0.05).abs() < 1e-9);
     }
 }

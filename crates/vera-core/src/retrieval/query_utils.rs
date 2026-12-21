@@ -20,17 +20,132 @@ pub(crate) fn trim_query_token(token: &str) -> &str {
     })
 }
 
-/// Check whether a token looks like a compound identifier (snake_case, CamelCase, or `::` path).
-pub(crate) fn looks_like_compound_identifier(token: &str) -> bool {
-    token.contains('_') || token.contains("::") || token.chars().any(|ch| ch.is_ascii_uppercase())
+/// Common English sentence-leading / question stopwords that must never be
+/// mistaken for code identifiers even when capitalized.
+pub(crate) fn is_english_lead_stopword(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "not"
+            | "for"
+            | "from"
+            | "with"
+            | "into"
+            | "about"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "of"
+            | "by"
+            | "as"
+            | "if"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "do"
+            | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "would"
+            | "should"
+            | "will"
+            | "shall"
+            | "may"
+            | "might"
+            | "must"
+            | "has"
+            | "have"
+            | "had"
+            | "how"
+            | "what"
+            | "where"
+            | "when"
+            | "why"
+            | "which"
+            | "who"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "all"
+            | "each"
+            | "no"
+            | "show"
+            | "find"
+            | "explain"
+            | "describe"
+            | "check"
+            | "make"
+            | "use"
+            | "using"
+            | "i"
+            | "we"
+            | "you"
+            | "they"
+            | "it"
+            | "my"
+            | "our"
+            | "your"
+            | "its"
+            | "their"
+    )
 }
 
-/// Check whether a (lowercased) token looks like a filename.
+/// Check whether a token looks like a compound identifier (snake_case, `::` path,
+/// or internal CamelCase / camelCase transition). Plain title-cased English
+/// words like `"How"` or `"Explain"` return `false`.
+pub(crate) fn looks_like_compound_identifier(token: &str) -> bool {
+    if token.is_empty() || is_english_lead_stopword(token) {
+        return false;
+    }
+    if token.contains('_') || token.contains("::") {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    // Internal lower/digit -> upper transition (`parseConfig`, `StateManager`, `Base64Encoder`).
+    if bytes.windows(2).any(|pair| {
+        (pair[0].is_ascii_lowercase() || pair[0].is_ascii_digit()) && pair[1].is_ascii_uppercase()
+    }) {
+        return true;
+    }
+    // Acronym prefix followed by lowercase word (`HTTPServer`, `IOError`).
+    if bytes.windows(3).any(|w| {
+        w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+    }) {
+        return true;
+    }
+    false
+}
+
+/// Check whether a token is a capitalized single-word type candidate (e.g.,
+/// `"Blueprint"`, `"Run"`, `"Session"` in `"Blueprint class definition"`),
+/// excluding English stopwords.
+pub(crate) fn is_capitalized_type_candidate(token: &str) -> bool {
+    !token.is_empty()
+        && !is_english_lead_stopword(token)
+        && token.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Check whether a token looks like a filename (case-insensitive for known
+/// extensionless build files like `Dockerfile` and `Makefile`).
 pub(crate) fn looks_like_filename(token: &str) -> bool {
-    matches!(
-        token,
-        "dockerfile" | "makefile" | "cmakelists.txt" | "nginx.conf"
-    ) || token.contains('.')
+    token.eq_ignore_ascii_case("dockerfile")
+        || token.eq_ignore_ascii_case("makefile")
+        || token.eq_ignore_ascii_case("cmakelists.txt")
+        || token.eq_ignore_ascii_case("nginx.conf")
+        || token.contains('.')
 }
 
 /// Check whether the first non-empty content line declares a public symbol

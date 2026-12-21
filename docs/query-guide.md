@@ -71,6 +71,7 @@ Add filters one at a time:
 ```bash
 vera search "error handling" --lang rust
 vera search "error handling" --lang rust --type function
+vera search "error handling" --compact --limit 10
 vera search "routes" --path "src/**/*.ts" --path "tests/**/*.ts"
 vera search "mod loader" --scope runtime --include-generated
 vera search "token validation" --changed

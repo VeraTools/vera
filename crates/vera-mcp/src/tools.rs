@@ -10,8 +10,9 @@
 //! - `explain_path` — explain why a path is or is not indexed
 
 mod handlers;
-mod runtime;
+pub(crate) mod runtime;
 mod schemas;
 
 pub use handlers::handle_tool_call;
+pub use runtime::shutdown_all_watchers;
 pub use schemas::tool_definitions;

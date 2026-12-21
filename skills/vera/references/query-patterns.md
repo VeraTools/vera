@@ -28,10 +28,11 @@ Fix: describe what the code *does*, not what it *is*.
 For structural queries about call relationships, use `references` or `dead-code` instead of `search`:
 
 ```sh
-vera references parse_config            # who calls parse_config?
-vera references parse_config --callees  # what does parse_config call?
+vera references parse_config                          # who calls parse_config?
+vera references add_url_rule --receiver app           # narrow callers by receiver
+vera references parse_config --callees                # what does parse_config call?
 vera references parse_config --path 'src/**/*.rs' --path tests  # either path
-vera dead-code                          # candidates with no indexed caller matches
+vera dead-code                                        # candidates with no indexed caller matches
 ```
 
 These query name-based reference data extracted during indexing. Dynamic dispatch, reflection, generated calls, and external callers can be missed; same-name symbols can be confused. Review dead-code candidates before deletion.
@@ -115,4 +116,17 @@ vera structural sql
 vera structural impls Loader
 ```
 
-Use `vera structural impls <symbol>` for explicit inheritance or conformance declarations only. It does not infer implicit interface satisfaction.
+Use `vera structural impls <symbol>` for explicit inheritance or conformance declarations only. It does not infer implicit interface satisfaction. Note that `vera structural` defaults to `--scope source` and `--limit 20`; pass `--scope all` and a higher `--limit` when enumerating large repositories.
+
+## Cross-Index Search (`-C` / `--also`) and `--compact`
+
+Each repository keeps its own `.vera/` index.
+
+```sh
+vera search "retry backoff" --compact                 # signatures only, fewer tokens
+vera -C /path/to/deps search "retry backoff"          # query another indexed repo (-C before subcommand)
+vera search "retry backoff" --also /path/to/deps      # search current repo and dependency together
+vera search "retry backoff" --also /path/to/deps --json
+```
+
+In text output with `--also`, hits from the other tree show absolute paths. With `--json`, `file_path` stays relative to each repo and Vera adds an absolute `repo` field (and `repo_relative_path` when needed).

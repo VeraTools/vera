@@ -2,7 +2,7 @@
 //!
 //! This module provides three storage components:
 //! - [`metadata::MetadataStore`] — SQLite-based chunk metadata storage
-//! - [`vector::VectorStore`] — dual sqlite-vec and flat SIMD vector storage
+//! - [`vector::VectorStore`] — flat SIMD vector storage with SQLite rowid mapping
 //! - [`bm25::Bm25Index`] — Tantivy-based BM25 full-text search index
 //!
 //! These are composed by the indexing pipeline and retrieval engine.

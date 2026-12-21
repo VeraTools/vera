@@ -141,7 +141,7 @@ pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
             )?;
         }
         vera_core::config::InferenceBackend::Api => {
-            checks.push(check_env_group(
+            checks.push(check_env_group_required(
                 "embedding-api",
                 &[
                     "EMBEDDING_MODEL_BASE_URL",
@@ -172,6 +172,33 @@ pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
         }
     }
 
+    // API rerankers can also be paired with local embedding backends (hybrid mode).
+    if backend != vera_core::config::InferenceBackend::Api {
+        let reranker_env_present = [
+            "RERANKER_MODEL_BASE_URL",
+            "RERANKER_MODEL_ID",
+            "RERANKER_MODEL_API_KEY",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+        let saved_reranker = state::load_saved_config()
+            .ok()
+            .filter(|stored| stored.reranker_api.is_some());
+        if reranker_env_present || saved_reranker.is_some() {
+            checks.push(check_env_group(
+                "reranker-api",
+                &[
+                    "RERANKER_MODEL_BASE_URL",
+                    "RERANKER_MODEL_ID",
+                    "RERANKER_MODEL_API_KEY",
+                ],
+            ));
+            if let Some(stored) = saved_reranker.as_ref() {
+                checks.extend(reranker_protocol_checks(stored));
+            }
+        }
+    }
+
     // API rerankers serve any embedding backend, so this check is not tied to one.
     if let Ok(stored) = state::load_saved_config()
         && let Some(check) = reranking_disabled_check(&stored)
@@ -180,10 +207,14 @@ pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
     }
 
     let cwd = std::env::current_dir()?;
-    let index_dir = vera_core::indexing::index_dir(&cwd);
+    let index_root = vera_core::indexing::find_index_root(&cwd);
+    let index_dir = index_root
+        .as_deref()
+        .map(vera_core::indexing::index_dir)
+        .unwrap_or_else(|| vera_core::indexing::index_dir(&cwd));
     checks.push(DoctorCheck {
         name: "current-index",
-        status: if index_dir.exists() {
+        status: if index_root.is_some() {
             CheckStatus::Ok
         } else {
             CheckStatus::Warn
@@ -325,6 +356,19 @@ fn check_env_group(name: &'static str, keys: &[&'static str]) -> DoctorCheck {
             status: check.status,
             detail,
         };
+    }
+    check
+}
+
+/// Like [`check_env_group`], but treats 0/N present variables as `Fail`
+/// (used for required `embedding-api` configuration in API mode).
+fn check_env_group_required(name: &'static str, keys: &[&'static str]) -> DoctorCheck {
+    let mut check = check_env_group(name, keys);
+    if matches!(check.status, CheckStatus::Warn) {
+        check.status = CheckStatus::Fail;
+        check
+            .detail
+            .push_str(&format!(" (missing: {})", keys.join(", ")));
     }
     check
 }

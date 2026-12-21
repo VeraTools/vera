@@ -127,7 +127,9 @@ struct Fixture {
 
 impl Fixture {
     fn new(rerank_success: bool) -> Self {
-        let scratch = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/tmp");
+        let scratch = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".local/tmp"))
+            .unwrap_or_else(std::env::temp_dir);
         std::fs::create_dir_all(&scratch).unwrap();
         let dir = tempfile::tempdir_in(scratch).unwrap();
         let repo = dir.path().join("repo");

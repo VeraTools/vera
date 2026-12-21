@@ -10,4 +10,5 @@ pub fn run() {
     let mut writer = io::BufWriter::new(stdout.lock());
 
     vera_mcp::server::run_server(&mut reader, &mut writer);
+    vera_mcp::tools::shutdown_all_watchers();
 }

@@ -1,6 +1,25 @@
 # What's new
 
-Release notes from v1.0 onward, newest first. Current benchmark results are on the [benchmarks page](benchmarks.md), and every command is described in the [feature guide](features.md). Upgrading from 1.x? Read the [v2 migration guide](migration-v2.md) first.
+Release notes from v1.0 onward, newest first. Current benchmark results are on the [benchmarks page](benchmarks.md), and every command is described in the [feature guide](features.md). Upgrading from 2.x? Read the [v3 migration guide](migration-v3.md). Upgrading from 1.x? Read the [v2 migration guide](migration-v2.md) first.
+
+## v3.0.0
+
+Breaking changes and upgrade notes:
+
+- **Index format v3 and flat SIMD vector storage:** Retired `sqlite-vec` dual storage in favor of authoritative generation-named flat SIMD vector files (`vectors.<gen>.f32`/`.tombs`) with atomic manifest publication, cutting `vectors.db` size by ~91% and speeding full indexing. `VERA_VECTOR_SCAN` is removed. Rebuild existing indexes with `vera index <path>`.
+- **Non-root Docker images:** All Docker images (`cpu`, `cuda`, `rocm`, `openvino`) now run as `USER vera` (UID 10001) with `VERA_HOME=/var/cache/vera`. On Linux hosts, pass `--user "$(id -u):$(id -g)"` to keep `.vera/` owned by you, and add `--group-add` for GPU device groups (`/dev/kfd`, `/dev/dri`). See [Docker](docker.md).
+- **`vera mcp` root restriction:** By default, `vera mcp` restricts `repo`, `repos`, and the legacy `path` argument of `get_stats`/`get_overview` to the server's workspace. Set `VERA_MCP_ALLOWED_ROOTS` (a `PATH`-separated list of directories or `*`) to allow external indexed repositories. Read-only tools (`get_stats`, `get_overview`, `regex_search`, `explain_path`) never auto-index or seed worktrees. See [MCP](mcp.md).
+- **Origin-bound saved credentials:** Saved API keys are now bound to the saved endpoint origin; overriding `*_MODEL_BASE_URL` to a different origin no longer inherits saved credentials.
+- **`vera serve` fail-closed auth and request limits:** Passing an empty `--api-key ""` or `VERA_SERVE_KEY=""` now fails at startup instead of silently disabling authentication. Request limits are enforced at `2 MiB` max body size, `2048` embedding inputs, and `1000` rerank documents.
+- **CLI contract hardening:** `vera doctor` exits 1 in API mode when no `EMBEDDING_MODEL_*` variables are set; `vera references --callees --receiver` is rejected at parse time; `vera upgrade --apply` requires verified `install.json` provenance; `vera agent` and `vera uninstall` refuse to modify or delete non-Vera directories.
+
+Improvements:
+
+- **Performance & smaller binaries:** Release builds enable thin LTO, single-codegen-unit optimization, and symbol stripping with trimmed Cargo features; concurrent embedding requests are coalesced to avoid duplicate work.
+- **Durability & reliability:** Flat vector updates sync atomically before publishing manifests, Windows releases memory maps before cleanup, cross-process index locks use standard-library file locks, and linked worktrees seed via consistent WAL backups.
+- **Packaging & supply-chain hardening:** npm/Python CLI wrappers enforce HTTPS with redirect-downgrade protection and receipt checks; release tooling, archive extraction, and ONNX Runtime downloads verify bounds, symlinks, and integrity pins (including DirectML).
+- **Parsing & search accuracy:** Improved C/C++ and doc-comment chunking, inline attribute stripping for type relations, Sphinx include handling, native filter-during-scan for `scope`/`include_generated`, and safer error/secret redaction.
+- **MCP & CLI polish:** `vera mcp` shares one runtime and cached local provider across requests with cancellable file watchers and strict JSON-RPC framing; updated agent skills and refreshed documentation.
 
 ## v2.6.0
 

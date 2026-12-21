@@ -2,7 +2,9 @@ use std::process::Command;
 
 #[test]
 fn full_text_only_commands_need_no_embedding_configuration() {
-    let scratch = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/tmp");
+    let scratch = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".local/tmp"))
+        .unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::tempdir_in(scratch).unwrap();
     let repo_name = "repo with spaces";

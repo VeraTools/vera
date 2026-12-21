@@ -1,7 +1,7 @@
 //! Filter-during-scan eligibility map (issue #197).
 //!
 //! Lazily built per store + generation: chunk row (1-based sqlite rowid) ->
-//! (path-id u32, language compact u16). Distinct path table (10-20k) is tested
+//! (path-id u32, language compact u8). Distinct path table (10-20k) is tested
 //! against glob filters via `GlobMatcher` (memoized failing states) per query;
 //! exact paths resolve directly via hash map; language resolves to compact id.
 //! The map is validated against the existing `MetadataDbStamp` and
@@ -12,11 +12,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::{Connection, OpenFlags};
 
+use crate::corpus::ContentClass;
 use crate::types::{Language, SearchFilters};
 
 /// Typed eligibility doubt: any missing/stale/corrupted/inconsistent/IO
@@ -35,119 +34,67 @@ pub enum EligibilityError {
     Resolution(String),
 }
 
-#[cfg(test)]
-static BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) fn eligibility_build_count() -> usize {
-    BUILD_COUNT.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-pub(crate) fn reset_eligibility_build_count() {
-    BUILD_COUNT.store(0, Ordering::Relaxed);
-}
-
 const SENTINEL_PATH_ID: u32 = u32::MAX;
-const SENTINEL_LANGUAGE: u16 = u16::MAX;
+const SENTINEL_LANGUAGE: u8 = u8::MAX;
+const SENTINEL_CONTENT_CLASS: u8 = u8::MAX;
 
-/// Compact language map size sentinel; valid ids are 0..66.
-pub(crate) fn language_to_compact(lang: Language) -> u16 {
-    match lang {
-        Language::Rust => 0,
-        Language::TypeScript => 1,
-        Language::JavaScript => 2,
-        Language::Python => 3,
-        Language::Go => 4,
-        Language::Java => 5,
-        Language::C => 6,
-        Language::Cpp => 7,
-        Language::Ruby => 8,
-        Language::Swift => 9,
-        Language::Kotlin => 10,
-        Language::Scala => 11,
-        Language::Zig => 12,
-        Language::Lua => 13,
-        Language::Bash => 14,
-        Language::CSharp => 15,
-        Language::Php => 16,
-        Language::Haskell => 17,
-        Language::Elixir => 18,
-        Language::Dart => 19,
-        Language::Sql => 20,
-        Language::Hcl => 21,
-        Language::Protobuf => 22,
-        Language::Html => 23,
-        Language::Css => 24,
-        Language::Scss => 25,
-        Language::Vue => 26,
-        Language::GraphQl => 27,
-        Language::CMake => 28,
-        Language::Dockerfile => 29,
-        Language::Xml => 30,
-        Language::ObjectiveC => 31,
-        Language::Perl => 32,
-        Language::Julia => 33,
-        Language::Nix => 34,
-        Language::OCaml => 35,
-        Language::Groovy => 36,
-        Language::Clojure => 37,
-        Language::CommonLisp => 38,
-        Language::Erlang => 39,
-        Language::FSharp => 40,
-        Language::Fortran => 41,
-        Language::PowerShell => 42,
-        Language::R => 43,
-        Language::Matlab => 44,
-        Language::DLang => 45,
-        Language::Fish => 46,
-        Language::Zsh => 47,
-        Language::Luau => 48,
-        Language::Scheme => 49,
-        Language::Racket => 50,
-        Language::Elm => 51,
-        Language::Glsl => 52,
-        Language::Hlsl => 53,
-        Language::Svelte => 54,
-        Language::Astro => 55,
-        Language::Makefile => 56,
-        Language::Ini => 57,
-        Language::Nginx => 58,
-        Language::Prisma => 59,
-        Language::Rst => 60,
-        Language::Toml => 61,
-        Language::Yaml => 62,
-        Language::Json => 63,
-        Language::Markdown => 64,
-        Language::Unknown => 65,
+const ALL_CONTENT_CLASSES: [ContentClass; 10] = [
+    ContentClass::Source,
+    ContentClass::Test,
+    ContentClass::Docs,
+    ContentClass::Archive,
+    ContentClass::Example,
+    ContentClass::Bench,
+    ContentClass::Config,
+    ContentClass::Runtime,
+    ContentClass::Generated,
+    ContentClass::Unknown,
+];
+
+pub(crate) const ALL_CONTENT_CLASSES_MASK: u16 = (1u16 << ALL_CONTENT_CLASSES.len()) - 1;
+
+#[inline]
+pub(crate) const fn content_class_to_compact(class: ContentClass) -> u8 {
+    match class {
+        ContentClass::Source => 0,
+        ContentClass::Test => 1,
+        ContentClass::Docs => 2,
+        ContentClass::Archive => 3,
+        ContentClass::Example => 4,
+        ContentClass::Bench => 5,
+        ContentClass::Config => 6,
+        ContentClass::Runtime => 7,
+        ContentClass::Generated => 8,
+        ContentClass::Unknown => 9,
     }
 }
 
-pub(crate) fn parse_language_compact(s: &str) -> Option<u16> {
-    // Language Display is lower-case; parsing is case-insensitive via eq_ignore_ascii_case in matches_file.
-    // Try FromStr after lowercasing; it expects lower-case wire names.
+/// Compact language id derived directly from `#[repr(u8)] Language`.
+#[inline]
+pub(crate) const fn language_to_compact(lang: Language) -> u8 {
+    lang as u8
+}
+
+fn parse_language(s: &str) -> Option<Language> {
     let lower = s.to_ascii_lowercase();
-    match lower.parse::<Language>() {
-        Ok(lang) => Some(language_to_compact(lang)),
-        Err(_) => None,
-    }
+    lower.parse::<Language>().ok()
 }
 
-/// Whether the full filter set is map-evaluable (path globs, exact paths, language only).
-/// Any other dimension (symbol_type, scope, include_generated) forces fallback.
+pub(crate) fn parse_language_compact(s: &str) -> Option<u8> {
+    parse_language(s).map(language_to_compact)
+}
+
+/// Whether the full filter set is map-evaluable (path globs, exact paths,
+/// language, scope, and `include_generated`). Only `symbol_type` forces
+/// post-hydration fallback.
 pub fn is_map_evaluable(filters: &SearchFilters) -> bool {
     if filters.is_empty() {
         return false;
     }
-    if filters.symbol_type.is_some()
-        || filters.scope.is_some()
-        || filters.include_generated.is_some()
-    {
+    if filters.symbol_type.is_some() {
         return false;
     }
-    // At least one of the supported dimensions must be present; otherwise an empty-but-not-empty
-    // state would be weird (should have been caught by is_empty). But be explicit.
-    !filters.path_glob.is_empty() || filters.exact_paths.is_some() || filters.language.is_some()
+    true
 }
 
 /// Eligibility map per store generation.
@@ -160,9 +107,15 @@ pub struct EligibilityMap {
     /// Per-row path-id, length = max_rowid, index = rowid-1. SENTINEL for missing.
     pub path_ids: Vec<u32>,
     /// Per-row language compact, length = max_rowid, index = rowid-1. SENTINEL for missing.
-    pub languages: Vec<u16>,
+    pub languages: Vec<u8>,
+    /// Per-row `ContentClass` compact id, length = max_rowid, index = rowid-1. SENTINEL for missing.
+    pub content_classes: Vec<u8>,
     /// Maximum rowid used to size arrays.
     pub max_rowid: i64,
+    /// Vector store generation captured atomically with this map.
+    pub generation: u64,
+    /// Vector store database identity captured atomically with this map.
+    pub database_id: String,
 }
 
 impl EligibilityMap {
@@ -171,8 +124,6 @@ impl EligibilityMap {
         metadata_path: &Path,
         vector_path: &Path,
     ) -> std::result::Result<Self, EligibilityError> {
-        #[cfg(test)]
-        BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
         // Open metadata read-only.
         let conn = Connection::open_with_flags(metadata_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| {
@@ -181,20 +132,78 @@ impl EligibilityMap {
                     metadata_path.display()
                 ))
             })?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
-        // ATTACH vector db as vecdb.
-        let vector_path_str = vector_path.to_str().ok_or_else(|| {
+        // ATTACH vector db as vecdb via bound parameter (supports quotes and non-UTF-8 Unix paths).
+        #[cfg(unix)]
+        let vector_path_param = rusqlite::types::ToSqlOutput::Borrowed(
+            rusqlite::types::ValueRef::Text(vector_path.as_os_str().as_encoded_bytes()),
+        );
+        #[cfg(not(unix))]
+        let vector_path_param = vector_path.to_str().ok_or_else(|| {
             EligibilityError::Io("eligibility: vector path is not valid unicode".to_string())
         })?;
-        let vector_path_str = vector_path_str.replace('\'', "''");
-        conn.execute_batch(&format!("ATTACH DATABASE '{vector_path_str}' AS vecdb"))
+        conn.execute("ATTACH DATABASE ?1 AS vecdb", [vector_path_param])
             .map_err(|e| {
                 EligibilityError::Io(format!("eligibility: failed to attach vector db: {e}"))
             })?;
 
-        // Distinct paths.
+        // Hold one read transaction across both attached databases. SQLite pins
+        // each attached database on its first read, so we also re-verify the
+        // vector generation after reading `chunks` to detect cross-database skew.
+        let tx = conn.unchecked_transaction().map_err(|e| {
+            EligibilityError::Io(format!(
+                "eligibility: failed to begin read snapshot transaction: {e}"
+            ))
+        })?;
+
+        // Read vector store generation and database_id from the pinned snapshot.
+        let generation_str: String = tx
+            .query_row(
+                "SELECT value FROM vecdb.vector_store_meta WHERE key = 'generation'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                EligibilityError::Stale(format!(
+                    "eligibility: failed to read vector store generation: {e}"
+                ))
+            })?;
+        let generation: u64 = generation_str.parse().map_err(|e| {
+            EligibilityError::Corrupted(format!(
+                "eligibility: invalid vector store generation '{generation_str}': {e}"
+            ))
+        })?;
+        let database_id: String = tx
+            .query_row(
+                "SELECT value FROM vecdb.vector_store_meta WHERE key = 'database_id'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                EligibilityError::Stale(format!(
+                    "eligibility: failed to read vector store database_id: {e}"
+                ))
+            })?;
+
+        // Max rowid: use vecdb.sqlite_sequence high-water mark to match flat snapshot sizing.
+        let max_rowid: i64 = tx
+            .query_row(
+                "SELECT COALESCE(
+                    (SELECT seq FROM vecdb.sqlite_sequence WHERE name = 'chunk_id_map'),
+                    (SELECT MAX(rowid) FROM vecdb.chunk_id_map),
+                    0
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                EligibilityError::Io(format!("eligibility: failed to read max rowid: {e}"))
+            })?;
+
+        // Distinct paths, pre-normalized to '/' once.
         let distinct_paths: Vec<String> = {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare("SELECT DISTINCT file_path FROM chunks ORDER BY file_path")
                 .map_err(|e| {
                     EligibilityError::Io(format!(
@@ -210,53 +219,35 @@ impl EligibilityMap {
                 })?;
             let mut paths = Vec::new();
             for r in rows {
-                paths.push(r.map_err(|e| {
+                let raw = r.map_err(|e| {
                     EligibilityError::Corrupted(format!(
                         "eligibility: failed to read distinct path: {e}"
                     ))
-                })?);
+                })?;
+                paths.push(if raw.contains('\\') {
+                    raw.replace('\\', "/")
+                } else {
+                    raw
+                });
             }
             paths
         };
 
-        if distinct_paths.is_empty() {
-            // Empty index edge: still build empty map with zero rows; but we need max_rowid.
-            // Continue to allocate arrays (maybe zero).
-        }
-
         let mut path_to_id: HashMap<String, u32> = HashMap::with_capacity(distinct_paths.len());
         for (idx, path) in distinct_paths.iter().enumerate() {
-            let key = path.replace('\\', "/");
-            // Note: if distinct table contains both 'a\b' and 'a/b' they'd collide; but indexing is consistent slash.
-            path_to_id.insert(key, idx as u32);
+            path_to_id.insert(path.clone(), idx as u32);
         }
-
-        // Max rowid: use sqlite_sequence high-water mark to match flat snapshot sizing.
-        let max_rowid: i64 = conn
-            .query_row(
-                "SELECT COALESCE(
-                    (SELECT seq FROM sqlite_sequence WHERE name = 'chunk_id_map'),
-                    (SELECT MAX(rowid) FROM vecdb.chunk_id_map),
-                    0
-                )",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| {
-                EligibilityError::Io(format!("eligibility: failed to read max rowid: {e}"))
-            })?;
 
         let size = if max_rowid < 0 { 0 } else { max_rowid as usize };
         let mut path_ids = vec![SENTINEL_PATH_ID; size];
         let mut languages = vec![SENTINEL_LANGUAGE; size];
+        let mut content_classes = vec![SENTINEL_CONTENT_CLASS; size];
 
-        // If there are no rows, skip join.
-        if size > 0 && !distinct_paths.is_empty() {
-            let mut stmt = conn
+        if size > 0 {
+            let mut stmt = tx
                 .prepare(
-                    "SELECT vecdb.chunk_id_map.rowid, chunks.file_path, chunks.language \
-                     FROM vecdb.chunk_id_map JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id \
-                     ORDER BY vecdb.chunk_id_map.rowid",
+                    "SELECT vecdb.chunk_id_map.rowid, chunks.file_path, chunks.language, chunks.content \
+                     FROM vecdb.chunk_id_map LEFT JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id",
                 )
                 .map_err(|e| {
                     EligibilityError::Io(format!("eligibility: failed to prepare join: {e}"))
@@ -267,6 +258,17 @@ impl EligibilityMap {
             while let Some(row) = rows.next().map_err(|e| {
                 EligibilityError::Io(format!("eligibility: failed to fetch join row: {e}"))
             })? {
+                let raw_path: Option<String> = row.get(1).map_err(|e| {
+                    EligibilityError::Io(format!("eligibility: failed to read file_path: {e}"))
+                })?;
+                let raw_lang: Option<String> = row.get(2).map_err(|e| {
+                    EligibilityError::Io(format!("eligibility: failed to read language: {e}"))
+                })?;
+                if raw_path.is_none() || raw_lang.is_none() {
+                    return Err(EligibilityError::Stale(
+                        "eligibility: vector mapping missing from metadata chunks".to_string(),
+                    ));
+                }
                 let rowid: i64 = row.get(0).map_err(|e| {
                     EligibilityError::Corrupted(format!("eligibility: failed to read rowid: {e}"))
                 })?;
@@ -281,78 +283,89 @@ impl EligibilityMap {
                     ))
                 })?;
                 if rowid <= 0 || rowid > max_rowid {
-                    continue;
+                    return Err(EligibilityError::Stale(format!(
+                        "eligibility: rowid {rowid} exceeds max_rowid {max_rowid}"
+                    )));
                 }
                 let idx = (rowid - 1) as usize;
-                let key = file_path.replace('\\', "/");
-                let pid = path_to_id.get(&key).copied().unwrap_or(SENTINEL_PATH_ID);
-                let lang_compact = parse_language_compact(&lang_str).ok_or_else(|| {
+                let normalized: std::borrow::Cow<'_, str> = if file_path.contains('\\') {
+                    std::borrow::Cow::Owned(file_path.replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(file_path.as_str())
+                };
+                let pid = path_to_id.get(normalized.as_ref()).copied().ok_or_else(|| {
+                    EligibilityError::Stale(format!(
+                        "eligibility: joined file_path '{file_path}' missing from distinct_paths"
+                    ))
+                })?;
+                let lang = parse_language(&lang_str).ok_or_else(|| {
                     EligibilityError::Corrupted(format!(
                         "invalid stored language '{lang_str}' for chunk row {rowid}"
                     ))
                 })?;
+                let lang_compact = language_to_compact(lang);
+                let path_class = crate::corpus::classify_path(&file_path, lang);
+                let content_class = if matches!(
+                    path_class,
+                    ContentClass::Source | ContentClass::Unknown | ContentClass::Runtime
+                ) {
+                    let content = row.get_ref(3).and_then(|v| Ok(v.as_str()?)).map_err(|e| {
+                        EligibilityError::Corrupted(format!(
+                            "eligibility: failed to read content for chunk row {rowid}: {e}"
+                        ))
+                    })?;
+                    if crate::corpus::is_generated_like(&file_path, content) {
+                        ContentClass::Generated
+                    } else {
+                        path_class
+                    }
+                } else {
+                    path_class
+                };
                 path_ids[idx] = pid;
                 languages[idx] = lang_compact;
-            }
-        } else if size > 0 {
-            // Distinct paths empty but rows exist? still need join but path map empty -> all sentinels remain.
-            // Still run join to populate languages.
-            let mut stmt = conn
-                .prepare(
-                    "SELECT vecdb.chunk_id_map.rowid, chunks.file_path, chunks.language \
-                     FROM vecdb.chunk_id_map JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id \
-                     ORDER BY vecdb.chunk_id_map.rowid",
-                )
-                .map_err(|e| {
-                    EligibilityError::Io(format!(
-                        "eligibility: failed to prepare join (empty distinct): {e}"
-                    ))
-                })?;
-            let mut rows = stmt.query([]).map_err(|e| {
-                EligibilityError::Io(format!("eligibility: failed to query join: {e}"))
-            })?;
-            while let Some(row) = rows.next().map_err(|e| {
-                EligibilityError::Io(format!("eligibility: failed to fetch join row: {e}"))
-            })? {
-                let rowid: i64 = row
-                    .get(0)
-                    .map_err(|e| EligibilityError::Corrupted(format!("eligibility: rowid: {e}")))?;
-                let _file_path: String = row.get(1).map_err(|e| {
-                    EligibilityError::Corrupted(format!("eligibility: file_path: {e}"))
-                })?;
-                let lang_str: String = row.get(2).map_err(|e| {
-                    EligibilityError::Corrupted(format!("eligibility: language: {e}"))
-                })?;
-                if rowid <= 0 || rowid > max_rowid {
-                    continue;
-                }
-                let idx = (rowid - 1) as usize;
-                // path remains sentinel
-                let lang_compact = parse_language_compact(&lang_str).ok_or_else(|| {
-                    EligibilityError::Corrupted(format!(
-                        "invalid stored language '{lang_str}' for chunk row {rowid}"
-                    ))
-                })?;
-                languages[idx] = lang_compact;
+                content_classes[idx] = content_class_to_compact(content_class);
             }
         }
 
-        // DETACH to clean up (optional).
+        drop(tx);
+        // Re-check vector generation/database_id after reading `chunks` to catch
+        // any concurrent write that committed between vecdb and main snapshot pins.
+        let post_generation: Option<u64> = conn
+            .query_row(
+                "SELECT value FROM vecdb.vector_store_meta WHERE key = 'generation'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let post_db_id: Option<String> = conn
+            .query_row(
+                "SELECT value FROM vecdb.vector_store_meta WHERE key = 'database_id'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
         let _ = conn.execute_batch("DETACH DATABASE vecdb");
+        if post_generation != Some(generation)
+            || post_db_id.as_deref() != Some(database_id.as_str())
+        {
+            return Err(EligibilityError::Stale(
+                "eligibility: vector store generation changed concurrently during build"
+                    .to_string(),
+            ));
+        }
 
         Ok(Self {
             distinct_paths,
             path_to_id,
             path_ids,
             languages,
+            content_classes,
             max_rowid,
+            generation,
+            database_id,
         })
-    }
-
-    /// Verify the map is consistent with current max_rowid (e.g. after vector update).
-    /// If size mismatches, caller should treat as stale and rebuild/fallback.
-    pub fn is_consistent_with_max_rowid(&self, current_max_rowid: i64) -> bool {
-        self.max_rowid == current_max_rowid
     }
 }
 
@@ -365,23 +378,52 @@ pub enum PathEligibility {
 
 pub struct QueryEligibility {
     pub path: PathEligibility,
-    pub language: Option<u16>, // None => all, Some => specific compact; None + Path::All would be unfiltered but we never build for that.
+    pub language: Option<u8>,
+    /// Bitmask of allowed `ContentClass` compact IDs (`ALL_CONTENT_CLASSES_MASK` when unfiltered).
+    pub content_class_mask: u16,
     // For instrumentation: whether language was unknown -> empty
     pub language_empty: bool,
 }
 
 impl QueryEligibility {
     pub fn is_empty(&self) -> bool {
-        matches!(self.path, PathEligibility::Empty) || self.language_empty
+        matches!(self.path, PathEligibility::Empty)
+            || self.language_empty
+            || self.content_class_mask == 0
     }
 }
 
-/// Resolve a filter set against the map's distinct paths and language domain.
+fn resolve_content_class_mask(filters: &SearchFilters) -> u16 {
+    let mut mask = 0u16;
+    for class in ALL_CONTENT_CLASSES {
+        let scope_ok = filters.scope.is_none_or(|scope| {
+            crate::corpus::matches_scope(class, scope, filters.include_generated.unwrap_or(true))
+        });
+        let generated_ok =
+            !(filters.include_generated == Some(false) && matches!(class, ContentClass::Generated));
+        if scope_ok && generated_ok {
+            mask |= 1u16 << content_class_to_compact(class);
+        }
+    }
+    mask
+}
+
+/// Resolve a filter set against the map's distinct paths, language domain, and content classes.
 /// Returns Empty if nothing can match (honest empty without scan).
 pub fn resolve_query_eligibility(
     map: &EligibilityMap,
     filters: &SearchFilters,
 ) -> std::result::Result<QueryEligibility, EligibilityError> {
+    let content_class_mask = resolve_content_class_mask(filters);
+    if content_class_mask == 0 {
+        return Ok(QueryEligibility {
+            path: PathEligibility::Empty,
+            language: None,
+            content_class_mask: 0,
+            language_empty: false,
+        });
+    }
+
     // Path dimension.
     let path = if filters.path_glob.is_empty() && filters.exact_paths.is_none() {
         PathEligibility::All
@@ -395,6 +437,7 @@ pub fn resolve_query_eligibility(
                 return Ok(QueryEligibility {
                     path: PathEligibility::Empty,
                     language: None,
+                    content_class_mask,
                     language_empty: false,
                 });
             }
@@ -407,25 +450,22 @@ pub fn resolve_query_eligibility(
             let mut allowed = vec![false; map.distinct_paths.len()];
             let mut any = false;
             for exact_path in exact.iter() {
-                let key = exact_path.replace('\\', "/");
-                // Note: we also need to handle normalization like leading ./ etc? Use same as path_to_id key: slash only.
-                // But exact_paths equality in SearchFilters uses slash-only; so we match that.
-                if let Some(&pid) = map.path_to_id.get(&key) {
+                let key: std::borrow::Cow<'_, str> = if exact_path.contains('\\') {
+                    std::borrow::Cow::Owned(exact_path.replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(exact_path.as_str())
+                };
+                // Match `SearchFilters::matches_file`: slash normalization only.
+                if let Some(&pid) = map.path_to_id.get(key.as_ref()) {
                     allowed[pid as usize] = true;
                     any = true;
-                } else {
-                    // Also try with stripped leading ./ and trailing /
-                    let stripped = key.strip_prefix("./").unwrap_or(&key).trim_end_matches('/');
-                    if let Some(&pid2) = map.path_to_id.get(stripped) {
-                        allowed[pid2 as usize] = true;
-                        any = true;
-                    }
                 }
             }
             if !any {
                 return Ok(QueryEligibility {
                     path: PathEligibility::Empty,
                     language: None,
+                    content_class_mask,
                     language_empty: false,
                 });
             }
@@ -478,6 +518,7 @@ pub fn resolve_query_eligibility(
                 return Ok(QueryEligibility {
                     path,
                     language: None,
+                    content_class_mask,
                     language_empty: true,
                 });
             }
@@ -491,6 +532,7 @@ pub fn resolve_query_eligibility(
         return Ok(QueryEligibility {
             path: PathEligibility::Empty,
             language,
+            content_class_mask,
             language_empty: true,
         });
     }
@@ -498,6 +540,7 @@ pub fn resolve_query_eligibility(
     Ok(QueryEligibility {
         path,
         language,
+        content_class_mask,
         language_empty,
     })
 }
@@ -506,8 +549,18 @@ pub fn resolve_query_eligibility(
 /// `row_idx` is 0-based index = rowid-1. Caller validates bounds.
 #[inline]
 pub fn is_row_eligible(map: &EligibilityMap, query: &QueryEligibility, row_idx: usize) -> bool {
-    if query.language_empty || matches!(query.path, PathEligibility::Empty) {
+    if query.is_empty() {
         return false;
+    }
+    if query.content_class_mask != ALL_CONTENT_CLASSES_MASK {
+        let class = map
+            .content_classes
+            .get(row_idx)
+            .copied()
+            .unwrap_or(SENTINEL_CONTENT_CLASS);
+        if class >= 16 || (query.content_class_mask & (1u16 << class)) == 0 {
+            return false;
+        }
     }
     // Path check.
     match &query.path {
@@ -571,25 +624,46 @@ mod tests {
             language_to_compact(Language::Rust),
             language_to_compact(Language::Rust),
         ];
+        let content_classes = vec![
+            content_class_to_compact(ContentClass::Source),
+            content_class_to_compact(ContentClass::Source),
+            content_class_to_compact(ContentClass::Source),
+            content_class_to_compact(ContentClass::Test),
+        ];
         EligibilityMap {
             distinct_paths: distinct,
             path_to_id,
             path_ids,
             languages,
+            content_classes,
             max_rowid: 4,
+            generation: 0,
+            database_id: String::new(),
         }
     }
 
     #[test]
-    fn is_map_evaluable_rejects_unsupported() {
+    fn is_map_evaluable_supports_scope_and_generated_and_rejects_symbol_type() {
         assert!(!is_map_evaluable(&SearchFilters::default()));
+        // Inactive combinations normalize as empty and bypass map build.
+        assert!(!is_map_evaluable(&SearchFilters {
+            include_generated: Some(true),
+            ..Default::default()
+        }));
+        assert!(!is_map_evaluable(&SearchFilters {
+            scope: Some(crate::types::SearchScope::All),
+            include_generated: Some(true),
+            ..Default::default()
+        }));
+
         let mut f = SearchFilters {
             language: Some("rust".to_string()),
             ..Default::default()
         };
         assert!(is_map_evaluable(&f));
         f.scope = Some(crate::types::SearchScope::Source);
-        assert!(!is_map_evaluable(&f));
+        assert!(is_map_evaluable(&f));
+
         let mut f2 = SearchFilters {
             path_glob: vec!["src/**".to_string()],
             ..Default::default()
@@ -597,13 +671,13 @@ mod tests {
         assert!(is_map_evaluable(&f2));
         f2.symbol_type = Some("function".to_string());
         assert!(!is_map_evaluable(&f2));
-        let mut f3 = SearchFilters {
-            path_glob: vec!["src/**".to_string()],
+
+        let f3 = SearchFilters {
+            include_generated: Some(false),
             ..Default::default()
         };
-        f3.include_generated = Some(false);
-        assert!(!is_map_evaluable(&f3));
-        // Only path/language/exact are allowed, even if language missing but path present it's evaluable
+        assert!(is_map_evaluable(&f3));
+
         let f4 = SearchFilters {
             exact_paths: Some(Arc::new(HashSet::from(["src/a.rs".to_string()]))),
             ..Default::default()

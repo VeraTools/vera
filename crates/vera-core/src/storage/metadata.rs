@@ -223,6 +223,12 @@ impl MetadataStore {
         }
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("failed to open metadata db: {}", db_path.display()))?;
+        conn.execute_batch(
+            "PRAGMA cache_size=-32000;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA busy_timeout=5000;",
+        )
+        .context("failed to configure read-only metadata pragmas")?;
         let store = Self {
             conn,
             #[cfg(test)]
@@ -230,6 +236,18 @@ impl MetadataStore {
         };
         store.validate_schema()?;
         Ok(store)
+    }
+
+    /// Execute a closure inside a single `DEFERRED` read snapshot transaction so
+    /// multiple read queries observe one consistent point-in-time view.
+    pub fn read_snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("failed to begin metadata read snapshot")?;
+        let result = f(self);
+        drop(tx);
+        result
     }
 
     /// Fail unless every table a complete index relies on is present.
@@ -271,7 +289,10 @@ impl MetadataStore {
             .execute_batch(
                 "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
-                 PRAGMA foreign_keys=ON;",
+                 PRAGMA foreign_keys=ON;
+                 PRAGMA cache_size=-32000;
+                 PRAGMA temp_store=MEMORY;
+                 PRAGMA busy_timeout=5000;",
             )
             .context("failed to set SQLite pragmas")?;
 
@@ -308,10 +329,8 @@ impl MetadataStore {
                 .context("failed to add part_index column to chunks table")?;
         }
         self.conn
-            .execute_batch(
-                "CREATE INDEX IF NOT EXISTS idx_chunks_part_index ON chunks(part_index);",
-            )
-            .context("failed to create part_index index")?;
+            .execute_batch("DROP INDEX IF EXISTS idx_chunks_part_index;")
+            .context("failed to drop unused part_index index")?;
 
         // File-level content hashing for incremental indexing.
         self.conn
@@ -362,10 +381,8 @@ impl MetadataStore {
                     caller TEXT,
                     qualifier TEXT
                 );
-                CREATE INDEX IF NOT EXISTS idx_refs_callee
-                    ON [references](callee);
-                CREATE INDEX IF NOT EXISTS idx_refs_caller
-                    ON [references](caller);
+                DROP INDEX IF EXISTS idx_refs_callee;
+                DROP INDEX IF EXISTS idx_refs_caller;
                 CREATE INDEX IF NOT EXISTS idx_refs_file_path
                     ON [references](file_path);
                 -- `find_callers`, `find_callees` and the `NOT EXISTS` subquery
@@ -396,10 +413,8 @@ impl MetadataStore {
                     target TEXT NOT NULL,
                     kind TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_type_relations_target
-                    ON type_relations(target);
-                CREATE INDEX IF NOT EXISTS idx_type_relations_owner
-                    ON type_relations(owner);
+                DROP INDEX IF EXISTS idx_type_relations_target;
+                DROP INDEX IF EXISTS idx_type_relations_owner;
                 CREATE INDEX IF NOT EXISTS idx_type_relations_file_path
                     ON type_relations(file_path);
                 -- `find_type_relations` matches on `lower(target)`, which an
@@ -412,14 +427,53 @@ impl MetadataStore {
         Ok(())
     }
 
+    /// Run a closure inside a single SQLite transaction, joining any
+    /// already-active transaction on this connection.
+    pub(crate) fn in_transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        if self.conn.is_autocommit() {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .context("failed to begin metadata transaction")?;
+            let result = f(self)?;
+            tx.commit()
+                .context("failed to commit metadata transaction")?;
+            Ok(result)
+        } else {
+            f(self)
+        }
+    }
+
+    /// Open an existing metadata store read-only and verify index completeness.
+    #[allow(
+        dead_code,
+        reason = "Used by public read paths across storage and retrieval"
+    )]
+    pub(crate) fn open_validated_readonly(idx_dir: &std::path::Path) -> Result<Self> {
+        let store = Self::open_existing(&idx_dir.join("metadata.db"))?;
+        crate::indexing::freshness::ensure_index_complete_with_store(idx_dir, &store)?;
+        Ok(store)
+    }
+
+    /// Return any tracked paths still marked dirty (`content_hash = ''`) by an
+    /// interrupted incremental update.
+    pub(crate) fn dirty_file_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT file_path FROM file_hashes WHERE content_hash = '' ORDER BY file_path",
+            )
+            .context("failed to prepare dirty file paths query")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .context("failed to query dirty file paths")?;
+        collect_rows(rows)
+    }
+
     /// Insert a batch of chunks into the store.
     pub fn insert_chunks(&self, chunks: &[Chunk]) -> Result<()> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin transaction")?;
-        {
-            let mut stmt = self
+        self.in_transaction(|store| {
+            let mut stmt = store
                 .conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO chunks
@@ -443,9 +497,8 @@ impl MetadataStore {
                 ])
                 .with_context(|| format!("failed to insert chunk: {}", chunk.id))?;
             }
-        }
-        tx.commit().context("failed to commit chunk inserts")?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Get a chunk by its ID.
@@ -459,15 +512,9 @@ impl MetadataStore {
             )
             .context("failed to prepare select statement")?;
 
-        let result = stmt
-            .query_row(params![id], |row| Ok(row_to_chunk(row)))
+        stmt.query_row(params![id], row_to_chunk)
             .optional()
-            .context("failed to query chunk by id")?;
-
-        match result {
-            Some(chunk) => Ok(Some(chunk?)),
-            None => Ok(None),
-        }
+            .context("failed to query chunk by id")
     }
 
     /// Get multiple chunks by id in a single query.
@@ -495,15 +542,11 @@ impl MetadataStore {
                 .context("failed to prepare batch chunk query")?;
 
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(batch.iter()), |row| {
-                    Ok(row_to_chunk(row))
-                })
+                .query_map(rusqlite::params_from_iter(batch.iter()), row_to_chunk)
                 .context("failed to query chunks by id batch")?;
 
-            let chunks: Vec<Chunk> = collect_rows(rows)?
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?;
-            for chunk in chunks {
+            for row in rows {
+                let chunk = row.context("failed to read chunk row")?;
                 map.insert(chunk.id.clone(), chunk);
             }
         }
@@ -521,12 +564,11 @@ impl MetadataStore {
 
     /// Whether a file has any stored chunks, without loading their content.
     pub fn has_chunks_by_file(&self, file_path: &str) -> Result<bool> {
-        self.conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM chunks WHERE file_path = ?1)",
-                [file_path],
-                |row| row.get(0),
-            )
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM chunks WHERE file_path = ?1)")
+            .context("failed to prepare file chunk existence query")?;
+        stmt.query_row([file_path], |row| row.get(0))
             .context("failed to query file chunk existence")
     }
 
@@ -543,10 +585,41 @@ impl MetadataStore {
             .context("failed to prepare file chunks query")?;
 
         let rows = stmt
-            .query_map(params![file_path], |row| Ok(row_to_chunk(row)))
+            .query_map(params![file_path], row_to_chunk)
             .context("failed to query chunks by file")?;
 
-        collect_rows(rows)?.into_iter().collect()
+        collect_rows(rows)
+    }
+
+    /// Per-file chunk aggregates for every file in the index in one grouped scan,
+    /// never fetching chunk content.
+    pub fn all_file_chunk_summaries(&self) -> Result<HashMap<String, FileChunkSummary>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT file_path, COUNT(*), MAX(line_end), MIN(language)
+                 FROM chunks
+                 GROUP BY file_path",
+            )
+            .context("failed to prepare all file chunk summaries query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    FileChunkSummary {
+                        chunk_count: row.get::<_, i64>(1)? as u64,
+                        max_line_end: row.get(2)?,
+                        language: row.get(3)?,
+                    },
+                ))
+            })
+            .context("failed to query all file chunk summaries")?;
+        let mut summaries = HashMap::new();
+        for row in rows {
+            let (file_path, summary) = row.context("failed to read file chunk summary row")?;
+            summaries.insert(file_path, summary);
+        }
+        Ok(summaries)
     }
 
     /// Per-file chunk aggregates for many files in one grouped query per
@@ -622,10 +695,10 @@ impl MetadataStore {
             .context("failed to prepare symbol chunks query")?;
 
         let rows = stmt
-            .query_map(params![symbol_name], |row| Ok(row_to_chunk(row)))
+            .query_map(params![symbol_name], row_to_chunk)
             .context("failed to query chunks by symbol name")?;
 
-        collect_rows(rows)?.into_iter().collect()
+        collect_rows(rows)
     }
 
     /// Get all chunks whose symbol name matches exactly (case-sensitive).
@@ -645,10 +718,10 @@ impl MetadataStore {
             .context("failed to prepare case-sensitive symbol chunks query")?;
 
         let rows = stmt
-            .query_map(params![symbol_name], |row| Ok(row_to_chunk(row)))
+            .query_map(params![symbol_name], row_to_chunk)
             .context("failed to query chunks by symbol name (case-sensitive)")?;
 
-        collect_rows(rows)?.into_iter().collect()
+        collect_rows(rows)
     }
 
     /// Count total chunks in the store.
@@ -664,75 +737,164 @@ impl MetadataStore {
     ///
     /// Used to distinguish a filtered query that legitimately matches zero chunks index-wide
     /// (true negative, no diagnostic) from one that was truncated and then filtered to fewer than requested
-    /// (possible loss, diagnostic required). The check is performed in Rust using the same `SearchFilters`
-    /// matcher as the post-filter step so semantics stay identical, including `scope` and
-    /// `include_generated` which require `content` classification.
+    /// (possible loss, diagnostic required). Pre-filters by distinct `(file_path, language)` and pushes
+    /// `language`/`symbol_type` predicates into SQL so chunk `content` is only read when `scope` or
+    /// `include_generated` requires content classification.
     pub fn has_filter_matches(&self, filters: &crate::types::SearchFilters) -> Result<bool> {
         if filters.is_empty() {
             return Ok(false);
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT file_path, language, symbol_type, content FROM chunks")
-            .context("failed to prepare filter match check")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .context("failed to query filter match check")?;
-        for row in rows {
-            let (file_path, lang_str, sym_str, content) =
-                row.context("failed to read filter match row")?;
-            let language = parse_language(&lang_str);
-            let symbol_type = sym_str.as_deref().map(parse_symbol_type);
-            // Use the full filter matcher so scope/include_generated are accounted for.
-            // A scope-filtered true negative must stay quiet, not incorrectly warn.
-            let probe = crate::types::SearchResult {
-                file_path,
-                line_start: 1,
-                line_end: 1,
-                content,
-                language,
-                score: 0.0,
-                symbol_name: None,
-                symbol_type,
-                part_index: None,
-            };
-            if filters.matches(&probe) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
 
-    /// Count how many chunks match the given filters (0 for empty filters).
-    pub fn count_filter_matches(&self, filters: &crate::types::SearchFilters) -> Result<usize> {
-        if filters.is_empty() {
-            return Ok(0);
+        let needs_content = filters.scope.is_some() || filters.include_generated == Some(false);
+        let has_file_filter = filters.language.is_some()
+            || !filters.path_glob.is_empty()
+            || filters.exact_paths.is_some();
+
+        // Narrow candidate files first without touching chunk content.
+        // Note: `Language::Unknown` matches any persisted unknown/future language
+        // string via `parse_language`, so only push SQL `lower(language) = ...`
+        // for known languages.
+        let can_push_lang_sql = filters
+            .language
+            .as_deref()
+            .is_some_and(|lang| parse_language(lang) != crate::types::Language::Unknown);
+        let matching_files: Option<Vec<String>> = if has_file_filter {
+            let rows: Vec<(String, String)> = if can_push_lang_sql
+                && let Some(ref lang) = filters.language
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT DISTINCT file_path, language FROM chunks WHERE lower(language) = lower(?1)",
+                    )
+                    .context("failed to prepare filtered file check")?;
+                let mapped = stmt
+                    .query_map([lang.as_str()], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .context("failed to query filtered files")?;
+                collect_rows(mapped)?
+            } else {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT DISTINCT file_path, language FROM chunks")
+                    .context("failed to prepare distinct file check")?;
+                let mapped = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .context("failed to query distinct files")?;
+                collect_rows(mapped)?
+            };
+
+            let mut matched = Vec::new();
+            for (file_path, lang_str) in rows {
+                if filters.matches_file(&file_path, parse_language(&lang_str)) {
+                    if filters.symbol_type.is_none() && !needs_content {
+                        return Ok(true);
+                    }
+                    matched.push(file_path);
+                }
+            }
+            if matched.is_empty() {
+                return Ok(false);
+            }
+            matched.sort();
+            matched.dedup();
+            Some(matched)
+        } else {
+            None
+        };
+
+        // Precompute SQL predicate for symbol_type (function/method are equivalent).
+        // `block` is the fallback for unknown persisted symbol kinds in `parse_symbol_type`,
+        // so skip the raw SQL shortcut when `block` is requested or when a mixed-language
+        // file needs `parse_language` checking alongside `symbol_type`.
+        let symbol_types: Option<Vec<String>> = match filters.symbol_type.as_deref() {
+            None => None,
+            Some(requested) => {
+                let lower = requested.to_ascii_lowercase();
+                match lower.as_str() {
+                    "block" => None,
+                    "function" | "method" => {
+                        Some(vec!["function".to_string(), "method".to_string()])
+                    }
+                    "class" | "struct" | "enum" | "trait" | "interface" | "module" | "impl"
+                    | "type_alias" | "typealias" | "constant" | "const" | "static" | "variable"
+                    | "field" | "property" | "namespace" | "record" => Some(vec![lower]),
+                    _ => return Ok(false),
+                }
+            }
+        };
+
+        // Fast path when neither scope nor include_generated is active and all
+        // active predicates can be evaluated accurately in SQL.
+        if !needs_content
+            && (filters.symbol_type.is_none() || symbol_types.is_some())
+            && (filters.language.is_none() || can_push_lang_sql)
+        {
+            let Some(ref sym_types) = symbol_types else {
+                // Only reached if no file filter and no symbol_type and no content filter (is_empty handled above).
+                return Ok(self.chunk_count()? > 0);
+            };
+            let sym_clause = if sym_types.len() == 2 {
+                "lower(symbol_type) IN (?1, ?2)"
+            } else {
+                "lower(symbol_type) = ?1"
+            };
+            return match matching_files {
+                None => {
+                    let sql = format!("SELECT EXISTS(SELECT 1 FROM chunks WHERE {sym_clause})");
+                    let exists: bool = if sym_types.len() == 2 {
+                        self.conn
+                            .query_row(&sql, params![sym_types[0], sym_types[1]], |row| row.get(0))
+                    } else {
+                        self.conn
+                            .query_row(&sql, params![sym_types[0]], |row| row.get(0))
+                    }
+                    .context("failed to check symbol type filter match")?;
+                    Ok(exists)
+                }
+                Some(ref files) => {
+                    let lang_str = filters.language.as_deref().map(str::to_string);
+                    let extra_params = sym_types.len() + usize::from(lang_str.is_some());
+                    for batch in files.chunks(SQL_PARAMETER_BATCH.saturating_sub(extra_params)) {
+                        let placeholders = sql_placeholders(batch.len());
+                        let sql = if lang_str.is_some() {
+                            format!(
+                                "SELECT EXISTS(SELECT 1 FROM chunks WHERE lower(symbol_type) IN ({}) AND lower(language) = lower(?) AND file_path IN ({placeholders}))",
+                                sql_placeholders(sym_types.len())
+                            )
+                        } else {
+                            format!(
+                                "SELECT EXISTS(SELECT 1 FROM chunks WHERE lower(symbol_type) IN ({}) AND file_path IN ({placeholders}))",
+                                sql_placeholders(sym_types.len())
+                            )
+                        };
+                        let mut stmt = self
+                            .conn
+                            .prepare(&sql)
+                            .context("failed to prepare file+symbol filter match check")?;
+                        let params_iter =
+                            sym_types.iter().chain(lang_str.iter()).chain(batch.iter());
+                        let exists: bool = stmt
+                            .query_row(rusqlite::params_from_iter(params_iter), |row| row.get(0))
+                            .context("failed to query file+symbol filter match check")?;
+                        if exists {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+            };
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT file_path, language, symbol_type, content FROM chunks")
-            .context("failed to prepare filter match count")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .context("failed to query filter match count")?;
-        let mut count = 0usize;
-        for row in rows {
-            let (file_path, lang_str, sym_str, content) =
-                row.context("failed to read filter match row")?;
+
+        // Content-sensitive path (`scope` or `include_generated`): scan only candidate files.
+        let check_row = |file_path: String,
+                         lang_str: String,
+                         sym_str: Option<String>,
+                         content: String|
+         -> bool {
             let language = parse_language(&lang_str);
             let symbol_type = sym_str.as_deref().map(parse_symbol_type);
             let probe = crate::types::SearchResult {
@@ -746,11 +908,95 @@ impl MetadataStore {
                 symbol_type,
                 part_index: None,
             };
-            if filters.matches(&probe) {
-                count += 1;
+            filters.matches(&probe)
+        };
+
+        match matching_files {
+            Some(ref files) => {
+                for batch in files.chunks(SQL_PARAMETER_BATCH.saturating_sub(2)) {
+                    let placeholders = sql_placeholders(batch.len());
+                    let sql = if let Some(ref sym_types) = symbol_types {
+                        format!(
+                            "SELECT file_path, language, symbol_type, content FROM chunks \
+                             WHERE lower(symbol_type) IN ({}) AND file_path IN ({placeholders})",
+                            sql_placeholders(sym_types.len())
+                        )
+                    } else {
+                        format!(
+                            "SELECT file_path, language, symbol_type, content FROM chunks \
+                             WHERE file_path IN ({placeholders})"
+                        )
+                    };
+                    let mut stmt = self
+                        .conn
+                        .prepare(&sql)
+                        .context("failed to prepare scoped filter match check")?;
+                    let sym_slice: &[String] = symbol_types.as_deref().unwrap_or(&[]);
+                    let rows = stmt
+                        .query_map(
+                            rusqlite::params_from_iter(sym_slice.iter().chain(batch.iter())),
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
+                                    row.get::<_, String>(3)?,
+                                ))
+                            },
+                        )
+                        .context("failed to query scoped filter match check")?;
+                    for row in rows {
+                        let (file_path, lang_str, sym_str, content) =
+                            row.context("failed to read filter match row")?;
+                        if check_row(file_path, lang_str, sym_str, content) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            None => {
+                let (sql, sym_slice): (String, &[String]) = if let Some(ref sym_types) =
+                    symbol_types
+                {
+                    (
+                        format!(
+                            "SELECT file_path, language, symbol_type, content FROM chunks \
+                             WHERE lower(symbol_type) IN ({})",
+                            sql_placeholders(sym_types.len())
+                        ),
+                        sym_types.as_slice(),
+                    )
+                } else {
+                    (
+                        "SELECT file_path, language, symbol_type, content FROM chunks".to_string(),
+                        &[],
+                    )
+                };
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
+                    .context("failed to prepare filter match check")?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(sym_slice.iter()), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })
+                    .context("failed to query filter match check")?;
+                for row in rows {
+                    let (file_path, lang_str, sym_str, content) =
+                        row.context("failed to read filter match row")?;
+                    if check_row(file_path, lang_str, sym_str, content) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
         }
-        Ok(count)
     }
 
     /// Batch incremental cleanup after dirty hashes are durable. Prepared
@@ -762,32 +1008,32 @@ impl MetadataStore {
         chunk_paths: &[&str],
         deleted_paths: &[String],
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin metadata cleanup")?;
-        for sql in [
-            "DELETE FROM [references] WHERE file_path = ?1",
-            "DELETE FROM type_relations WHERE file_path = ?1",
-            "DELETE FROM file_index_state WHERE file_path = ?1",
-        ] {
-            let mut stmt = tx.prepare_cached(sql)?;
-            for path in touched_paths {
-                stmt.execute([path])
-                    .with_context(|| format!("failed to clean parse data for {path}"))?;
+        self.in_transaction(|store| {
+            for sql in [
+                "DELETE FROM [references] WHERE file_path = ?1",
+                "DELETE FROM type_relations WHERE file_path = ?1",
+                "DELETE FROM file_index_state WHERE file_path = ?1",
+            ] {
+                let mut stmt = store.conn.prepare_cached(sql)?;
+                for path in touched_paths {
+                    stmt.execute([path])
+                        .with_context(|| format!("failed to clean parse data for {path}"))?;
+                }
             }
-        }
-        {
-            let mut chunks = tx.prepare_cached("DELETE FROM chunks WHERE file_path = ?1")?;
+            let mut chunks = store
+                .conn
+                .prepare_cached("DELETE FROM chunks WHERE file_path = ?1")?;
             for path in chunk_paths {
                 chunks.execute([path])?;
             }
-            let mut hashes = tx.prepare_cached("DELETE FROM file_hashes WHERE file_path = ?1")?;
+            let mut hashes = store
+                .conn
+                .prepare_cached("DELETE FROM file_hashes WHERE file_path = ?1")?;
             for path in deleted_paths {
                 hashes.execute([path])?;
             }
-        }
-        tx.commit().context("failed to commit metadata cleanup")
+            Ok(())
+        })
     }
 
     /// Delete all chunks associated with a file path.
@@ -802,24 +1048,29 @@ impl MetadataStore {
         Ok(deleted as u64)
     }
 
-    /// Clear all data from the store.
+    /// Clear all data from the store atomically.
     pub fn clear(&self) -> Result<()> {
-        self.conn
-            .execute_batch(
-                "DELETE FROM chunks; DELETE FROM file_hashes; DELETE FROM file_index_state; DELETE FROM index_metadata; DELETE FROM [references]; DELETE FROM type_relations;",
-            )
-            .context("failed to clear metadata store")?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("failed to begin metadata clear transaction")?;
+        tx.execute_batch(
+            "DELETE FROM chunks;
+             DELETE FROM file_hashes;
+             DELETE FROM file_index_state;
+             DELETE FROM index_metadata;
+             DELETE FROM [references];
+             DELETE FROM type_relations;",
+        )
+        .context("failed to clear metadata store")?;
+        tx.commit().context("failed to commit metadata clear")?;
         Ok(())
     }
 
     /// Insert or replace a batch of file states.
     pub fn insert_file_states(&self, states: &[FileIndexState]) -> Result<()> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin file state transaction")?;
-        {
-            let mut stmt = self
+        self.in_transaction(|store| {
+            let mut stmt = store
                 .conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO file_index_state
@@ -839,9 +1090,8 @@ impl MetadataStore {
                 ])
                 .with_context(|| format!("failed to insert file state: {}", state.file_path))?;
             }
-        }
-        tx.commit().context("failed to commit file state inserts")?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Delete file state for a path.
@@ -868,13 +1118,12 @@ impl MetadataStore {
 
     /// Retrieve a key's value from index_metadata.
     pub fn get_index_meta(&self, key: &str) -> Result<Option<String>> {
-        let result: Option<String> = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT value FROM index_metadata WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value FROM index_metadata WHERE key = ?1")
+            .context("failed to prepare index metadata lookup")?;
+        let result: Option<String> = stmt
+            .query_row(params![key], |row| row.get(0))
             .optional()
             .context("failed to get index metadata")?;
         Ok(result)
@@ -887,13 +1136,12 @@ impl MetadataStore {
 
     /// Get the stored content hash for a file.
     pub fn get_file_hash(&self, file_path: &str) -> Result<Option<String>> {
-        let result: Option<String> = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT content_hash FROM file_hashes WHERE file_path = ?1",
-                params![file_path],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT content_hash FROM file_hashes WHERE file_path = ?1")
+            .context("failed to prepare file hash lookup")?;
+        let result: Option<String> = stmt
+            .query_row(params![file_path], |row| row.get(0))
             .optional()
             .context("failed to get file hash")?;
         Ok(result)
@@ -1004,12 +1252,9 @@ impl MetadataStore {
             return Ok(());
         }
 
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin file hash batch transaction")?;
-        {
-            let mut stmt = tx
+        self.in_transaction(|store| {
+            let mut stmt = store
+                .conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO file_hashes (file_path, content_hash, file_stamp)
                      VALUES (?1, ?2, ?3)",
@@ -1019,9 +1264,8 @@ impl MetadataStore {
                 stmt.execute(params![file_path, hash, stamp])
                     .with_context(|| format!("failed to set file hash: {file_path}"))?;
             }
-        }
-        tx.commit().context("failed to commit file hash batch")?;
-        Ok(())
+            Ok(())
+        })
     }
 
     fn ensure_file_stamp_column(&self) -> Result<()> {
@@ -1060,17 +1304,15 @@ impl MetadataStore {
         if stamps.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(
+        self.in_transaction(|store| {
+            let mut stmt = store.conn.prepare_cached(
                 "UPDATE file_hashes SET file_stamp=?3 WHERE file_path=?1 AND content_hash=?2",
             )?;
             for (path, hash, stamp) in stamps {
                 stmt.execute(params![path, hash, stamp])?;
             }
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Freshness must never wait for an index writer or require writable metadata.
@@ -1085,6 +1327,7 @@ impl MetadataStore {
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(std::time::Duration::ZERO)?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
         let store = Self {
             conn,
             #[cfg(test)]
@@ -1127,12 +1370,9 @@ impl MetadataStore {
             return Ok(());
         }
 
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin parse artifacts batch transaction")?;
-        {
-            let mut ref_stmt = tx
+        self.in_transaction(|store| {
+            let mut ref_stmt = store
+                .conn
                 .prepare_cached(
                     "INSERT INTO [references] (file_path, line, callee, caller, qualifier)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1146,7 +1386,8 @@ impl MetadataStore {
                 }
             }
 
-            let mut relation_stmt = tx
+            let mut relation_stmt = store
+                .conn
                 .prepare_cached(
                     "INSERT INTO type_relations (file_path, line, owner, target, kind)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1167,10 +1408,8 @@ impl MetadataStore {
                         })?;
                 }
             }
-        }
-        tx.commit()
-            .context("failed to commit parse artifacts batch")?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Delete all references for a given file.
@@ -1259,10 +1498,10 @@ impl MetadataStore {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT qualifier, COUNT(*) FROM [references]
+                "SELECT MIN(qualifier), COUNT(*) FROM [references]
                  WHERE lower(callee) = lower(?1) AND qualifier IS NOT NULL
                  GROUP BY lower(qualifier)
-                 ORDER BY COUNT(*) DESC, qualifier",
+                 ORDER BY COUNT(*) DESC, MIN(qualifier)",
             )
             .context("failed to prepare receiver summary query")?;
         let rows = stmt
@@ -1374,81 +1613,46 @@ impl MetadataStore {
         Ok(count as u64)
     }
 
-    /// Get language breakdown (language -> chunk count).
-    pub fn language_stats(&self) -> Result<Vec<(String, u64)>> {
+    fn query_count_pairs(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        label: &str,
+    ) -> Result<Vec<(String, u64)>> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT language, COUNT(*) FROM chunks
-                 GROUP BY language ORDER BY COUNT(*) DESC",
-            )
-            .context("failed to prepare language stats query")?;
+            .prepare(sql)
+            .with_context(|| format!("failed to prepare {label} query"))?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            .query_map(params, |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
             })
-            .context("failed to query language stats")?;
-        Ok(collect_rows(rows)?
-            .into_iter()
-            .map(|(lang, count): (String, i64)| (lang, count as u64))
-            .collect())
+            .with_context(|| format!("failed to query {label}"))?;
+        collect_rows(rows)
+    }
+
+    /// Get language breakdown (language -> chunk count).
+    pub fn language_stats(&self) -> Result<Vec<(String, u64)>> {
+        self.query_count_pairs(
+            "SELECT language, COUNT(*) FROM chunks
+             GROUP BY language ORDER BY COUNT(*) DESC",
+            [],
+            "language stats",
+        )
     }
 
     /// Get language breakdown by file count (language -> file count).
     pub fn language_file_counts(&self) -> Result<Vec<(String, u64)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT language, COUNT(DISTINCT file_path) FROM chunks
-                 GROUP BY language ORDER BY COUNT(DISTINCT file_path) DESC",
-            )
-            .context("failed to prepare language file counts query")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .context("failed to query language file counts")?;
-        Ok(collect_rows(rows)?
-            .into_iter()
-            .map(|(lang, count): (String, i64)| (lang, count as u64))
-            .collect())
+        self.query_count_pairs(
+            "SELECT language, COUNT(DISTINCT file_path) FROM chunks
+             GROUP BY language ORDER BY COUNT(DISTINCT file_path) DESC",
+            [],
+            "language file counts",
+        )
     }
 
-    /// Collect persisted index health metrics from file-level states.
+    /// Collect persisted index health metrics from file-level states in a single scan.
     pub fn index_health(&self) -> Result<IndexHealth> {
-        let files_indexed: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM file_index_state WHERE status = 'indexed'",
-                [],
-                |row| row.get(0),
-            )
-            .context("failed to count indexed files for health")?;
-        let files_with_tree_sitter_errors: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM file_index_state WHERE status = 'indexed' AND tree_has_error = 1",
-                [],
-                |row| row.get(0),
-            )
-            .context("failed to count tree-sitter errors for health")?;
-        let files_using_tier0_fallback: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM file_index_state WHERE status = 'indexed' AND tier0_fallback = 1",
-                [],
-                |row| row.get(0),
-            )
-            .context("failed to count tier0 fallbacks for health")?;
-        let files_with_parse_failures: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM file_index_state WHERE status = 'parse_error'",
-                [],
-                |row| row.get(0),
-            )
-            .context("failed to count parse failures for health")?;
-
         let mut stmt = self
             .conn
             .prepare(
@@ -1478,43 +1682,36 @@ impl MetadataStore {
             .context("failed to execute index health query")?;
 
         let by_language = collect_rows(rows)?;
-
-        Ok(IndexHealth {
-            files_indexed: files_indexed as u64,
-            files_with_tree_sitter_errors: files_with_tree_sitter_errors as u64,
-            files_using_tier0_fallback: files_using_tier0_fallback as u64,
-            files_with_parse_failures: files_with_parse_failures as u64,
+        let mut health = IndexHealth {
             by_language,
-        })
+            ..Default::default()
+        };
+        for lang in &health.by_language {
+            health.files_indexed += lang.files_indexed;
+            health.files_with_tree_sitter_errors += lang.files_with_tree_sitter_errors;
+            health.files_using_tier0_fallback += lang.files_using_tier0_fallback;
+            health.files_with_parse_failures += lang.files_with_parse_failures;
+        }
+        Ok(health)
     }
 
     /// Get top-level directories with file counts.
     pub fn top_directories(&self, limit: usize) -> Result<Vec<(String, u64)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT
-                    CASE
-                        WHEN instr(file_path, '/') > 0
-                        THEN substr(file_path, 1, instr(file_path, '/') - 1)
-                        ELSE '.'
-                    END AS dir,
-                    COUNT(DISTINCT file_path)
-                 FROM chunks
-                 GROUP BY dir
-                 ORDER BY COUNT(DISTINCT file_path) DESC
-                 LIMIT ?1",
-            )
-            .context("failed to prepare top directories query")?;
-        let rows = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .context("failed to query top directories")?;
-        Ok(collect_rows(rows)?
-            .into_iter()
-            .map(|(dir, count): (String, i64)| (dir, count as u64))
-            .collect())
+        self.query_count_pairs(
+            "SELECT
+                CASE
+                    WHEN instr(file_path, '/') > 0
+                    THEN substr(file_path, 1, instr(file_path, '/') - 1)
+                    ELSE '.'
+                END AS dir,
+                COUNT(DISTINCT file_path)
+             FROM chunks
+             GROUP BY dir
+             ORDER BY COUNT(DISTINCT file_path) DESC
+             LIMIT ?1",
+            params![limit as i64],
+            "top directories",
+        )
     }
 
     /// Get total lines of code across all chunks.
@@ -1532,43 +1729,23 @@ impl MetadataStore {
 
     /// Get symbol type breakdown (symbol_type -> count).
     pub fn symbol_type_stats(&self) -> Result<Vec<(String, u64)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT symbol_type, COUNT(*) FROM chunks
-                 WHERE symbol_type IS NOT NULL
-                 GROUP BY symbol_type ORDER BY COUNT(*) DESC",
-            )
-            .context("failed to prepare symbol type stats query")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .context("failed to query symbol type stats")?;
-        Ok(collect_rows(rows)?
-            .into_iter()
-            .map(|(sym_type, count): (String, i64)| (sym_type, count as u64))
-            .collect())
+        self.query_count_pairs(
+            "SELECT symbol_type, COUNT(*) FROM chunks
+             WHERE symbol_type IS NOT NULL
+             GROUP BY symbol_type ORDER BY COUNT(*) DESC",
+            [],
+            "symbol type stats",
+        )
     }
 
     /// Get files with the most chunks (hotspots).
     pub fn hotspot_files(&self, limit: usize) -> Result<Vec<(String, u64)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT file_path, COUNT(*) FROM chunks
-                 GROUP BY file_path ORDER BY COUNT(*) DESC LIMIT ?1",
-            )
-            .context("failed to prepare hotspot files query")?;
-        let rows = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .context("failed to query hotspot files")?;
-        Ok(collect_rows(rows)?
-            .into_iter()
-            .map(|(path, count): (String, i64)| (path, count as u64))
-            .collect())
+        self.query_count_pairs(
+            "SELECT file_path, COUNT(*) FROM chunks
+             GROUP BY file_path ORDER BY COUNT(*) DESC LIMIT ?1",
+            params![limit as i64],
+            "hotspot files",
+        )
     }
 
     /// Find likely entry point files (main.*, index.*, app.*, etc.).
@@ -1585,15 +1762,15 @@ impl MetadataStore {
 }
 
 /// Convert a SQLite row into a Chunk.
-fn row_to_chunk(row: &rusqlite::Row<'_>) -> Result<Chunk> {
-    let id: String = row.get(0).context("missing id")?;
-    let file_path: String = row.get(1).context("missing file_path")?;
-    let line_start: u32 = row.get(2).context("missing line_start")?;
-    let line_end: u32 = row.get(3).context("missing line_end")?;
-    let content: String = row.get(4).context("missing content")?;
-    let language_str: String = row.get(5).context("missing language")?;
-    let symbol_type_str: Option<String> = row.get(6).context("missing symbol_type")?;
-    let symbol_name: Option<String> = row.get(7).context("missing symbol_name")?;
+fn row_to_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chunk> {
+    let id: String = row.get(0)?;
+    let file_path: String = row.get(1)?;
+    let line_start: u32 = row.get(2)?;
+    let line_end: u32 = row.get(3)?;
+    let content: String = row.get(4)?;
+    let language_str: String = row.get(5)?;
+    let symbol_type_str: Option<String> = row.get(6)?;
+    let symbol_name: Option<String> = row.get(7)?;
     let part_index: Option<u32> = row.get::<_, Option<u32>>(8).unwrap_or(None);
 
     let language = parse_language(&language_str);
@@ -2517,13 +2694,11 @@ mod tests {
             ..Default::default()
         };
         assert!(store.has_filter_matches(&filters).unwrap());
-        assert_eq!(store.count_filter_matches(&filters).unwrap(), 1);
         let miss = SearchFilters {
             path_glob: vec!["src/does-not-exist/*".to_string()],
             ..Default::default()
         };
         assert!(!store.has_filter_matches(&miss).unwrap());
-        assert_eq!(store.count_filter_matches(&miss).unwrap(), 0);
         let empty = SearchFilters::default();
         assert!(!store.has_filter_matches(&empty).unwrap());
     }

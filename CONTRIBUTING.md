@@ -40,6 +40,9 @@ actionlint
 shellcheck eval/*.sh scripts/*.sh
 ruff check --select E4,E7,E9,F benchmarks eval scripts packages/python-cli
 git ls-files 'packages/npm-cli/*.js' 'packages/npm-cli/**/*.js' | xargs -n1 node --check
+python3 -m unittest discover -s scripts/tests -v
+node --test packages/npm-cli/test/wrapper.test.js
+python3 -m unittest discover -s packages/python-cli/tests -v
 ```
 
 CodeQL runs only in CI.
@@ -59,9 +62,9 @@ Vera ships as GitHub release binaries, the npm and PyPI wrappers, and Docker ima
 Most changes happen in `vera-core`:
 
 - `parsing/`: tree-sitter grammars, AST chunking, symbol extraction
-- `embedding/`: embedding providers (API, Potion Code, and local ONNX)
+- `embedding/`: embedding providers (API, Blink Code / Potion Code, and local ONNX)
 - `retrieval/`: BM25, vector search, RRF fusion, reranking
-- `storage/`: SQLite metadata, Tantivy BM25 index, sqlite-vec vectors, and the flat SIMD vector sidecar
+- `storage/`: SQLite metadata, Tantivy BM25 index, flat SIMD vector storage (with compact SQLite rowid map), and filter-during-scan eligibility maps
 - `indexing/`: index build and incremental update pipeline
 
 For how the pipeline fits together, see [docs/how-it-works.md](docs/how-it-works.md). The module map is in [docs/architecture.md](docs/architecture.md).
