@@ -7,7 +7,7 @@ use tokio::task;
 use crate::embedding::provider::{EmbeddingError, EmbeddingProvider};
 use crate::local_models::StaticEmbeddingModel;
 
-const CANCELLABLE_BATCH_SIZE: usize = 64;
+const CANCELLABLE_BATCH_SIZE: usize = 256;
 
 pub struct Model2VecProvider {
     model: Arc<StaticModel>,
@@ -66,34 +66,27 @@ impl Model2VecProvider {
         Ok(())
     }
 
-    async fn encode_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
-        let model = Arc::clone(&self.model);
-        let texts = texts.to_vec();
-        let input_len = texts.len();
-        let max_length = self.max_length;
-        let expected_dim = self.dim;
-        let label = self.label;
+    fn encode_checked(
+        model: &StaticModel,
+        texts: &[String],
+        max_length: usize,
+        expected_dim: usize,
+        label: &str,
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        let vectors = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // model2vec encodes each text independently and in parallel.
+            model.encode_with_args(texts, Some(max_length), texts.len().max(1))
+        }))
+        .map_err(|_| EmbeddingError::ResponseError {
+            message: format!("{label} tokenization failed"),
+        })?;
 
-        let vectors = task::spawn_blocking(move || {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // model2vec encodes each text independently and in parallel.
-                model.encode_with_args(&texts, Some(max_length), texts.len().max(1))
-            }))
-            .map_err(|_| EmbeddingError::ResponseError {
-                message: format!("{label} tokenization failed"),
-            })
-        })
-        .await
-        .map_err(|err| EmbeddingError::ConnectionError {
-            message: format!("{label} worker failed: {err}"),
-        })??;
-
-        if vectors.len() != input_len {
+        if vectors.len() != texts.len() {
             return Err(EmbeddingError::ResponseError {
                 message: format!(
                     "{label} returned {} vectors for {} inputs",
                     vectors.len(),
-                    input_len
+                    texts.len()
                 ),
             });
         }
@@ -108,7 +101,32 @@ impl Model2VecProvider {
             });
         }
 
+        if vectors
+            .iter()
+            .any(|vector| !vector.iter().all(|value| value.is_finite()))
+        {
+            return Err(EmbeddingError::ResponseError {
+                message: format!("{label} returned non-finite embedding values"),
+            });
+        }
+
         Ok(vectors)
+    }
+
+    async fn encode_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        let model = Arc::clone(&self.model);
+        let texts = texts.to_vec();
+        let max_length = self.max_length;
+        let expected_dim = self.dim;
+        let label = self.label;
+
+        task::spawn_blocking(move || {
+            Self::encode_checked(&model, &texts, max_length, expected_dim, label)
+        })
+        .await
+        .map_err(|err| EmbeddingError::ConnectionError {
+            message: format!("{label} worker failed: {err}"),
+        })?
     }
 }
 
@@ -128,20 +146,36 @@ impl EmbeddingProvider for Model2VecProvider {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-
-        let batch_size = self.batch_size.clamp(1, CANCELLABLE_BATCH_SIZE);
-        let mut vectors = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(batch_size) {
-            if cancel.is_cancelled() {
-                return Err(EmbeddingError::Cancelled);
-            }
-            vectors.extend(self.encode_batch(batch).await?);
-        }
         if cancel.is_cancelled() {
             return Err(EmbeddingError::Cancelled);
         }
 
-        Ok(vectors)
+        let model = Arc::clone(&self.model);
+        let texts = texts.to_vec();
+        let max_length = self.max_length;
+        let expected_dim = self.dim;
+        let label = self.label;
+        let chunk_size = self.batch_size.clamp(1, CANCELLABLE_BATCH_SIZE);
+        let cancel = cancel.clone();
+
+        task::spawn_blocking(move || {
+            let mut all_vectors = Vec::with_capacity(texts.len());
+            for chunk in texts.chunks(chunk_size) {
+                if cancel.is_cancelled() {
+                    return Err(EmbeddingError::Cancelled);
+                }
+                let vectors = Self::encode_checked(&model, chunk, max_length, expected_dim, label)?;
+                all_vectors.extend(vectors);
+            }
+            if cancel.is_cancelled() {
+                return Err(EmbeddingError::Cancelled);
+            }
+            Ok(all_vectors)
+        })
+        .await
+        .map_err(|err| EmbeddingError::ConnectionError {
+            message: format!("{label} worker failed: {err}"),
+        })?
     }
 
     fn expected_dim(&self) -> Option<usize> {
@@ -170,9 +204,27 @@ mod tests {
             .embed_batch(std::slice::from_ref(&short))
             .await
             .unwrap();
-        let batched = provider.embed_batch(&[long, short]).await.unwrap();
+        let batched = provider
+            .embed_batch(&[long.clone(), short.clone()])
+            .await
+            .unwrap();
         assert_eq!(alone[0].len(), spec.dim);
         assert_eq!(alone[0], batched[1]);
+
+        let active = tokio_util::sync::CancellationToken::new();
+        let cancellable = provider
+            .embed_batch_cancellable(&[long, short], &active)
+            .await
+            .unwrap();
+        assert_eq!(cancellable, batched);
+
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let err = provider
+            .embed_batch_cancellable(&["cancelled".to_string()], &cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EmbeddingError::Cancelled));
     }
 
     #[tokio::test]

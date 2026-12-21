@@ -118,21 +118,40 @@ impl EmbeddingConfig {
 /// Check whether two model names refer to the same model, using configured
 /// alias groups plus aliases supplied by `VERA_EMBEDDING_MODEL_ALIASES`.
 ///
-/// Model names may differ only by an org/repo prefix (e.g.
+/// Structured local model identities (containing `|` or starting with `dir:` or
+/// `hf:`) are compared by their full normalized identity so distinct ONNX models
+/// sharing a relative filename such as `onnx/model.onnx` never collide.
+/// Plain provider model names may differ only by an org/repo prefix (e.g.
 /// `"jinaai/jina-embeddings-v5-text-nano-retrieval"` vs
-/// `"jina-embeddings-v5-text-nano-retrieval"`). Both names are normalised by
-/// stripping everything up to and including the last `/` and then compared
-/// case-insensitively.
+/// `"jina-embeddings-v5-text-nano-retrieval"`).
 pub fn model_names_match_with_aliases(a: &str, b: &str, aliases: &[Vec<String>]) -> bool {
     let a = normalize_model_name(a);
     let b = normalize_model_name(b);
     a == b || aliases_match(&a, &b, aliases) || aliases_match_env(&a, &b)
 }
 
+fn is_structured_model_identity(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.contains('|') || trimmed.starts_with("dir:") || trimmed.starts_with("hf:")
+}
+
 fn normalize_model_name(s: &str) -> String {
-    s.rsplit('/')
+    let trimmed = s.trim();
+    if is_structured_model_identity(trimmed) {
+        if let Some(rest) = trimmed.strip_prefix("hf:") {
+            // HuggingFace repo IDs are case-insensitive; preserve any remaining
+            // pipe-delimited path/prefix segments as written.
+            if let Some((repo, tail)) = rest.split_once('|') {
+                return format!("hf:{}|{tail}", repo.to_ascii_lowercase());
+            }
+            return format!("hf:{}", rest.to_ascii_lowercase());
+        }
+        return trimmed.to_string();
+    }
+    trimmed
+        .rsplit('/')
         .next()
-        .unwrap_or(s)
+        .unwrap_or(trimmed)
         .trim()
         .to_ascii_lowercase()
 }
@@ -294,6 +313,22 @@ mod tests {
     #[test]
     fn model_names_match_different_models() {
         assert!(!model_names_match("jina-embeddings-v5", "jina-reranker-v2"));
+    }
+
+    #[test]
+    fn structured_local_identities_with_same_onnx_filename_do_not_collide() {
+        let model_a = "dir:/models/alpha|onnx=onnx/model.onnx|dim=768|pooling=mean";
+        let model_b = "dir:/models/beta|onnx=onnx/model.onnx|dim=768|pooling=mean";
+        assert!(!model_names_match(model_a, model_b));
+        assert!(model_names_match(model_a, model_a));
+
+        let hf_a = "hf:org-a/model-one|revision=abc|onnx=onnx/model.onnx";
+        let hf_b = "hf:org-b/model-two|revision=abc|onnx=onnx/model.onnx";
+        assert!(!model_names_match(hf_a, hf_b));
+
+        let potion = "minishlab/potion-code-16M-v2|revision=e9d2a44";
+        let blink = "minishlab/blink-code-16M-int8|revision=fab6ed2";
+        assert!(!model_names_match(potion, blink));
     }
 
     #[test]

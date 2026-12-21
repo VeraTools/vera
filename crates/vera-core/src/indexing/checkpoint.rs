@@ -21,8 +21,8 @@ pub(crate) enum CheckpointError {
     Sqlite(#[from] rusqlite::Error),
     #[error("embedding checkpoint lock poisoned")]
     Poisoned,
-    #[error("invalid embedding checkpoint vector bytes")]
-    InvalidVector,
+    #[error("embedding checkpoint contains ragged vector dimensions")]
+    InvalidDimension,
 }
 
 #[derive(Clone)]
@@ -44,6 +44,7 @@ impl EmbeddingCheckpoint {
         let dir = sibling_index_dir(idx_dir, INDEX_RESUME_SUFFIX);
         std::fs::create_dir_all(&dir)?;
         let mut connection = Connection::open(dir.join("embeddings.db"))?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS vectors (
@@ -106,29 +107,76 @@ impl EmbeddingCheckpoint {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup(&self, keys: &[EmbeddingKey]) -> Vec<Option<Vec<f32>>> {
+        self.lookup_with_dim(keys, None)
+    }
+
+    pub(crate) fn lookup_with_dim(
+        &self,
+        keys: &[EmbeddingKey],
+        expected_dim: Option<usize>,
+    ) -> Vec<Option<Vec<f32>>> {
         let lookup = || -> Result<Vec<Option<Vec<f32>>>, CheckpointError> {
             let connection = self.connection()?;
             let mut statement = connection.prepare("SELECT vector FROM vectors WHERE key = ?1")?;
-            keys.iter()
-                .map(|key| {
-                    let bytes: Option<Vec<u8>> = statement
-                        .query_row([key.as_slice()], |row| row.get(0))
-                        .optional()?;
-                    bytes
-                        .map(|bytes| {
-                            let (values, remainder) = bytes.as_chunks::<4>();
-                            if !remainder.is_empty() {
-                                return Err(CheckpointError::InvalidVector);
-                            }
-                            Ok(values
+            let mut invalid_keys = Vec::new();
+            let mut results = Vec::with_capacity(keys.len());
+            let mut inferred_dim = expected_dim;
+            let mut ragged = false;
+            for key in keys {
+                let bytes: Option<Vec<u8>> = statement
+                    .query_row([key.as_slice()], |row| row.get(0))
+                    .optional()?;
+                let vector = match bytes {
+                    None => None,
+                    Some(bytes) => {
+                        let (values, remainder) = bytes.as_chunks::<4>();
+                        if !remainder.is_empty() || values.is_empty() {
+                            invalid_keys.push(*key);
+                            None
+                        } else if let Some(dim) = expected_dim
+                            && values.len() != dim
+                        {
+                            invalid_keys.push(*key);
+                            None
+                        } else {
+                            let decoded: Vec<f32> = values
                                 .iter()
-                                .map(|bytes| f32::from_le_bytes(*bytes))
-                                .collect())
-                        })
-                        .transpose()
-                })
-                .collect()
+                                .map(|chunk| f32::from_le_bytes(*chunk))
+                                .collect();
+                            if decoded.iter().all(|v| v.is_finite()) {
+                                match inferred_dim {
+                                    Some(dim) if dim != decoded.len() => {
+                                        ragged = true;
+                                        None
+                                    }
+                                    None => {
+                                        inferred_dim = Some(decoded.len());
+                                        Some(decoded)
+                                    }
+                                    Some(_) => Some(decoded),
+                                }
+                            } else {
+                                invalid_keys.push(*key);
+                                None
+                            }
+                        }
+                    }
+                };
+                results.push(vector);
+            }
+            drop(statement);
+            if ragged {
+                return Err(CheckpointError::InvalidDimension);
+            }
+            if !invalid_keys.is_empty() {
+                let mut del = connection.prepare("DELETE FROM vectors WHERE key = ?1")?;
+                for key in &invalid_keys {
+                    del.execute([key.as_slice()])?;
+                }
+            }
+            Ok(results)
         };
         if !self.0.disabled.load(Ordering::Relaxed) {
             match lookup() {
@@ -180,6 +228,9 @@ impl EmbeddingCheckpoint {
             let mut statement = transaction
                 .prepare("INSERT OR IGNORE INTO vectors (key, vector) VALUES (?1, ?2)")?;
             for (key, vector) in vectors {
+                if vector.is_empty() || !vector.iter().all(|value| value.is_finite()) {
+                    continue;
+                }
                 let bytes: Vec<u8> = vector
                     .iter()
                     .flat_map(|value| value.to_le_bytes())
@@ -243,7 +294,7 @@ mod tests {
         let root = tempdir().unwrap();
         let idx_dir = root.path().join(".vera");
         let key = EmbeddingCheckpoint::key("exact prepared text");
-        let vector = vec![f32::from_bits(0x7fc01234), -0.0, f32::MIN_POSITIVE, -1.25];
+        let vector = vec![f32::from_bits(0x0000_0001), -0.0, f32::MIN_POSITIVE, -1.25];
         let checkpoint = EmbeddingCheckpoint::open(&idx_dir, "model\nprefix").unwrap();
         checkpoint.store(&[(key, &vector)]).await;
         checkpoint.store(&[(key, &[9.0])]).await;
@@ -264,6 +315,51 @@ mod tests {
         assert!(hits[1].is_none());
         assert_eq!(reopened.reused_count(), 1);
         assert_eq!(reopened.saved_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_rejects_and_invalidates_empty_or_non_finite_vectors() {
+        let root = tempdir().unwrap();
+        let idx_dir = root.path().join(".vera");
+        let empty_key = EmbeddingCheckpoint::key("empty");
+        let nan_key = EmbeddingCheckpoint::key("nan");
+        let inf_key = EmbeddingCheckpoint::key("inf");
+        let good_key = EmbeddingCheckpoint::key("good");
+
+        let checkpoint = EmbeddingCheckpoint::open(&idx_dir, "model\nprefix").unwrap();
+        checkpoint
+            .store(&[
+                (empty_key, &[]),
+                (nan_key, &[f32::NAN, 1.0]),
+                (inf_key, &[f32::INFINITY, 1.0]),
+                (good_key, &[0.5, -0.5]),
+            ])
+            .await;
+        assert_eq!(checkpoint.saved_count(), 1);
+
+        // Manually inject a corrupt NaN row and an empty row; lookup must invalidate them.
+        {
+            let conn = checkpoint.connection().unwrap();
+            let nan_bytes: Vec<u8> = [f32::NAN, 1.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            conn.execute(
+                "INSERT INTO vectors (key, vector) VALUES (?1, ?2)",
+                params![nan_key.as_slice(), nan_bytes],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vectors (key, vector) VALUES (?1, ?2)",
+                params![empty_key.as_slice(), Vec::<u8>::new()],
+            )
+            .unwrap();
+        }
+        let hits = checkpoint.lookup(&[empty_key, nan_key, good_key]);
+        assert!(hits[0].is_none());
+        assert!(hits[1].is_none());
+        assert_eq!(hits[2].as_deref(), Some(&[0.5, -0.5][..]));
+        assert_eq!(checkpoint.saved_count(), 1);
     }
 
     #[tokio::test]

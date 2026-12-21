@@ -4,9 +4,9 @@ use crate::local_models::{LocalEmbeddingModelConfig, LocalEmbeddingPooling};
 use anyhow::{Context, Result};
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -170,7 +170,7 @@ struct PersistedAdaptiveBatchScaler {
 struct PersistedAdaptiveBatchScalerState {
     scaler: AdaptiveBatchScaler,
     persistence: Option<AdaptiveBatchScalerPersistenceTarget>,
-    dirty: bool,
+    dirty_buckets: BTreeSet<usize>,
 }
 
 impl PersistedAdaptiveBatchScaler {
@@ -208,7 +208,7 @@ impl PersistedAdaptiveBatchScaler {
             inner: Mutex::new(PersistedAdaptiveBatchScalerState {
                 scaler,
                 persistence,
-                dirty: false,
+                dirty_buckets: BTreeSet::new(),
             }),
         }
     }
@@ -216,40 +216,56 @@ impl PersistedAdaptiveBatchScaler {
     fn recommend_batch_len(&self, requested: usize, seq_len: usize) -> usize {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .scaler
             .recommend_batch_len(requested, seq_len)
     }
 
     fn note_success(&self, seq_len: usize, batch_len: usize) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = inner.scaler.bucket_for(seq_len);
         inner.scaler.note_success(seq_len, batch_len);
-        inner.dirty = true;
+        inner.dirty_buckets.insert(bucket);
     }
 
     fn note_failure(&self, seq_len: usize, batch_len: usize) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = inner.scaler.bucket_for(seq_len);
         inner.scaler.note_failure(seq_len, batch_len);
-        inner.dirty = true;
+        inner.dirty_buckets.insert(bucket);
     }
 
     fn flush(&self) -> Result<()> {
-        let (persistence, scaler, dirty) = {
-            let inner = self.inner.lock().unwrap();
-            (
-                inner.persistence.clone(),
-                inner.scaler.clone(),
-                inner.dirty && !inner.scaler.buckets.is_empty(),
-            )
+        let (persistence, updated_buckets) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.dirty_buckets.is_empty() {
+                return Ok(());
+            }
+            let buckets: BTreeMap<usize, BatchBucketWindow> = inner
+                .dirty_buckets
+                .iter()
+                .filter_map(|bucket| {
+                    inner
+                        .scaler
+                        .buckets
+                        .get(bucket)
+                        .map(|w| (*bucket, w.clone()))
+                })
+                .collect();
+            (inner.persistence.clone(), buckets)
         };
-        if !dirty {
+        if updated_buckets.is_empty() {
             return Ok(());
         }
         let Some(persistence) = persistence else {
             return Ok(());
         };
 
-        save_persisted_batch_scaler(&persistence.path, &persistence.profile, &scaler)
+        save_persisted_batch_scaler_buckets(
+            &persistence.path,
+            &persistence.profile,
+            &updated_buckets,
+        )
     }
 }
 
@@ -274,10 +290,56 @@ impl LocalEmbeddingProvider {
         let mut config = base_config.clone();
         config.adjust_for_gpu(ep);
         let ep = crate::local_models::embedding_execution_provider(ep, &config);
-        let mut batch_scaler = if ep == OnnxExecutionProvider::Cpu {
+        let ort_path = crate::local_models::ensure_ort_library_for_ep(ep)
+            .await
+            .map_err(api_err)?;
+        crate::local_models::ensure_ort_runtime(Some(&ort_path)).map_err(api_err)?;
+        let dep_check_path = ort_path.clone();
+        task::spawn_blocking(move || {
+            crate::local_models::ensure_provider_dependencies(ep, &dep_check_path)
+        })
+        .await
+        .map_err(api_err)?
+        .map_err(api_err)?;
+        let components = load_embedding_components(ep, &config, gpu_mem_limit_mb).await;
+        let (session, tokenizer, model_size_mb, active_ep) = match components {
+            Ok((session, tokenizer, model_size_mb)) => (session, tokenizer, model_size_mb, ep),
+            Err(error) if ep != OnnxExecutionProvider::Cpu => {
+                tracing::warn!(
+                    backend = %ep,
+                    error = %error,
+                    "selected ONNX execution provider failed; retrying embedding session on CPU"
+                );
+                config = base_config;
+                let (session, tokenizer, model_size_mb) =
+                    load_embedding_components(OnnxExecutionProvider::Cpu, &config, 0)
+                        .await
+                        .map_err(|fallback_error| {
+                            api_err(format!(
+                                "{}\nHint: run `vera repair --onnx-jina-{ep}`.\nCPU fallback also failed: {}\nHint: run `vera repair --onnx-jina-cpu`.",
+                                crate::local_models::wrap_ort_error(error),
+                                crate::local_models::wrap_ort_error(fallback_error),
+                            ))
+                        })?;
+                (
+                    session,
+                    tokenizer,
+                    model_size_mb,
+                    OnnxExecutionProvider::Cpu,
+                )
+            }
+            Err(error) => {
+                return Err(api_err(format!(
+                    "{}\nHint: run `vera repair --onnx-jina-{ep}`.",
+                    crate::local_models::wrap_ort_error(error)
+                )));
+            }
+        };
+
+        let batch_scaler = if active_ep == OnnxExecutionProvider::Cpu {
             None
         } else {
-            let persistence = match build_batch_scaler_persistence_target(ep, &config) {
+            let persistence = match build_batch_scaler_persistence_target(active_ep, &config) {
                 Ok(target) => target,
                 Err(error) => {
                     tracing::warn!(
@@ -287,50 +349,13 @@ impl LocalEmbeddingProvider {
                     None
                 }
             };
-            let model_size_mb = config
-                .cached_asset_paths()
-                .ok()
-                .and_then(|p| fs::metadata(&p.onnx_path).ok())
-                .map(|m| effective_model_size_for_adaptive_batching(ep, m.len() / (1024 * 1024)))
-                .unwrap_or(0);
+            let effective_size_mb =
+                effective_model_size_for_adaptive_batching(active_ep, model_size_mb);
             Some(Arc::new(PersistedAdaptiveBatchScaler::load_or_new(
                 config.max_length,
-                model_size_mb,
+                effective_size_mb,
                 persistence,
             )))
-        };
-        let ort_path = crate::local_models::ensure_ort_library_for_ep(ep)
-            .await
-            .map_err(api_err)?;
-        crate::local_models::ensure_ort_runtime(Some(&ort_path)).map_err(api_err)?;
-        crate::local_models::ensure_provider_dependencies(ep, &ort_path).map_err(api_err)?;
-        let components = load_embedding_components(ep, &config, gpu_mem_limit_mb).await;
-        let (session, tokenizer) = match components {
-            Ok(components) => components,
-            Err(error) if ep != OnnxExecutionProvider::Cpu => {
-                tracing::warn!(
-                    backend = %ep,
-                    error = %error,
-                    "selected ONNX execution provider failed; retrying embedding session on CPU"
-                );
-                config = base_config;
-                batch_scaler = None;
-                load_embedding_components(OnnxExecutionProvider::Cpu, &config, 0)
-                    .await
-                    .map_err(|fallback_error| {
-                        api_err(format!(
-                            "{}\nHint: run `vera repair --onnx-jina-{ep}`.\nCPU fallback also failed: {}\nHint: run `vera repair --onnx-jina-cpu`.",
-                            crate::local_models::wrap_ort_error(error),
-                            crate::local_models::wrap_ort_error(fallback_error),
-                        ))
-                    })?
-            }
-            Err(error) => {
-                return Err(api_err(format!(
-                    "{}\nHint: run `vera repair --onnx-jina-{ep}`.",
-                    crate::local_models::wrap_ort_error(error)
-                )));
-            }
         };
 
         Ok(Self {
@@ -387,42 +412,55 @@ impl LocalEmbeddingProvider {
             return Ok(Vec::new());
         }
 
-        if self.batch_scaler.is_none() {
+        // Sort ascending by token length so padded sub-batches minimize wasted
+        // attention work and greedy bucket planning uses each sub-batch's real max length.
+        let mut indexed: Vec<(usize, Encoding)> = encodings.into_iter().enumerate().collect();
+        indexed.sort_by_key(|(_, encoding)| encoding.get_ids().len());
+        let sorted_encodings: Vec<Encoding> = indexed.iter().map(|(_, e)| e.clone()).collect();
+
+        let sorted_results = if let Some(scaler) = self.batch_scaler.as_ref() {
+            let mut results = Vec::with_capacity(sorted_encodings.len());
+            let mut start = 0;
+            while start < sorted_encodings.len() {
+                if cancel.is_cancelled() {
+                    return Err(EmbeddingError::Cancelled);
+                }
+                let mut end = start + 1;
+                while end < sorted_encodings.len() {
+                    let candidate_len = end - start + 1;
+                    let candidate_seq_len = sorted_encodings[end].get_ids().len();
+                    if scaler.recommend_batch_len(candidate_len, candidate_seq_len) >= candidate_len
+                    {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let seq_len = sorted_encodings[end - 1].get_ids().len();
+                tracing::debug!(
+                    requested_batch_size = sorted_encodings.len() - start,
+                    planned_batch_size = end - start,
+                    seq_len,
+                    "planning local ONNX embedding sub-batch"
+                );
+                let batch = self
+                    .embed_with_adaptive_batching(&sorted_encodings[start..end])
+                    .map_err(api_err)?;
+                results.extend(batch);
+                start = end;
+            }
+            results
+        } else {
             if cancel.is_cancelled() {
                 return Err(EmbeddingError::Cancelled);
             }
-            return self.do_embed_once(&encodings).map_err(api_err);
-        }
+            self.do_embed_once(&sorted_encodings).map_err(api_err)?
+        };
 
-        let mut results = Vec::with_capacity(encodings.len());
-        let mut start = 0;
-        while start < encodings.len() {
-            if cancel.is_cancelled() {
-                return Err(EmbeddingError::Cancelled);
-            }
-            let remaining = &encodings[start..];
-            let seq_len = batch_max_len(remaining);
-            let planned_batch_len = self
-                .batch_scaler
-                .as_ref()
-                .unwrap()
-                .recommend_batch_len(remaining.len(), seq_len)
-                .min(remaining.len())
-                .max(1);
-            let end = start + planned_batch_len;
-            tracing::debug!(
-                requested_batch_size = remaining.len(),
-                planned_batch_size = planned_batch_len,
-                seq_len,
-                "planning local ONNX embedding sub-batch"
-            );
-            let batch = self
-                .embed_with_adaptive_batching(&encodings[start..end])
-                .map_err(api_err)?;
-            results.extend(batch);
-            start = end;
+        let mut results = vec![Vec::new(); indexed.len()];
+        for ((original_idx, _), vector) in indexed.into_iter().zip(sorted_results) {
+            results[original_idx] = vector;
         }
-
         Ok(results)
     }
 
@@ -450,9 +488,9 @@ impl LocalEmbeddingProvider {
             }
         }
 
-        let input_ids_tensor = ort::value::Tensor::from_array(input_ids)
+        let input_ids_tensor = ort::value::TensorRef::from_array_view(input_ids.view())
             .map_err(|e| anyhow::anyhow!("Tensor error: {}", e))?;
-        let attention_mask_tensor = ort::value::Tensor::from_array(attention_mask.clone())
+        let attention_mask_tensor = ort::value::TensorRef::from_array_view(attention_mask.view())
             .map_err(|e| anyhow::anyhow!("Tensor error: {}", e))?;
 
         let inputs = ort::inputs![
@@ -477,10 +515,27 @@ impl LocalEmbeddingProvider {
         let (shape, data) = output_value
             .try_extract_tensor::<f32>()
             .context("embedding output must be a float32 tensor")?;
-        embeddings_from_tensor(shape, data, &attention_mask, self.config.pooling)
+        let vectors = embeddings_from_tensor(shape, data, &attention_mask, self.config.pooling)?;
+        if let Some(bad_dim) = vectors
+            .iter()
+            .map(Vec::len)
+            .find(|&dim| dim != self.config.embedding_dim)
+        {
+            anyhow::bail!(
+                "local ONNX model returned {bad_dim}-dim vectors, expected configured embedding_dim {}",
+                self.config.embedding_dim
+            );
+        }
+        Ok(vectors)
     }
 
     fn tokenize_texts(&self, texts: &[String]) -> Result<Vec<Encoding>> {
+        if texts.len() > 1 {
+            return self
+                .tokenizer
+                .encode_batch(texts.to_vec(), true)
+                .map_err(|e| anyhow::anyhow!("Tokenizer error: {}", e));
+        }
         let mut encodings = Vec::with_capacity(texts.len());
         for text in texts {
             let encoding = self
@@ -559,12 +614,36 @@ impl LocalEmbeddingProvider {
     }
 }
 
+fn total_model_size_mb(asset_paths: &crate::local_models::LocalEmbeddingAssetPaths) -> u64 {
+    let mut total_bytes = fs::metadata(&asset_paths.onnx_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if let Some(data_path) = asset_paths.onnx_data_path.as_ref() {
+        total_bytes =
+            total_bytes.saturating_add(fs::metadata(data_path).map(|m| m.len()).unwrap_or(0));
+        if let (Some(parent), Some(name)) = (
+            data_path.parent(),
+            data_path.file_name().and_then(|n| n.to_str()),
+        ) {
+            for index in 1.. {
+                let shard = parent.join(format!("{name}_{index}"));
+                match fs::metadata(&shard) {
+                    Ok(meta) => total_bytes = total_bytes.saturating_add(meta.len()),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    total_bytes / (1024 * 1024)
+}
+
 async fn load_embedding_components(
     ep: OnnxExecutionProvider,
     config: &LocalEmbeddingModelConfig,
     gpu_mem_limit_mb: u64,
-) -> Result<(Session, Tokenizer)> {
+) -> Result<(Session, Tokenizer, u64)> {
     let asset_paths = crate::local_models::ensure_local_embedding_assets(config).await?;
+    let model_size_mb = total_model_size_mb(&asset_paths);
     let onnx_path = asset_paths.onnx_path;
     let tokenizer_path = asset_paths.tokenizer_path;
     let tokenizer_max_length = config.max_length;
@@ -575,7 +654,7 @@ async fn load_embedding_components(
     let session =
         task::spawn_blocking(move || build_session(ep, onnx_path, gpu_mem_limit_mb)).await??;
 
-    Ok((session, tokenizer))
+    Ok((session, tokenizer, model_size_mb))
 }
 
 fn build_batch_scaler_persistence_target(
@@ -653,14 +732,22 @@ fn load_persisted_batch_scaler(
     }))
 }
 
+#[cfg(test)]
 fn save_persisted_batch_scaler(
     path: &Path,
     profile: &AdaptiveBatchScalerProfile,
     scaler: &AdaptiveBatchScaler,
 ) -> Result<()> {
-    // Serialize read-modify-write operations with a lockfile, then publish the
-    // merged registry with a temp-file rename so concurrent processes cannot
-    // clobber profiles or leave a partially written JSON document.
+    save_persisted_batch_scaler_buckets(path, profile, &scaler.buckets)
+}
+
+fn save_persisted_batch_scaler_buckets(
+    path: &Path,
+    profile: &AdaptiveBatchScalerProfile,
+    updated_buckets: &BTreeMap<usize, BatchBucketWindow>,
+) -> Result<()> {
+    // Serialize read-modify-write operations with an OS file lock (released
+    // automatically by the kernel on crash/SIGKILL), then publish atomically.
     let lock_path = path.with_extension("json.lock");
     let _lock = acquire_batch_scaler_lock(&lock_path)?;
     let mut registry = if path.exists() {
@@ -682,6 +769,20 @@ fn save_persisted_batch_scaler(
         PersistedAdaptiveBatchScalerRegistry::default()
     };
     registry.version = ADAPTIVE_BATCH_SCALER_STATE_VERSION;
+    let mut merged_buckets = registry
+        .profiles
+        .get(&profile.key)
+        .filter(|existing| {
+            existing.backend == profile.backend
+                && existing.device_fingerprint == profile.device_fingerprint
+                && existing.model_identity == profile.model_identity
+                && existing.max_length == profile.max_length
+        })
+        .map(|existing| existing.buckets.clone())
+        .unwrap_or_default();
+    for (bucket, window) in updated_buckets {
+        merged_buckets.insert(*bucket, window.clone());
+    }
     registry.profiles.insert(
         profile.key.clone(),
         PersistedAdaptiveBatchScalerRecord {
@@ -690,7 +791,7 @@ fn save_persisted_batch_scaler(
             model_identity: profile.model_identity.clone(),
             max_length: profile.max_length,
             updated_at_secs: now_unix_secs(),
-            buckets: scaler.buckets.clone(),
+            buckets: merged_buckets,
         },
     );
 
@@ -724,6 +825,11 @@ fn save_persisted_batch_scaler(
             temp_path.display()
         )
     })?;
+    drop(file);
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
     fs::rename(&temp_path, path).with_context(|| {
         format!(
             "failed to replace adaptive batch scaler state {}",
@@ -732,53 +838,43 @@ fn save_persisted_batch_scaler(
     })
 }
 
-struct BatchScalerLock {
-    path: PathBuf,
-}
-
-impl Drop for BatchScalerLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn acquire_batch_scaler_lock(path: &Path) -> Result<BatchScalerLock> {
+fn acquire_batch_scaler_lock(path: &Path) -> Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create lock directory {}", parent.display()))?;
     }
-    for _ in 0..100 {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(mut file) => {
-                if let Err(error) = writeln!(file, "{}", std::process::id()) {
-                    let _ = fs::remove_file(path);
-                    return Err(error).context("failed to write adaptive batch scaler lock");
-                }
-                return Ok(BatchScalerLock {
-                    path: path.to_path_buf(),
-                });
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to create adaptive batch scaler lock {}",
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to open adaptive batch scaler lock {}",
+                path.display()
+            )
+        })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "timed out acquiring adaptive batch scaler lock {}",
                         path.display()
-                    )
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| {
+                    format!("failed to lock adaptive batch scaler {}", path.display())
                 });
             }
         }
     }
-    anyhow::bail!(
-        "timed out acquiring adaptive batch scaler lock {}",
-        path.display()
-    )
 }
 
 fn now_unix_secs() -> u64 {
@@ -853,7 +949,7 @@ fn embeddings_from_tensor(
         for i in 0..batch_size {
             let start = i * dim;
             let mut emb = data[start..start + dim].to_vec();
-            normalize_embedding(&mut emb);
+            normalize_embedding(&mut emb)?;
             result.push(emb);
         }
     } else if ndim == 3 {
@@ -869,18 +965,21 @@ fn embeddings_from_tensor(
             "embedding output has fewer token positions than the attention mask"
         );
         for i in 0..batch_size {
-            let emb = match pooling {
+            let mut emb = match pooling {
                 LocalEmbeddingPooling::Cls => {
                     data[i * seq_len * dim..(i * seq_len + 1) * dim].to_vec()
                 }
                 LocalEmbeddingPooling::Mean => {
-                    let mut emb = vec![0.0; dim];
-                    let mut valid_tokens = 0.0;
+                    let mut emb = vec![0.0_f32; dim];
+                    let mut valid_tokens = 0.0_f32;
+                    let row_base = i * seq_len * dim;
                     for j in 0..max_len {
                         if attention_mask[[i, j]] == 1 {
                             valid_tokens += 1.0;
-                            for d in 0..dim {
-                                emb[d] += data[i * seq_len * dim + j * dim + d];
+                            let token_offset = row_base + j * dim;
+                            let token_slice = &data[token_offset..token_offset + dim];
+                            for (acc, &val) in emb.iter_mut().zip(token_slice) {
+                                *acc += val;
                             }
                         }
                     }
@@ -897,8 +996,7 @@ fn embeddings_from_tensor(
                     data[start..start + dim].to_vec()
                 }
             };
-            let mut emb = emb;
-            normalize_embedding(&mut emb);
+            normalize_embedding(&mut emb)?;
             result.push(emb);
         }
     } else {
@@ -919,17 +1017,30 @@ fn last_unpadded_index(attention_mask: &ndarray::Array2<i64>, row: usize, len: u
         .unwrap_or(0)
 }
 
-fn normalize_embedding(embedding: &mut [f32]) {
-    let norm: f32 = embedding
+fn normalize_embedding(embedding: &mut [f32]) -> Result<()> {
+    anyhow::ensure!(
+        embedding.iter().all(|value| value.is_finite()),
+        "local ONNX embedding contained non-finite values"
+    );
+    let norm = embedding
         .iter()
-        .map(|value| value * value)
-        .sum::<f32>()
+        .map(|&value| {
+            let v = f64::from(value);
+            v * v
+        })
+        .sum::<f64>()
         .sqrt();
     if norm > 1e-6 {
-        for value in embedding {
-            *value /= norm;
+        for value in embedding.iter_mut() {
+            let scaled = (f64::from(*value) / norm) as f32;
+            anyhow::ensure!(
+                scaled.is_finite(),
+                "normalized local ONNX embedding contained non-finite values"
+            );
+            *value = scaled;
         }
     }
+    Ok(())
 }
 
 fn build_session(
@@ -940,10 +1051,8 @@ fn build_session(
     let available = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    // CPU EP benefits from all cores; GPU EPs do compute on device,
-    // so limit CPU threads to avoid contention.
     let threads = if ep == OnnxExecutionProvider::Cpu {
-        available
+        available.clamp(1, 8)
     } else {
         available.min(4)
     };
@@ -955,6 +1064,8 @@ fn build_session(
     );
     let builder = Session::builder(crate::local_models::ort::ort_environment()?)?
         .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(ort::Error::<()>::from)?
+        .with_inter_threads(1)
         .map_err(ort::Error::<()>::from)?
         .with_intra_threads(threads)
         .map_err(ort::Error::<()>::from)?;
@@ -1069,35 +1180,26 @@ fn register_execution_provider(
                 tracing::info!("setting CUDA memory limit: {gpu_mem_limit_mb}MB");
                 cuda_ep = cuda_ep.with_memory_limit(limit_bytes);
             }
-            let result = builder.with_execution_providers([cuda_ep.build()]);
-            if result.is_ok() {
-                tracing::info!(
-                    "CUDA execution provider registered (will fall back to CPU if unavailable)"
-                );
-            }
-            result
+            builder.with_execution_providers([cuda_ep.build().error_on_failure()])
         }
         OnnxExecutionProvider::Rocm => {
             tracing::info!("registering ROCm execution provider");
-            builder.with_execution_providers([ort::ep::ROCm::default().build()])
+            builder.with_execution_providers([ort::ep::ROCm::default().build().error_on_failure()])
         }
         OnnxExecutionProvider::DirectMl => {
             tracing::info!("registering DirectML execution provider");
-            builder.with_execution_providers([ort::ep::DirectML::default().build()])
+            builder
+                .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])
         }
         OnnxExecutionProvider::CoreMl => {
             tracing::info!("registering CoreML execution provider");
-            let result = builder.with_execution_providers([ort::ep::CoreML::default().build()]);
-            if result.is_ok() {
-                tracing::info!(
-                    "CoreML execution provider registered (will fall back to CPU if unavailable)"
-                );
-            }
-            result
+            builder
+                .with_execution_providers([ort::ep::CoreML::default().build().error_on_failure()])
         }
         OnnxExecutionProvider::OpenVino => {
             tracing::info!("registering OpenVINO execution provider");
-            builder.with_execution_providers([ort::ep::OpenVINO::default().build()])
+            builder
+                .with_execution_providers([ort::ep::OpenVINO::default().build().error_on_failure()])
         }
     }
     .map_err(ort::Error::from)
@@ -1420,5 +1522,53 @@ mod tests {
 
         let non_oom = anyhow::anyhow!("invalid graph input");
         assert!(!is_retryable_onnx_allocation_error(&non_oom));
+    }
+
+    #[test]
+    fn normalize_embedding_uses_f64_norm_and_rejects_non_finite_values() {
+        // Large values whose squares overflow f32::MAX (~3.4e38) must normalize cleanly in f64.
+        let mut large = vec![3.0e20_f32, 4.0e20_f32];
+        normalize_embedding(&mut large).unwrap();
+        assert!((large[0] - 0.6).abs() < 1e-6);
+        assert!((large[1] - 0.8).abs() < 1e-6);
+
+        assert!(normalize_embedding(&mut [f32::NAN, 1.0]).is_err());
+        assert!(normalize_embedding(&mut [f32::INFINITY, 1.0]).is_err());
+    }
+
+    #[test]
+    fn persisted_scaler_does_not_decay_untouched_buckets_across_sessions() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("adaptive-batch-scaler.json");
+        let profile = AdaptiveBatchScalerProfile {
+            key: "cuda|device=rtx-4080|model=jina|max_length=512".to_string(),
+            backend: OnnxExecutionProvider::Cuda,
+            device_fingerprint: "rtx-4080".to_string(),
+            model_identity: "jina".to_string(),
+            max_length: 512,
+        };
+        let target = AdaptiveBatchScalerPersistenceTarget {
+            path: path.clone(),
+            profile: profile.clone(),
+        };
+
+        // Session 1 learns bucket 512 = 16.
+        {
+            let scaler = PersistedAdaptiveBatchScaler::load_or_new(512, 0, Some(target.clone()));
+            scaler.note_success(512, 16);
+            scaler.flush().unwrap();
+        }
+        // Session 2 only touches bucket 64; bucket 512 on disk must stay 16 (not decay to 14).
+        {
+            let scaler = PersistedAdaptiveBatchScaler::load_or_new(512, 0, Some(target));
+            scaler.note_success(64, 16);
+            scaler.flush().unwrap();
+        }
+        let registry: PersistedAdaptiveBatchScalerRegistry =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            registry.profiles[&profile.key].buckets[&512].max_safe_batch,
+            Some(16)
+        );
     }
 }

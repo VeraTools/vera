@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 
 use super::EmbeddingStats;
 use crate::chunk_text;
-use crate::http_errors::{describe_transport_error, sanitize_error_body};
+use crate::http_errors::{describe_transport_error, sanitize_error_body_with_secrets};
 use crate::indexing::checkpoint::EmbeddingCheckpoint;
 use crate::local_models::CODERANK_QUERY_PREFIX;
 use crate::types::Chunk;
@@ -239,13 +239,7 @@ impl EmbeddingProviderConfig {
             .or_else(|| default_query_prefix_for_known_model(&model_id));
         let query_prefix = match query_prefix {
             Some(prefix) => Some(prefix),
-            None => {
-                let model_id_for_fetch = model_id.clone();
-                tokio::task::spawn_blocking(move || fetch_query_prefix_from_hf(&model_id_for_fetch))
-                    .await
-                    .ok()
-                    .flatten()
-            }
+            None => fetch_query_prefix_from_hf_async(&model_id).await,
         };
         let document_prefix = std::env::var("EMBEDDING_DOCUMENT_PREFIX")
             .ok()
@@ -339,43 +333,26 @@ fn default_document_prefix_for_model(model_id: &str) -> Option<String> {
     }
 }
 
-/// Try to fetch the default query prompt from a model's HuggingFace `tokenizer_config.json`.
-///
-/// Many HuggingFace models store a default retrieval prompt under
-/// `prompts.retrieval` or `default_prompt` in their tokenizer config.
-/// This is a best-effort fallback; returns `None` on any failure.
-fn fetch_query_prefix_from_hf(model_id: &str) -> Option<String> {
-    // Only attempt if model_id looks like a HuggingFace repo (contains '/').
-    if !model_id.contains('/') {
-        return None;
-    }
-    let cache = QUERY_PREFIX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    cached_lookup_or_fetch(cache, model_id, || {
-        fetch_query_prefix_from_hf_uncached(model_id)
-    })
+/// Validate that `model_id` is a strict `owner/repo` HuggingFace identifier
+/// containing only safe path-segment characters (no `..`, query strings, or whitespace).
+fn is_valid_hf_repo_id(model_id: &str) -> bool {
+    let mut parts = model_id.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(repo)
 }
 
-fn fetch_query_prefix_from_hf_uncached(model_id: &str) -> Option<String> {
-    let url = format!(
-        "https://huggingface.co/{}/resolve/main/tokenizer_config.json",
-        model_id
-    );
-    debug!(model_id, url = %url, "fetching query prefix from HuggingFace");
-
-    crate::init_tls();
-    let body = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok()?
-        .get(&url)
-        .send()
-        .ok()?
-        .text()
-        .ok()?;
-
-    let config: serde_json::Value = serde_json::from_str(&body).ok()?;
-
-    // Check common locations for a retrieval/query prompt.
+fn parse_hf_query_prefix(model_id: &str, body: &str) -> Option<String> {
+    let config: serde_json::Value = serde_json::from_str(body).ok()?;
     let prompt = config
         .get("prompts")
         .and_then(|p| p.get("retrieval").or_else(|| p.get("query")))
@@ -388,26 +365,119 @@ fn fetch_query_prefix_from_hf_uncached(model_id: &str) -> Option<String> {
     })
 }
 
-type QueryPrefixCacheEntry = Arc<OnceLock<Option<String>>>;
-type QueryPrefixCache = Mutex<HashMap<String, QueryPrefixCacheEntry>>;
+/// Try to fetch the default query prompt from a model's HuggingFace `tokenizer_config.json`.
+///
+/// Many HuggingFace models store a default retrieval prompt under
+/// `prompts.retrieval` or `default_prompt` in their tokenizer config.
+/// All non-5xx, non-429 responses are cached so transient network
+/// timeouts, 429s, or 5xx errors do not poison a long-lived process.
+fn fetch_query_prefix_from_hf(model_id: &str) -> Option<String> {
+    if !is_valid_hf_repo_id(model_id) {
+        return None;
+    }
+    let cache = QUERY_PREFIX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(model_id)
+        .cloned()
+    {
+        return cached;
+    }
+
+    let url = format!("https://huggingface.co/{model_id}/resolve/main/tokenizer_config.json");
+    debug!(model_id, url = %url, "fetching query prefix from HuggingFace");
+
+    crate::init_tls();
+    let response = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?
+        .get(&url)
+        .send()
+        .ok()?;
+    let status = response.status();
+    if status.is_server_error() || status.as_u16() == 429 {
+        return None;
+    }
+    let result = if status.is_success() {
+        let body = response.text().ok()?;
+        parse_hf_query_prefix(model_id, &body)
+    } else {
+        None
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(model_id.to_string(), result.clone());
+    result
+}
+
+async fn fetch_query_prefix_from_hf_async(model_id: &str) -> Option<String> {
+    if !is_valid_hf_repo_id(model_id) {
+        return None;
+    }
+    let cache = QUERY_PREFIX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(model_id)
+        .cloned()
+    {
+        return cached;
+    }
+
+    static HF_PREFIX_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = HF_PREFIX_CLIENT.get_or_init(|| {
+        crate::init_tls();
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("failed to construct HuggingFace prefix HTTP client")
+    });
+    let url = format!("https://huggingface.co/{model_id}/resolve/main/tokenizer_config.json");
+    debug!(model_id, url = %url, "fetching query prefix from HuggingFace");
+    let response = client.get(&url).send().await.ok()?;
+    let status = response.status();
+    if status.is_server_error() || status.as_u16() == 429 {
+        return None;
+    }
+    let result = if status.is_success() {
+        let body = response.text().await.ok()?;
+        parse_hf_query_prefix(model_id, &body)
+    } else {
+        None
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(model_id.to_string(), result.clone());
+    result
+}
+
+type QueryPrefixCache = Mutex<HashMap<String, Option<String>>>;
 
 static QUERY_PREFIX_CACHE: OnceLock<QueryPrefixCache> = OnceLock::new();
 
+#[cfg(test)]
 fn cached_lookup_or_fetch<F>(cache: &QueryPrefixCache, model_id: &str, fetch: F) -> Option<String>
 where
     F: FnOnce() -> Option<String>,
 {
-    let entry = {
-        let mut entries = cache.lock().unwrap();
-        entries
-            .entry(model_id.to_string())
-            .or_insert_with(|| Arc::new(OnceLock::new()))
-            .clone()
-    };
-
-    // Each model gets its own single-flight cell. The map lock is released
-    // before the request starts, so a slow lookup cannot block other models.
-    entry.get_or_init(fetch).clone()
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(model_id)
+        .cloned()
+    {
+        return cached;
+    }
+    let result = fetch();
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(model_id.to_string(), result.clone());
+    result
 }
 
 // ── OpenAI-compatible provider ───────────────────────────────────────
@@ -514,6 +584,7 @@ fn parse_retry_after_body(body: &str) -> Option<Duration> {
 /// including Nebius, Together, Fireworks, vLLM, etc.
 pub struct OpenAiProvider {
     client: reqwest::Client,
+    auth_header: reqwest::header::HeaderValue,
     config: EmbeddingProviderConfig,
     retry_policy: RetryPolicy,
     stats: Arc<EmbeddingStats>,
@@ -522,6 +593,11 @@ pub struct OpenAiProvider {
 impl OpenAiProvider {
     /// Create a new provider from configuration.
     pub fn new(config: EmbeddingProviderConfig) -> Result<Self> {
+        let mut auth_header =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.api_key))
+                .context("invalid characters in embedding API key header")?;
+        auth_header.set_sensitive(true);
+
         crate::init_tls();
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
@@ -530,6 +606,7 @@ impl OpenAiProvider {
 
         Ok(Self {
             client,
+            auth_header,
             config,
             retry_policy: RetryPolicy::default(),
             stats: Arc::new(EmbeddingStats::default()),
@@ -629,7 +706,7 @@ impl OpenAiProvider {
         let response = self
             .client
             .post(url)
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header.clone())
             .header("Content-Type", "application/json")
             .json(body)
             .send()
@@ -657,6 +734,7 @@ impl OpenAiProvider {
             })?;
 
         let status = response.status().as_u16();
+        let secrets = [self.config.api_key.as_str()];
         let retry_after = if matches!(status, 429 | 503) {
             response
                 .headers()
@@ -672,7 +750,7 @@ impl OpenAiProvider {
                 read_error_response_text(response, "failed to read authentication error response")
                     .await?;
             return Err(EmbeddingError::AuthError {
-                message: sanitize_error_body(&text),
+                message: sanitize_error_body_with_secrets(&text, &secrets),
             });
         }
 
@@ -680,7 +758,7 @@ impl OpenAiProvider {
             let text =
                 read_error_response_text(response, "failed to read rate limit response").await?;
             return Err(EmbeddingError::RateLimitError {
-                message: sanitize_error_body(&text),
+                message: sanitize_error_body_with_secrets(&text, &secrets),
                 retry_after: retry_after.or_else(|| parse_retry_after_body(&text)),
             });
         }
@@ -693,13 +771,13 @@ impl OpenAiProvider {
             // overload conditions. Treat these as rate limits so they get retried.
             if status == 400 && text.contains("Unable to process") {
                 return Err(EmbeddingError::RateLimitError {
-                    message: sanitize_error_body(&text),
+                    message: sanitize_error_body_with_secrets(&text, &secrets),
                     retry_after: None,
                 });
             }
             return Err(EmbeddingError::ApiError {
                 status,
-                message: sanitize_error_body(&text),
+                message: sanitize_error_body_with_secrets(&text, &secrets),
             });
         }
 
@@ -765,19 +843,14 @@ impl EmbeddingProvider for OpenAiProvider {
     }
 
     fn prepare_document_text(&self, document: &str) -> String {
-        match &self.config.document_prefix {
+        match self.effective_document_prefix() {
             Some(prefix) => format!("{prefix}{document}"),
             None => document.to_string(),
         }
     }
 
     fn document_prefix_identity(&self) -> String {
-        self.config
-            .document_prefix
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_string()
+        self.effective_document_prefix().unwrap_or("").to_string()
     }
 
     fn max_batch_size(&self) -> Option<usize> {
@@ -785,35 +858,42 @@ impl EmbeddingProvider for OpenAiProvider {
     }
 }
 
+impl OpenAiProvider {
+    fn effective_document_prefix(&self) -> Option<&str> {
+        self.config
+            .document_prefix
+            .as_deref()
+            .filter(|prefix| !prefix.trim().is_empty())
+    }
+}
+
 // ── Cached embedding provider ────────────────────────────────────────
 
-/// An in-memory LRU-style cache wrapper around any `EmbeddingProvider`.
+/// An in-memory LRU cache wrapper around any `EmbeddingProvider`.
 ///
 /// Caches `query_text → embedding_vector` so that repeated identical queries
 /// (common during interactive search sessions) skip the API call entirely.
-/// The first query pays full API cost; subsequent identical queries resolve
-/// in microseconds from cache.
-///
-/// The cache uses a bounded `HashMap` with capacity-based eviction: when the
-/// cache exceeds `max_entries`, the oldest entry (by insertion time) is removed.
+/// Concurrent cold misses for the same key coalesce behind a single provider call.
 pub struct CachedEmbeddingProvider<P> {
     inner: P,
     cache: Mutex<LruCache>,
+    in_flight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Namespace prefix for cache keys (typically the model id or provider URL).
     /// Prevents cross-model cache poisoning when the same query text is embedded
     /// by different models producing incompatible vectors.
     namespace: String,
 }
 
-/// Simple bounded cache with insertion-order eviction.
+/// Simple bounded cache with least-recently-used eviction.
 struct LruCache {
     entries: HashMap<String, CacheEntry>,
     max_entries: usize,
+    access_tick: u64,
 }
 
 struct CacheEntry {
     vector: Vec<f32>,
-    inserted_at: Instant,
+    last_used: u64,
 }
 
 impl LruCache {
@@ -821,30 +901,41 @@ impl LruCache {
         Self {
             entries: HashMap::with_capacity(max_entries),
             max_entries: max_entries.max(1),
+            access_tick: 0,
         }
     }
 
-    fn get(&self, key: &str) -> Option<&Vec<f32>> {
-        self.entries.get(key).map(|e| &e.vector)
+    fn next_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
+    }
+
+    fn get(&mut self, key: &str) -> Option<Vec<f32>> {
+        let tick = self.next_tick();
+        self.entries.get_mut(key).map(|entry| {
+            entry.last_used = tick;
+            entry.vector.clone()
+        })
     }
 
     fn insert(&mut self, key: String, vector: Vec<f32>) {
-        // Evict oldest entry if at capacity and this is a new key.
+        // Evict least-recently-used entry if at capacity and this is a new key.
         if self.entries.len() >= self.max_entries
             && !self.entries.contains_key(&key)
             && let Some(oldest_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| e.inserted_at)
+                .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| k.clone())
         {
             self.entries.remove(&oldest_key);
         }
+        let tick = self.next_tick();
         self.entries.insert(
             key,
             CacheEntry {
                 vector,
-                inserted_at: Instant::now(),
+                last_used: tick,
             },
         );
     }
@@ -852,6 +943,22 @@ impl LruCache {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+struct InFlightGuard<'a> {
+    map: &'a Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    key: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.notify.notify_waiters();
     }
 }
 
@@ -869,6 +976,7 @@ impl<P: EmbeddingProvider> CachedEmbeddingProvider<P> {
         Self {
             inner,
             cache: Mutex::new(LruCache::new(max_entries)),
+            in_flight: Mutex::new(HashMap::new()),
             namespace: String::new(),
         }
     }
@@ -878,6 +986,7 @@ impl<P: EmbeddingProvider> CachedEmbeddingProvider<P> {
         Self {
             inner,
             cache: Mutex::new(LruCache::new(max_entries)),
+            in_flight: Mutex::new(HashMap::new()),
             namespace: namespace.into(),
         }
     }
@@ -885,7 +994,7 @@ impl<P: EmbeddingProvider> CachedEmbeddingProvider<P> {
     /// Return the number of currently cached entries.
     #[cfg(test)]
     pub fn cache_size(&self) -> usize {
-        self.cache.lock().unwrap().len()
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Build a cache key that includes the namespace (model identity) so that
@@ -896,6 +1005,81 @@ impl<P: EmbeddingProvider> CachedEmbeddingProvider<P> {
             query.to_string()
         } else {
             format!("{}\0{}", self.namespace, query)
+        }
+    }
+
+    async fn embed_single_coalesced(
+        &self,
+        texts: &[String],
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        let key = self.make_cache_key(&texts[0]);
+        loop {
+            if let Some(cached) = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                debug!("embedding cache hit for query");
+                return Ok(vec![cached]);
+            }
+
+            let wait_or_lead = {
+                let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&key) {
+                    // Register waiter while still holding the in_flight lock so a
+                    // racing leader's `notify_waiters()` cannot be missed.
+                    Err(Arc::clone(existing).notified_owned())
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    map.insert(key.clone(), Arc::clone(&notify));
+                    Ok(InFlightGuard {
+                        map: &self.in_flight,
+                        key: key.clone(),
+                        notify,
+                    })
+                }
+            };
+
+            match wait_or_lead {
+                Err(notified) => {
+                    if let Some(token) = cancel {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => return Err(EmbeddingError::Cancelled),
+                            _ = notified => {}
+                        }
+                    } else {
+                        notified.await;
+                    }
+                    continue;
+                }
+                Ok(_guard) => {
+                    // Re-check cache after winning leadership to close the narrow window.
+                    if let Some(cached) = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                    {
+                        debug!("embedding cache hit for query");
+                        return Ok(vec![cached]);
+                    }
+                    let vectors = match cancel {
+                        Some(token) => self.inner.embed_batch_cancellable(texts, token).await?,
+                        None => self.inner.embed_batch(texts).await?,
+                    };
+                    if vectors.len() == 1 {
+                        self.cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key, vectors[0].clone());
+                        debug!("embedding cached for query");
+                    }
+                    return Ok(vectors);
+                }
+            }
         }
     }
 }
@@ -909,32 +1093,18 @@ impl<P: EmbeddingProvider> EmbeddingProvider for CachedEmbeddingProvider<P> {
         self.inner.requeue_delay(attempt, error)
     }
 
+    fn checkpoints_embeddings(&self) -> bool {
+        self.inner.checkpoints_embeddings()
+    }
+
     async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-
-        // For single-text batches (query embedding), check cache first.
         if texts.len() == 1 {
-            let key = self.make_cache_key(&texts[0]);
-            if let Some(cached) = self.cache.lock().unwrap().get(&key) {
-                debug!("embedding cache hit for query");
-                return Ok(vec![cached.clone()]);
-            }
+            return self.embed_single_coalesced(texts, None).await;
         }
-
-        // Cache miss — delegate to inner provider.
-        let vectors = self.inner.embed_batch(texts).await?;
-
-        // Cache single-text results (query embeddings).
-        if texts.len() == 1 && vectors.len() == 1 {
-            let key = self.make_cache_key(&texts[0]);
-            let vector = vectors[0].clone();
-            self.cache.lock().unwrap().insert(key, vector);
-            debug!("embedding cached for query");
-        }
-
-        Ok(vectors)
+        self.inner.embed_batch(texts).await
     }
 
     async fn embed_batch_cancellable(
@@ -945,29 +1115,10 @@ impl<P: EmbeddingProvider> EmbeddingProvider for CachedEmbeddingProvider<P> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-
-        // Query cache hits do not perform provider work, so they can return
-        // immediately even when cancellation has already fired.
         if texts.len() == 1 {
-            let key = self.make_cache_key(&texts[0]);
-            if let Some(cached) = self.cache.lock().unwrap().get(&key) {
-                debug!("embedding cache hit for query");
-                return Ok(vec![cached.clone()]);
-            }
+            return self.embed_single_coalesced(texts, Some(cancel)).await;
         }
-
-        // Preserve cancellation on cache misses so wrapped local providers
-        // can stop between their own inference sub-batches.
-        let vectors = self.inner.embed_batch_cancellable(texts, cancel).await?;
-
-        if texts.len() == 1 && vectors.len() == 1 {
-            let key = self.make_cache_key(&texts[0]);
-            let vector = vectors[0].clone();
-            self.cache.lock().unwrap().insert(key, vector);
-            debug!("embedding cached for query");
-        }
-
-        Ok(vectors)
+        self.inner.embed_batch_cancellable(texts, cancel).await
     }
 
     fn expected_dim(&self) -> Option<usize> {
@@ -1070,9 +1221,11 @@ struct EmbeddingBatchItem {
     original_index: usize,
     chunk_id: String,
     text: String,
+    truncation_attempts: u32,
 }
 
 const MAX_REQUEUES: u32 = 2;
+const MAX_TRUNCATION_ATTEMPTS: u32 = 16;
 
 struct PendingBatch {
     index: usize,
@@ -1214,30 +1367,27 @@ fn shrink_text_for_context_limit(
     input_tokens: Option<usize>,
 ) -> String {
     let current_chars = text.chars().count();
-    if current_chars <= 1 {
+    let marker_chars = TRUNCATED_EMBEDDING_MARKER.chars().count();
+    let max_body_chars = current_chars.saturating_sub(marker_chars.saturating_add(1));
+    if max_body_chars == 0 {
         return text.to_string();
     }
 
-    let marker_chars = TRUNCATED_EMBEDDING_MARKER.chars().count();
-
-    let target_chars = if let Some(actual_tokens) = input_tokens.filter(|&t| t > 0) {
-        // We know exactly how many tokens the current text produced.
-        // Compute the real chars-per-token ratio and truncate precisely,
-        // targeting 85% of the context limit as a safety margin.
+    let safe_limit = (max_tokens as f64 * 0.85) as usize;
+    let raw_target = if let Some(actual_tokens) = input_tokens.filter(|&t| t > safe_limit && t > 0)
+    {
+        // We know the current text exceeded the safe token target; scale down proportionally.
         let ratio = current_chars as f64 / actual_tokens as f64;
-        let safe_limit = (max_tokens as f64 * 0.85) as usize;
         (safe_limit as f64 * ratio) as usize
     } else {
-        // No actual token count available. Use 75% of current length as
-        // a conservative fallback (always makes progress).
+        // No reliable token count or reported tokens <= safe_limit: fall back to 75% shrink
+        // so truncation always makes strict forward progress.
         current_chars.saturating_mul(3) / 4
-    }
-    .max(1)
-    .saturating_sub(marker_chars);
-
-    if target_chars >= current_chars {
-        return text.to_string();
-    }
+    };
+    let target_chars = raw_target
+        .saturating_sub(marker_chars)
+        .max(1)
+        .min(max_body_chars);
 
     let truncated = truncate_to_char_boundary(text, target_chars).trim_end();
     if truncated.is_empty() {
@@ -1246,6 +1396,9 @@ fn shrink_text_for_context_limit(
 
     let mut shrunk = truncated.to_string();
     shrunk.push_str(TRUNCATED_EMBEDDING_MARKER);
+    if shrunk.chars().count() >= current_chars {
+        return text.to_string();
+    }
     shrunk
 }
 
@@ -1282,6 +1435,7 @@ pub async fn embed_texts_resilient<P: EmbeddingProvider>(
             original_index,
             chunk_id: String::new(),
             text: text.clone(),
+            truncation_attempts: 0,
         })
         .collect();
     let mut completed = Vec::with_capacity(texts.len());
@@ -1334,10 +1488,14 @@ async fn embed_batch_resilient<P: EmbeddingProvider>(
             }
         };
 
-        if batch.len() > 1 && (is_token_quota_error(&error) || is_context_size_error(&error)) {
+        if batch.len() > 1
+            && (is_token_quota_error(&error)
+                || is_context_size_error(&error)
+                || matches!(error, EmbeddingError::ApiError { status: 413, .. }))
+        {
             debug!(
                 batch_size = batch.len(),
-                "embedding batch exceeded the provider's context or token quota, retrying in smaller batches"
+                "embedding batch exceeded the provider's payload, context, or token limit, retrying in smaller batches"
             );
             split_embedding_batch(batch, &mut pending);
             continue;
@@ -1345,22 +1503,26 @@ async fn embed_batch_resilient<P: EmbeddingProvider>(
 
         if let Some(info) = context_size_info(&error).filter(|_| truncate) {
             let item = &batch[0];
-            let shrunk_text =
-                shrink_text_for_context_limit(&item.text, info.max_tokens, info.input_tokens);
-            if shrunk_text != item.text {
-                warn!(
-                    chunk_id = %item.chunk_id,
-                    token_limit = info.max_tokens,
-                    input_tokens = ?info.input_tokens,
-                    original_chars = item.text.chars().count(),
-                    shrunk_chars = shrunk_text.chars().count(),
-                    "embedding input exceeded provider context limit; retrying with a truncated text"
-                );
-                pending.push(vec![EmbeddingBatchItem {
-                    text: shrunk_text,
-                    ..item.clone()
-                }]);
-                continue;
+            if item.truncation_attempts < MAX_TRUNCATION_ATTEMPTS {
+                let shrunk_text =
+                    shrink_text_for_context_limit(&item.text, info.max_tokens, info.input_tokens);
+                if shrunk_text != item.text {
+                    warn!(
+                        chunk_id = %item.chunk_id,
+                        token_limit = info.max_tokens,
+                        input_tokens = ?info.input_tokens,
+                        original_chars = item.text.chars().count(),
+                        shrunk_chars = shrunk_text.chars().count(),
+                        attempt = item.truncation_attempts + 1,
+                        "embedding input exceeded provider context limit; retrying with a truncated text"
+                    );
+                    pending.push(vec![EmbeddingBatchItem {
+                        text: shrunk_text,
+                        truncation_attempts: item.truncation_attempts + 1,
+                        ..item.clone()
+                    }]);
+                    continue;
+                }
             }
         }
 
@@ -1453,6 +1615,7 @@ where
                     chunk_id: chunk.id.clone(),
                     text: provider
                         .prepare_document_text(&chunk_to_embedding_text(chunk, body_budget)),
+                    truncation_attempts: 0,
                 })
                 .collect()
         })
@@ -1473,7 +1636,7 @@ where
                 key
             })
             .collect();
-        let hits = checkpoint.lookup(&lookup_keys);
+        let hits = checkpoint.lookup_with_dim(&lookup_keys, provider.expected_dim());
         if cancel.is_cancelled() {
             return Err(EmbeddingError::Cancelled);
         }
@@ -1685,7 +1848,38 @@ impl EmbeddingResponse {
                 message: format!("expected embedding indices 0..{expected}, got invalid indices"),
             });
         }
-        Ok(self.data.into_iter().map(|item| item.embedding).collect())
+        let mut expected_dim: Option<usize> = None;
+        let mut vectors = Vec::with_capacity(self.data.len());
+        for item in self.data {
+            if item.embedding.is_empty() {
+                return Err(EmbeddingError::ResponseError {
+                    message: format!("embedding at index {} was empty", item.index),
+                });
+            }
+            if !item.embedding.iter().all(|v| v.is_finite()) {
+                return Err(EmbeddingError::ResponseError {
+                    message: format!(
+                        "embedding at index {} contained non-finite values",
+                        item.index
+                    ),
+                });
+            }
+            match expected_dim {
+                Some(dim) if item.embedding.len() != dim => {
+                    return Err(EmbeddingError::ResponseError {
+                        message: format!(
+                            "inconsistent embedding dimensions in batch: expected {dim}, got {} at index {}",
+                            item.embedding.len(),
+                            item.index
+                        ),
+                    });
+                }
+                None => expected_dim = Some(item.embedding.len()),
+                _ => {}
+            }
+            vectors.push(item.embedding);
+        }
+        Ok(vectors)
     }
 }
 
@@ -1852,6 +2046,7 @@ mod tests {
             original_index: 0,
             chunk_id: "chunk".into(),
             text: "text".into(),
+            truncation_attempts: 0,
         }];
         let mut completed = Vec::new();
         assert!(matches!(
@@ -2106,33 +2301,32 @@ mod tests {
     }
 
     #[test]
-    fn document_prefix_identity_normalizes_and_defaults_to_empty() {
+    fn document_prefix_identity_matches_effective_prefix_and_defaults_to_empty() {
         let mut config =
             EmbeddingProviderConfig::new("http://x".into(), "vendor/model".into(), "k".into());
-        assert_eq!(
-            OpenAiProvider::new(config.clone())
-                .unwrap()
-                .document_prefix_identity(),
-            ""
+        let bare = OpenAiProvider::new(config.clone()).unwrap();
+        assert_eq!(bare.document_prefix_identity(), "");
+        assert_eq!(bare.prepare_document_text("code"), "code");
+
+        config.document_prefix = Some("passage: ".into());
+        let spaced = OpenAiProvider::new(config.clone()).unwrap();
+        assert_eq!(spaced.document_prefix_identity(), "passage: ");
+        assert_eq!(spaced.prepare_document_text("code"), "passage: code");
+
+        config.document_prefix = Some("passage:".into());
+        let tight = OpenAiProvider::new(config.clone()).unwrap();
+        assert_eq!(tight.document_prefix_identity(), "passage:");
+        assert_eq!(tight.prepare_document_text("code"), "passage:code");
+        assert_ne!(
+            spaced.document_prefix_identity(),
+            tight.document_prefix_identity()
         );
 
-        config.document_prefix = Some("  passage: ".into());
-        assert_eq!(
-            OpenAiProvider::new(config.clone())
-                .unwrap()
-                .document_prefix_identity(),
-            "passage:"
-        );
-
-        // An empty prefix embeds documents unprefixed, so it must share the
-        // bare identity instead of demanding its own re-index.
+        // A whitespace-only prefix embeds documents unprefixed and shares the bare identity.
         config.document_prefix = Some("   ".into());
-        assert_eq!(
-            OpenAiProvider::new(config)
-                .unwrap()
-                .document_prefix_identity(),
-            ""
-        );
+        let blank = OpenAiProvider::new(config).unwrap();
+        assert_eq!(blank.document_prefix_identity(), "");
+        assert_eq!(blank.prepare_document_text("code"), "code");
     }
 
     #[test]
@@ -2698,5 +2892,122 @@ mod tests {
         assert_eq!(document_prefix_overhead(&provider), "Document: ".len());
         // A provider that takes the identity default reserves nothing.
         assert_eq!(document_prefix_overhead(&CancelThenSucceedProvider), 0);
+    }
+
+    #[test]
+    fn shrink_text_for_context_limit_strictly_reduces_chars_even_below_safe_limit() {
+        let input = "a".repeat(2000);
+        // Previously, actual_tokens=433 <= safe_limit=435 caused target_chars=1982
+        // + 27-char marker = 2009 chars (> 2000), looping infinitely.
+        let shrunk = shrink_text_for_context_limit(&input, 512, Some(433));
+        assert!(shrunk.chars().count() < input.chars().count());
+        assert!(shrunk.ends_with(TRUNCATED_EMBEDDING_MARKER));
+
+        // Repeated shrinking must converge instead of growing.
+        let mut current = input;
+        for _ in 0..20 {
+            let next = shrink_text_for_context_limit(&current, 512, Some(433));
+            if next == current {
+                break;
+            }
+            assert!(next.chars().count() < current.chars().count());
+            current = next;
+        }
+    }
+
+    #[test]
+    fn embedding_response_rejects_empty_ragged_and_non_finite_vectors() {
+        let empty = EmbeddingResponse {
+            data: vec![EmbeddingData {
+                embedding: vec![],
+                index: 0,
+            }],
+        };
+        assert!(empty.into_vectors(1).is_err());
+
+        let ragged = EmbeddingResponse {
+            data: vec![
+                EmbeddingData {
+                    embedding: vec![1.0, 2.0],
+                    index: 0,
+                },
+                EmbeddingData {
+                    embedding: vec![1.0],
+                    index: 1,
+                },
+            ],
+        };
+        assert!(ragged.into_vectors(2).is_err());
+
+        let non_finite = EmbeddingResponse {
+            data: vec![EmbeddingData {
+                embedding: vec![1.0, f32::NAN],
+                index: 0,
+            }],
+        };
+        assert!(non_finite.into_vectors(1).is_err());
+    }
+
+    #[test]
+    fn openai_provider_rejects_control_characters_in_api_key_at_construction() {
+        let config = EmbeddingProviderConfig::new(
+            "http://127.0.0.1:8080/v1".into(),
+            "model".into(),
+            "sk-secret\r\nX-Injected: 1".into(),
+        );
+        assert!(OpenAiProvider::new(config).is_err());
+    }
+
+    #[test]
+    fn hf_repo_id_validator_rejects_traversal_and_query_strings() {
+        assert!(is_valid_hf_repo_id("jinaai/jina-embeddings-v5"));
+        assert!(is_valid_hf_repo_id("BAAI/bge-small-en-v1.5"));
+        assert!(!is_valid_hf_repo_id("plain-model"));
+        assert!(!is_valid_hf_repo_id("../evil/repo"));
+        assert!(!is_valid_hf_repo_id("org/repo?foo=bar"));
+        assert!(!is_valid_hf_repo_id("org/repo/extra"));
+    }
+
+    #[tokio::test]
+    async fn cached_provider_forwards_checkpointing_evicts_lru_and_coalesces_cold_misses() {
+        struct SlowCountingProvider {
+            calls: AtomicUsize,
+        }
+        impl EmbeddingProvider for SlowCountingProvider {
+            fn checkpoints_embeddings(&self) -> bool {
+                true
+            }
+            async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(texts.iter().map(|t| vec![t.len() as f32]).collect())
+            }
+            fn expected_dim(&self) -> Option<usize> {
+                Some(1)
+            }
+        }
+
+        let cached = Arc::new(CachedEmbeddingProvider::new(
+            SlowCountingProvider {
+                calls: AtomicUsize::new(0),
+            },
+            2,
+        ));
+        assert!(cached.checkpoints_embeddings());
+
+        // Concurrent cold misses for the same query coalesce into 1 provider call.
+        let alpha = ["alpha".to_string()];
+        let (r1, r2) = tokio::join!(cached.embed_batch(&alpha), cached.embed_batch(&alpha));
+        assert_eq!(r1.unwrap(), r2.unwrap());
+        assert_eq!(cached.inner.calls.load(Ordering::SeqCst), 1);
+
+        // True LRU: access "alpha" after inserting "beta", then insert "gamma";
+        // "beta" (least recently used) must be evicted while "alpha" stays cached.
+        cached.embed_batch(&["beta".to_string()]).await.unwrap();
+        cached.embed_batch(&alpha).await.unwrap();
+        cached.embed_batch(&["gamma".to_string()]).await.unwrap();
+        let before = cached.inner.calls.load(Ordering::SeqCst);
+        cached.embed_batch(&alpha).await.unwrap();
+        assert_eq!(cached.inner.calls.load(Ordering::SeqCst), before);
     }
 }
