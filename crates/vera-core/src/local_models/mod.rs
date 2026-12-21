@@ -213,6 +213,42 @@ pub(super) fn no_redirect_client() -> Result<&'static reqwest::Client> {
     Ok(NO_REDIRECT_CLIENT.get_or_init(|| client))
 }
 
+pub(super) fn rename_replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        let from_wide: Vec<u16> = from
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to_wide: Vec<u16> = to
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both pointers reference null-terminated UTF-16 buffers valid for the call.
+        let ok = unsafe {
+            MoveFileExW(
+                from_wide.as_ptr(),
+                to_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
 pub(super) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let attempt = MODEL_DOWNLOAD_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -226,11 +262,7 @@ pub(super) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
         file.flush()?;
         file.sync_all()?;
         drop(file);
-        #[cfg(windows)]
-        if dest.exists() {
-            std::fs::remove_file(dest)?;
-        }
-        std::fs::rename(&temp_path, dest)?;
+        rename_replace_file(&temp_path, dest)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -362,6 +394,9 @@ pub(super) fn expected_ort_archive_sha256(archive_filename: &str) -> Option<&'st
         }
         "onnxruntime-win-x64-gpu_cuda13-1.24.4.zip" => {
             Some("971be8cf984950672934a3173669590a8ece10b44746883420da8066ba836707")
+        }
+        "microsoft.ml.onnxruntime.directml.1.24.4.nupkg" => {
+            Some("57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681")
         }
         _ => None,
     }

@@ -484,9 +484,8 @@ pub(super) async fn ensure_model_file_impl_with_revision(
                 } else {
                     tracing::warn!(
                         path = %sidecar_path.display(),
-                        "corrupt cached SHA-256 sidecar; discarding and re-downloading"
+                        "corrupt cached SHA-256 sidecar; re-downloading"
                     );
-                    let _ = fs::remove_file(&sidecar_path).await;
                     sidecar_corrupt = true;
                     None
                 }
@@ -495,9 +494,8 @@ pub(super) async fn ensure_model_file_impl_with_revision(
                 tracing::warn!(
                     path = %sidecar_path.display(),
                     error = %error,
-                    "failed to read cached SHA-256 sidecar; discarding and re-downloading"
+                    "failed to read cached SHA-256 sidecar; re-downloading"
                 );
-                let _ = fs::remove_file(&sidecar_path).await;
                 sidecar_corrupt = true;
                 None
             }
@@ -607,13 +605,11 @@ pub(super) async fn ensure_model_file_impl_with_revision(
         }
         eprintln!("\nDownload complete: {}", file_path);
 
-        #[cfg(windows)]
-        if target_path.exists() {
-            fs::remove_file(&target_path).await.with_context(|| {
-                format!("failed to replace cached model {}", target_path.display())
-            })?;
-        }
-        fs::rename(&temp_path, &target_path).await?;
+        let rename_from = temp_path.clone();
+        let rename_to = target_path.clone();
+        tokio::task::spawn_blocking(move || rename_replace_file(&rename_from, &rename_to))
+            .await?
+            .with_context(|| format!("failed to replace cached model {}", target_path.display()))?;
         if let Some(expected) = expected_digest
             && pinned_digest.is_none()
         {
@@ -621,6 +617,8 @@ pub(super) async fn ensure_model_file_impl_with_revision(
             let payload = format!("{expected}\n");
             tokio::task::spawn_blocking(move || write_file_atomic(&sidecar, payload.as_bytes()))
                 .await??;
+        } else if sidecar_corrupt {
+            let _ = fs::remove_file(&sidecar_path).await;
         }
         Ok(())
     }
@@ -728,7 +726,27 @@ fn cached_shard_count_is_satisfied(primary_path: &Path) -> bool {
     };
     for index in 1..=count {
         let shard = base_dir.join(external_data_shard_name(primary_name, index));
-        if validate_file(&shard, LocalModelAssetKind::Other).is_err() {
+        let sidecar = digest_sidecar_path(&shard);
+        let expected_digest = if sidecar.exists() {
+            let Ok(raw_sidecar) = std::fs::read_to_string(&sidecar) else {
+                return false;
+            };
+            let trimmed = raw_sidecar.trim();
+            if trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                return false;
+            }
+        } else {
+            None
+        };
+        if validate_cached_model_file(
+            &shard,
+            LocalModelAssetKind::Other,
+            expected_digest.as_deref(),
+        )
+        .is_err()
+        {
             return false;
         }
     }

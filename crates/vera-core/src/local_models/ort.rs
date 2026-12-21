@@ -165,6 +165,8 @@ pub(super) async fn try_pip_install_ort(
 ) -> Result<()> {
     let pkg = pip_package_for_ep(ep).context("not a pip-based EP")?;
     let vera_home = vera_home_dir()?;
+    fs::create_dir_all(&vera_home).await?;
+    let _venv_lock = acquire_lock_file(&vera_home.join(".venv.install.lock")).await?;
     let venv_dir = vera_home.join("venv");
 
     // Find python3
@@ -487,8 +489,11 @@ async fn download_to_temp_file_with_sha256(
     }
 }
 
-async fn acquire_ort_install_lock(lib_dir: &Path) -> Result<File> {
-    let lock_path = lib_dir.join(".ort-install.lock");
+async fn acquire_lock_file(lock_path: &Path) -> Result<File> {
+    let lock_path = lock_path.to_path_buf();
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
     tokio::task::spawn_blocking(move || -> Result<File> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -502,6 +507,21 @@ async fn acquire_ort_install_lock(lib_dir: &Path) -> Result<File> {
         Ok(file)
     })
     .await?
+}
+
+fn ort_install_lock_path(lib_dir: &Path) -> PathBuf {
+    let dir_name = lib_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ort");
+    match lib_dir.parent() {
+        Some(parent) => parent.join(format!(".{dir_name}.install.lock")),
+        None => lib_dir.join(".ort-install.lock"),
+    }
+}
+
+async fn acquire_ort_install_lock(lib_dir: &Path) -> Result<File> {
+    acquire_lock_file(&ort_install_lock_path(lib_dir)).await
 }
 
 async fn write_ort_marker(
@@ -552,6 +572,14 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
     ep: OnnxExecutionProvider,
     detected_cuda_major: Option<u32>,
 ) -> Result<PathBuf> {
+    ensure_ort_library_for_ep_inner(ep, detected_cuda_major, false).await
+}
+
+async fn ensure_ort_library_for_ep_inner(
+    ep: OnnxExecutionProvider,
+    detected_cuda_major: Option<u32>,
+    lock_held: bool,
+) -> Result<PathBuf> {
     let target_path = ort_library_path_for_ep_with_cuda_major(ep, detected_cuda_major)?;
     if ort_dylib_path_from_env().is_some() {
         return Ok(target_path);
@@ -570,7 +598,11 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
         if target_path.exists() && marker_library_matches(&marker_path, &target_path).await {
             return Ok(target_path);
         }
-        let _lock = acquire_ort_install_lock(&lib_dir).await?;
+        let _lock = if lock_held {
+            None
+        } else {
+            Some(acquire_ort_install_lock(&lib_dir).await?)
+        };
         if target_path.exists() && marker_library_matches(&marker_path, &target_path).await {
             return Ok(target_path);
         }
@@ -580,14 +612,22 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
     // DirectML: distributed via NuGet, not GitHub release archives.
     #[cfg(target_os = "windows")]
     if matches!(ep, OnnxExecutionProvider::DirectMl) {
-        if target_path.exists() && marker_library_matches(&marker_path, &target_path).await {
+        let package_name = format!("microsoft.ml.onnxruntime.directml.{ORT_VERSION}.nupkg");
+        let expected = expected_ort_archive_sha256(&package_name).with_context(|| {
+            format!("no pinned checksum for DirectML NuGet package {package_name}")
+        })?;
+        if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
             return Ok(target_path);
         }
-        let _lock = acquire_ort_install_lock(&lib_dir).await?;
-        if target_path.exists() && marker_library_matches(&marker_path, &target_path).await {
+        let _lock = if lock_held {
+            None
+        } else {
+            Some(acquire_ort_install_lock(&lib_dir).await?)
+        };
+        if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
             return Ok(target_path);
         }
-        return ensure_ort_via_nuget_directml(&lib_dir, &target_path).await;
+        return ensure_ort_via_nuget_directml(&lib_dir, &target_path, expected).await;
     }
 
     // Standard path: download from GitHub releases
@@ -602,7 +642,11 @@ pub(super) async fn ensure_ort_library_for_ep_with_cuda_major(
         return Ok(target_path);
     }
 
-    let _lock = acquire_ort_install_lock(&lib_dir).await?;
+    let _lock = if lock_held {
+        None
+    } else {
+        Some(acquire_ort_install_lock(&lib_dir).await?)
+    };
     if target_path.exists() && marker_matches(&marker_path, &target_path, expected).await {
         return Ok(target_path);
     }
@@ -740,6 +784,11 @@ pub async fn refresh_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Pat
 
     let detected_cuda_major = detected_cuda_major_for_ep(ep);
     let target_path = preferred_ort_library_path_for_ep_with_cuda_major(ep, detected_cuda_major)?;
+    let lib_dir = target_path
+        .parent()
+        .context("failed to determine ONNX Runtime directory")?
+        .to_path_buf();
+    let _lock = acquire_ort_install_lock(&lib_dir).await?;
     if ep == OnnxExecutionProvider::Cpu {
         if target_path.exists() {
             fs::remove_file(&target_path).await.with_context(|| {
@@ -749,18 +798,16 @@ pub async fn refresh_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Pat
                 )
             })?;
         }
-    } else if let Some(dir) = target_path.parent()
-        && dir.exists()
-    {
-        fs::remove_dir_all(dir).await.with_context(|| {
+    } else if lib_dir.exists() {
+        fs::remove_dir_all(&lib_dir).await.with_context(|| {
             format!(
                 "failed to remove stale ONNX Runtime directory {}",
-                dir.display()
+                lib_dir.display()
             )
         })?;
     }
 
-    ensure_ort_library_for_ep_with_cuda_major(ep, detected_cuda_major).await
+    ensure_ort_library_for_ep_inner(ep, detected_cuda_major, true).await
 }
 
 /// Download ONNX Runtime DirectML from NuGet.
@@ -772,6 +819,7 @@ pub async fn refresh_ort_library_for_ep(ep: OnnxExecutionProvider) -> Result<Pat
 pub(super) async fn ensure_ort_via_nuget_directml(
     lib_dir: &std::path::Path,
     target_path: &std::path::Path,
+    expected_sha256: &str,
 ) -> Result<PathBuf> {
     let nuget_url = format!(
         "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/{ORT_VERSION}/microsoft.ml.onnxruntime.directml.{ORT_VERSION}.nupkg"
@@ -784,6 +832,12 @@ pub(super) async fn ensure_ort_via_nuget_directml(
     let (temp_nupkg, actual_sha256) =
         download_to_temp_file_with_sha256(client, &nuget_url, lib_dir, "DirectML NuGet package")
             .await?;
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(&temp_nupkg).await;
+        anyhow::bail!(
+            "DirectML NuGet package SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+        );
+    }
 
     let lib_dir_owned = lib_dir.to_path_buf();
     let temp_for_extract = temp_nupkg.clone();
@@ -796,7 +850,7 @@ pub(super) async fn ensure_ort_via_nuget_directml(
     extract_result?;
 
     let marker_path = ort_digest_marker_path(target_path);
-    write_ort_marker(&marker_path, target_path, Some(&actual_sha256)).await?;
+    write_ort_marker(&marker_path, target_path, Some(expected_sha256)).await?;
 
     eprintln!(
         "ONNX Runtime v{ORT_VERSION} (directml) installed to {}",
@@ -1628,11 +1682,7 @@ pub(super) fn write_lib_file(
             std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))?;
         }
 
-        #[cfg(windows)]
-        if dest.exists() {
-            std::fs::remove_file(dest)?;
-        }
-        std::fs::rename(&temp_path, dest)?;
+        rename_replace_file(&temp_path, dest)?;
         Ok(())
     })();
 
