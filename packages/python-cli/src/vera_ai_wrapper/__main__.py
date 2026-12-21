@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -23,9 +25,12 @@ DEFAULT_REPO = "VeraTools/Vera"
 MAX_REDIRECTS = 5
 REQUEST_TIMEOUT = 30
 DOWNLOAD_TIMEOUT = 180
+LOCK_WAIT_TIMEOUT = 300.0
+LOCK_STALE_SECONDS = 240.0
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_BINARY_BYTES = 512 * 1024 * 1024
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def package_version() -> str:
@@ -51,8 +56,11 @@ def _detect_musl() -> bool:
             ["ldd", "--version"], capture_output=True, text=True, check=False, timeout=5,
         )
         combined = (result.stdout or "") + (result.stderr or "")
-        if "musl" in combined.lower():
+        lowered = combined.lower()
+        if "musl" in lowered:
             return True
+        if "glibc" in lowered or "gnu libc" in lowered:
+            return False
     except (OSError, subprocess.TimeoutExpired):
         pass
     try:
@@ -69,10 +77,10 @@ def resolve_target() -> str:
     system = platform.system().lower()
     machine = platform.machine().lower()
 
-    linux_x86 = "x86_64-unknown-linux-musl" if _detect_musl() else "x86_64-unknown-linux-gnu"
+    if (system, machine) in {("linux", "x86_64"), ("linux", "amd64")}:
+        return "x86_64-unknown-linux-musl" if _detect_musl() else "x86_64-unknown-linux-gnu"
+
     targets = {
-        ("linux", "x86_64"): linux_x86,
-        ("linux", "amd64"): linux_x86,
         ("linux", "aarch64"): "aarch64-unknown-linux-gnu",
         ("linux", "arm64"): "aarch64-unknown-linux-gnu",
         ("darwin", "x86_64"): "x86_64-apple-darwin",
@@ -96,6 +104,14 @@ def manifest_url() -> str:
         "VERA_MANIFEST_URL",
         f"{default_release_base_url()}/releases/download/v{package_version()}/release-manifest.json",
     )
+
+
+def cache_version_dir(version_value: str) -> str:
+    custom_manifest = os.environ.get("VERA_MANIFEST_URL")
+    if not custom_manifest:
+        return version_value
+    suffix = hashlib.sha256(custom_manifest.encode("utf-8")).hexdigest()[:12]
+    return f"{version_value}+m.{suffix}"
 
 
 def vera_home() -> Path:
@@ -149,27 +165,40 @@ def read_install_metadata() -> dict[str, object]:
         return {}
 
 
+_METADATA_TEMP_COUNTER = itertools.count(1)
+
+
 def write_install_metadata(
     *,
     install_method: str | None,
     version_value: str | None,
     binary_path: Path | None,
     target: str | None = None,
+    preserve_install_method: bool = False,
 ) -> None:
     path = install_metadata_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     current = read_install_metadata()
+    effective_method = (
+        (current.get("install_method") or install_method)
+        if preserve_install_method
+        else (install_method or current.get("install_method"))
+    )
     payload = {
-        "install_method": install_method or current.get("install_method"),
+        "install_method": effective_method,
         "version": version_value or current.get("version"),
         "binary_path": str(binary_path) if binary_path is not None else current.get("binary_path"),
         "target": target or current.get("target"),
         "manifest_url": os.environ.get("VERA_MANIFEST_URL"),
         "requested_version": package_version(),
     }
-    tmp_path = path.with_suffix(f".tmp.{os.getpid()}")
-    tmp_path.write_text(f"{json.dumps(payload, indent=2)}\n", encoding="utf-8")
-    tmp_path.replace(path)
+    tmp_path = path.with_suffix(f".tmp.{os.getpid()}{next(_METADATA_TEMP_COUNTER)}")
+    try:
+        tmp_path.write_text(f"{json.dumps(payload, indent=2)}\n", encoding="utf-8")
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def preferred_bin_dirs() -> list[Path]:
@@ -214,16 +243,23 @@ class LimitedRedirects(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
-            validate_url(newurl)
+            previous_scheme = urlparse(req.full_url).scheme
+            validate_url(newurl, previous_scheme=previous_scheme)
         except Exception:
             fp.close()
             raise
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def validate_url(url: str) -> None:
-    if urlparse(url).scheme not in {"https", "http"}:
+def validate_url(url: str, *, previous_scheme: str | None = None) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"https", "http"}:
         raise RuntimeError("release downloads require an HTTP or HTTPS URL")
+    if previous_scheme == "https" and parsed.scheme == "http":
+        raise RuntimeError("release download refused HTTPS to HTTP redirect downgrade")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host not in LOOPBACK_HOSTS:
+        raise RuntimeError("release downloads require HTTPS (HTTP is only allowed for loopback hosts)")
 
 
 def response_chunks(response, limit: int, deadline: float):
@@ -431,6 +467,32 @@ def create_shim(binary_path: Path) -> Path | None:
     return shim_path
 
 
+def verify_cached_binary(
+    binary_path: Path,
+    version_value: str,
+    target: str,
+    expected_sha256: str | None = None,
+) -> bool:
+    try:
+        receipt = json.loads(Path(f"{binary_path}.receipt.json").read_text(encoding="utf-8"))
+        info = binary_path.lstat()
+        if not isinstance(receipt, dict) or not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            return False
+        if (
+            receipt.get("version") != version_value
+            or receipt.get("target") != target
+            or receipt.get("size") != info.st_size
+        ):
+            return False
+        if expected_sha256 is not None and receipt.get("sha256") != expected_sha256:
+            return False
+        if isinstance(receipt.get("mtime_ns"), str) and receipt["mtime_ns"] == str(info.st_mtime_ns):
+            return True
+        return receipt.get("sha256") == sha256(binary_path)
+    except (OSError, ValueError):
+        return False
+
+
 def cached_binary(target: str, requested_version: str) -> tuple[Path, str] | None:
     version_value = requested_version
     if os.environ.get("VERA_MANIFEST_URL"):
@@ -440,29 +502,117 @@ def cached_binary(target: str, requested_version: str) -> tuple[Path, str] | Non
         version_value = metadata.get("version", "")
         if not isinstance(version_value, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version_value):
             return None
-    binary_path = vera_home() / "bin" / version_value / target / binary_name()
+    binary_path = vera_home() / "bin" / cache_version_dir(version_value) / target / binary_name()
+    if verify_cached_binary(binary_path, version_value, target):
+        return binary_path, version_value
+    return None
+
+
+def _pid_is_dead(pid: object) -> bool:
+    if type(pid) is not int or pid <= 0 or os.name == "nt":
+        return False
     try:
-        receipt = json.loads(Path(f"{binary_path}.receipt.json").read_text(encoding="utf-8"))
-        info = binary_path.lstat()
-        if stat.S_ISREG(info.st_mode) and info.st_size > 0 and receipt == {
-            "version": version_value, "target": target, "size": info.st_size, "sha256": sha256(binary_path),
-        }:
-            return binary_path, version_value
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+
+def _is_lock_stale(lock_path: Path) -> tuple[bool, str | None]:
+    info = lock_path.stat()
+    token: str | None = None
+    data = None
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("token"), str):
+            token = data["token"]
     except (OSError, ValueError):
         pass
-    return None
+    if (time.time() - info.st_mtime) > LOCK_STALE_SECONDS:
+        return True, token
+    if os.name != "nt" and isinstance(data, dict) and _pid_is_dead(data.get("pid")):
+        return True, token
+    return False, token
+
+
+def _try_reclaim_stale_lock(lock_path: Path, expected_token: str | None) -> None:
+    reclaim_path = lock_path.with_name(f"{lock_path.name}.reclaim")
+    try:
+        rfd = os.open(reclaim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(rfd)
+    except FileExistsError:
+        try:
+            if (time.time() - reclaim_path.stat().st_mtime) > 30.0:
+                reclaim_path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+        return
+    try:
+        try:
+            still_stale, current_token = _is_lock_stale(lock_path)
+        except FileNotFoundError:
+            return
+        if still_stale and current_token == expected_token:
+            lock_path.unlink(missing_ok=True)
+    finally:
+        reclaim_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def acquire_install_lock(install_dir: Path):
+    lock_path = install_dir / ".install.lock"
+    token = f"{os.getpid()}-{time.time_ns()}-{os.urandom(8).hex()}"
+    deadline = time.monotonic() + LOCK_WAIT_TIMEOUT
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                payload = json.dumps(
+                    {"pid": os.getpid(), "token": token, "created_at": time.time()}
+                ).encode("utf-8")
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                stale, stale_token = _is_lock_stale(lock_path)
+                if stale:
+                    _try_reclaim_stale_lock(lock_path, stale_token)
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"timed out waiting for install lock {lock_path}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            data = json.loads(lock_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("token") == token:
+                lock_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
 
 
 def finish_install(binary_path: Path, version_value: str, target: str, install: bool, downloaded: bool = False) -> tuple[Path, str]:
     write_launcher = install or not os.path.lexists(pick_user_bin_dir() / shim_name())
+    shim_written = False
     if write_launcher:
         shim_path = create_shim(binary_path)
+        shim_written = shim_path is not None
         if downloaded and shim_path is not None and shim_path.parent.resolve() not in path_entries():
             print(f"Added Vera to {shim_path.parent}. Add that directory to PATH to run `vera` directly.", file=sys.stderr)
     if write_launcher or downloaded:
         write_install_metadata(
-            install_method=detect_wrapper_install_method(), version_value=version_value,
-            binary_path=binary_path, target=target,
+            install_method=detect_wrapper_install_method(),
+            version_value=version_value,
+            binary_path=binary_path,
+            target=target,
+            preserve_install_method=not shim_written,
         )
     return binary_path, version_value
 
@@ -487,31 +637,48 @@ def ensure_binary_installed(install: bool = False) -> tuple[Path, str]:
     checksum = asset.get("sha256", "")
     if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
         raise RuntimeError("invalid release archive checksum")
+    download_url = str(asset["download_url"])
+    validate_url(download_url)
     version_value = manifest["version"]
-    install_dir = vera_home() / "bin" / version_value / target
+    install_dir = vera_home() / "bin" / cache_version_dir(version_value) / target
     install_dir.mkdir(parents=True, exist_ok=True)
     binary_path = install_dir / binary_name()
-    # Staging on the destination filesystem makes publication atomic.
-    with tempfile.TemporaryDirectory(prefix=".install-", dir=install_dir) as temp_dir_str:
-        temp_dir = Path(temp_dir_str)
-        archive_path = temp_dir / archive_name
-        staged_binary = temp_dir / binary_name()
-        print(f"Downloading Vera {version_value} for {target}...", file=sys.stderr)
-        download_file(str(asset["download_url"]), archive_path, expected_size)
-        if sha256(archive_path) != checksum:
-            raise RuntimeError(f"checksum mismatch for {archive_name}")
-        extract_archive(archive_path, staged_binary, target)
-        if os.name != "nt":
-            staged_binary.chmod(0o755)
-        receipt = {
-            "version": version_value, "target": target,
-            "size": staged_binary.stat().st_size, "sha256": sha256(staged_binary),
-        }
-        staged_receipt = temp_dir / "receipt.json"
-        staged_receipt.write_text(json.dumps(receipt), encoding="utf-8")
-        staged_binary.replace(binary_path)
-        staged_receipt.replace(Path(f"{binary_path}.receipt.json"))
-    return finish_install(binary_path, version_value, target, install, downloaded=True)
+    downloaded = False
+    with acquire_install_lock(install_dir):
+        if verify_cached_binary(binary_path, version_value, target):
+            return finish_install(binary_path, version_value, target, install, downloaded=False)
+        # Staging on the destination filesystem makes publication atomic.
+        with tempfile.TemporaryDirectory(prefix=".install-", dir=install_dir) as temp_dir_str:
+            temp_dir = Path(temp_dir_str)
+            archive_path = temp_dir / archive_name
+            staged_binary = temp_dir / binary_name()
+            print(f"Downloading Vera {version_value} for {target}...", file=sys.stderr)
+            download_file(download_url, archive_path, expected_size)
+            if sha256(archive_path) != checksum:
+                raise RuntimeError(f"checksum mismatch for {archive_name}")
+            extract_archive(archive_path, staged_binary, target)
+            if os.name != "nt":
+                staged_binary.chmod(0o755)
+            binary_digest = sha256(staged_binary)
+            try:
+                staged_binary.replace(binary_path)
+            except PermissionError:
+                if os.name == "nt" and verify_cached_binary(binary_path, version_value, target, expected_sha256=binary_digest):
+                    return finish_install(binary_path, version_value, target, install, downloaded=False)
+                raise
+            published_info = binary_path.lstat()
+            receipt = {
+                "version": version_value,
+                "target": target,
+                "size": published_info.st_size,
+                "mtime_ns": str(published_info.st_mtime_ns),
+                "sha256": binary_digest,
+            }
+            staged_receipt = temp_dir / "receipt.json"
+            staged_receipt.write_text(json.dumps(receipt), encoding="utf-8")
+            staged_receipt.replace(Path(f"{binary_path}.receipt.json"))
+            downloaded = True
+        return finish_install(binary_path, version_value, target, install, downloaded=downloaded)
 
 
 def run_binary(binary_path: Path, args: list[str]) -> int:

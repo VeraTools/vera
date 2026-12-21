@@ -487,3 +487,99 @@ test("shim publication preserves its target and colocated native binary", { skip
   await wrapper.createShim(colocated);
   assert.equal(await fsp.readFile(colocated, "utf8"), "colocated binary");
 });
+
+test("transport validation rejects non-loopback HTTP and HTTPS-to-HTTP downgrades", async () => {
+  assert.doesNotThrow(() => wrapper.validateUrl("https://github.com/VeraTools/Vera/releases"));
+  assert.doesNotThrow(() => wrapper.validateUrl("http://127.0.0.1:8080/manifest.json"));
+  assert.doesNotThrow(() => wrapper.validateUrl("http://localhost:8080/manifest.json"));
+  assert.doesNotThrow(() => wrapper.validateUrl("http://[::1]:8080/manifest.json"));
+  assert.throws(() => wrapper.validateUrl("http://example.com/release-manifest.json"), /require HTTPS/);
+  assert.throws(() => wrapper.validateUrl("http://127.0.0.1:8080/archive", "https:"), /downgrade/);
+  assert.throws(() => wrapper.validateUrl("file:///etc/passwd"), /HTTP or HTTPS/);
+
+  const sandbox = sandboxWrapper({
+    URL,
+    require(name) {
+      if (name === "node:https") {
+        return {
+          get(_url, _opts, cb) {
+            const callback = typeof _opts === "function" ? _opts : cb;
+            callback({
+              statusCode: 302,
+              headers: { location: "http://127.0.0.1:8080/archive" },
+              resume() {},
+            });
+            return { setTimeout() {}, on() {}, destroy() {} };
+          },
+        };
+      }
+      if (name === "../package.json") return { version: packageVersion };
+      return require(name);
+    },
+  });
+  await assert.rejects(
+    () => sandbox.module.exports.fetchText("https://github.com/VeraTools/Vera/releases/download/v1.0.0/manifest.json", 1024),
+    /downgrade/,
+  );
+});
+
+test("resolveTarget skips ldd on non-x64 Linux targets", () => {
+  let lddCalls = 0;
+  const savedTarget = process.env.VERA_TARGET;
+  delete process.env.VERA_TARGET;
+  try {
+    const sandbox = sandboxWrapper({
+      process: { platform: "linux", env: {} },
+      require(name) {
+        if (name === "node:child_process") return { spawnSync: () => { lddCalls++; return { stdout: "glibc" }; } };
+        if (name === "../package.json") return { version: packageVersion };
+        return require(name);
+      },
+    });
+    assert.equal(sandbox.module.exports.resolveTarget("linux", "arm64"), "aarch64-unknown-linux-gnu");
+    assert.equal(lddCalls, 0);
+  } finally {
+    if (savedTarget !== undefined) process.env.VERA_TARGET = savedTarget;
+  }
+});
+
+test("concurrent cold-start installs coordinate via install lock and download once", async (t) => {
+  const archive = tar([{ name: member, contents: "parallel binary" }]);
+  let base;
+  let archiveDownloads = 0;
+  const f = await fixture(t, (req, res) => {
+    if (req.url === "/archive") {
+      archiveDownloads++;
+      setTimeout(() => res.end(archive), 40);
+    } else {
+      serveManifest(base, archive, req, res);
+    }
+  });
+  base = f.base;
+  const [first, second] = await Promise.all([
+    wrapper.ensureBinaryInstalled(),
+    wrapper.ensureBinaryInstalled(),
+  ]);
+  assert.deepEqual(first, second);
+  assert.equal(archiveDownloads, 1);
+  assert.equal(fs.existsSync(path.join(path.dirname(first.binaryPath), ".install.lock")), false);
+});
+
+test("custom manifest isolates cache dir, preserves launcher install_method, and receipt records mtime_ns", async (t) => {
+  const archive = tar([{ name: member, contents: "custom binary" }]);
+  let base;
+  const f = await fixture(t, (req, res) => serveManifest(base, archive, req, res, { version: packageVersion }));
+  base = f.base;
+  await fsp.mkdir(process.env.VERA_USER_BIN_DIR, { recursive: true });
+  const shim = path.join(process.env.VERA_USER_BIN_DIR, process.platform === "win32" ? "vera.cmd" : "vera");
+  await fsp.writeFile(shim, "existing launcher");
+  await fsp.mkdir(process.env.VERA_HOME, { recursive: true });
+  const metadataPath = path.join(process.env.VERA_HOME, "install.json");
+  await fsp.writeFile(metadataPath, JSON.stringify({ install_method: "uv" }) + "\n");
+  process.env.VERA_MANIFEST_URL = `${base}/custom`;
+  const installed = await wrapper.ensureBinaryInstalled();
+  assert.match(installed.binaryPath, /\+m\.[0-9a-f]{12}/);
+  assert.equal(JSON.parse(await fsp.readFile(metadataPath, "utf8")).install_method, "uv");
+  const receipt = JSON.parse(await fsp.readFile(`${installed.binaryPath}.receipt.json`, "utf8"));
+  assert.equal(typeof receipt.mtime_ns, "string");
+});

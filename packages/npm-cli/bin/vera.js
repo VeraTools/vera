@@ -20,10 +20,13 @@ const DEFAULT_REPO = "VeraTools/Vera";
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT = 30_000;
 const DOWNLOAD_TIMEOUT = 180_000;
+const LOCK_WAIT_TIMEOUT_MS = 180_000;
+const LOCK_STALE_MS = 240_000;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
 const MAX_BINARY_BYTES = 512 * 1024 * 1024;
 const VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 function parseArgs(argv) {
   if (argv.length === 0) {
@@ -53,10 +56,13 @@ function resolveTarget(platform, arch) {
   if (override) return override;
 
   const key = `${platform}:${arch}`;
-  const targets = {
-    "linux:x64": detectMusl()
+  if (key === "linux:x64") {
+    return detectMusl()
       ? "x86_64-unknown-linux-musl"
-      : "x86_64-unknown-linux-gnu",
+      : "x86_64-unknown-linux-gnu";
+  }
+
+  const targets = {
     "linux:arm64": "aarch64-unknown-linux-gnu",
     "darwin:x64": "x86_64-apple-darwin",
     "darwin:arm64": "aarch64-apple-darwin",
@@ -81,6 +87,13 @@ function manifestUrl(version) {
   }
 
   return `${defaultReleaseBaseUrl()}/releases/download/v${version}/release-manifest.json`;
+}
+
+function cacheVersionDir(version) {
+  const customManifest = process.env.VERA_MANIFEST_URL;
+  if (!customManifest) return version;
+  const suffix = crypto.createHash("sha256").update(customManifest).digest("hex").slice(0, 12);
+  return `${version}+m.${suffix}`;
 }
 
 function defaultVeraHome() {
@@ -122,21 +135,32 @@ async function readInstallMetadata() {
   }
 }
 
-async function writeInstallMetadata({ installMethod, version, binaryPath, target }) {
+let metadataTempCounter = 0;
+
+async function writeInstallMetadata({ installMethod, version, binaryPath, target, preserveInstallMethod = false }) {
   const metadataPath = installMetadataPath();
   await fsp.mkdir(path.dirname(metadataPath), { recursive: true });
   const current = await readInstallMetadata();
+  const nextInstallMethod = preserveInstallMethod
+    ? (current.install_method ?? installMethod ?? null)
+    : (installMethod ?? current.install_method ?? null);
   const next = {
-    install_method: installMethod ?? current.install_method ?? null,
+    install_method: nextInstallMethod,
     version: version ?? current.version ?? null,
     binary_path: binaryPath ?? current.binary_path ?? null,
     target: target ?? current.target ?? null,
     manifest_url: process.env.VERA_MANIFEST_URL || null,
     requested_version: packageVersion,
   };
-  const tmpPath = `${metadataPath}.tmp.${process.pid}`;
-  await fsp.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  await fsp.rename(tmpPath, metadataPath);
+  const uniqueSuffix = `${process.pid}${++metadataTempCounter}`;
+  const tmpPath = `${metadataPath}.tmp.${uniqueSuffix}`;
+  try {
+    await fsp.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    await fsp.rename(tmpPath, metadataPath);
+  } catch (error) {
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 function preferredBinDirs() {
@@ -180,11 +204,26 @@ function shimName() {
   return process.platform === "win32" ? "vera.cmd" : "vera";
 }
 
-function openResponse(url, timeout = REQUEST_TIMEOUT, redirects = 0, deadline = Date.now() + timeout) {
+function isLoopbackHost(hostname) {
+  return LOOPBACK_HOSTS.has(String(hostname || "").toLowerCase());
+}
+
+function validateUrl(url, previousProtocol = null) {
   const parsed = new URL(url);
   if (!["http:", "https:"].includes(parsed.protocol)) {
     throw new Error("release downloads require an HTTP or HTTPS URL");
   }
+  if (previousProtocol === "https:" && parsed.protocol === "http:") {
+    throw new Error("release download refused HTTPS to HTTP redirect downgrade");
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+    throw new Error("release downloads require HTTPS (HTTP is only allowed for loopback hosts)");
+  }
+  return parsed;
+}
+
+function openResponse(url, timeout = REQUEST_TIMEOUT, redirects = 0, deadline = Date.now() + timeout, previousProtocol = null) {
+  const parsed = validateUrl(url, previousProtocol);
   return new Promise((resolve, reject) => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) return reject(new Error("release download timed out"));
@@ -195,7 +234,8 @@ function openResponse(url, timeout = REQUEST_TIMEOUT, redirects = 0, deadline = 
         if (redirects >= MAX_REDIRECTS) {
           reject(new Error("too many release redirects"));
         } else {
-          resolve(Promise.resolve().then(() => openResponse(new URL(response.headers.location, parsed).toString(), timeout, redirects + 1, deadline)));
+          const nextUrl = new URL(response.headers.location, parsed).toString();
+          resolve(Promise.resolve().then(() => openResponse(nextUrl, timeout, redirects + 1, deadline, parsed.protocol)));
         }
         response.destroy();
         return;
@@ -461,6 +501,25 @@ async function loadManifest() {
   return manifest;
 }
 
+async function verifyCachedBinary(binaryPath, version, target, expectedSha256 = null) {
+  try {
+    const receipt = JSON.parse(await fsp.readFile(`${binaryPath}.receipt.json`, "utf8"));
+    const stat = await fsp.lstat(binaryPath, { bigint: true });
+    if (!receipt || !stat.isFile() || stat.size <= 0n || receipt.version !== version || receipt.target !== target ||
+        receipt.size !== Number(stat.size)) {
+      return false;
+    }
+    if (expectedSha256 && receipt.sha256 !== expectedSha256) return false;
+    if (typeof receipt.mtime_ns === "string" && receipt.mtime_ns === String(stat.mtimeNs)) {
+      return true;
+    }
+    return receipt.sha256 === await sha256(binaryPath);
+  } catch (error) {
+    if (!["ENOENT", "ENOTDIR"].includes(error.code) && !(error instanceof SyntaxError)) throw error;
+    return false;
+  }
+}
+
 async function cachedBinary(target) {
   let version = packageVersion;
   if (process.env.VERA_MANIFEST_URL) {
@@ -469,29 +528,84 @@ async function cachedBinary(target) {
     version = metadata.version;
     if (typeof version !== "string" || !VERSION_PATTERN.test(version)) return null;
   }
-  const binaryPath = path.join(defaultVeraHome(), "bin", version, target, binaryName());
-  try {
-    const receipt = JSON.parse(await fsp.readFile(`${binaryPath}.receipt.json`, "utf8"));
-    const stat = await fsp.lstat(binaryPath);
-    if (receipt && stat.isFile() && stat.size > 0 && receipt.version === version && receipt.target === target &&
-        receipt.size === stat.size && receipt.sha256 === await sha256(binaryPath)) {
-      return { binaryPath, version };
-    }
-  } catch (error) {
-    if (!["ENOENT", "ENOTDIR"].includes(error.code) && !(error instanceof SyntaxError)) throw error;
+  const binaryPath = path.join(defaultVeraHome(), "bin", cacheVersionDir(version), target, binaryName());
+  if (await verifyCachedBinary(binaryPath, version, target)) {
+    return { binaryPath, version };
   }
   return null;
 }
 
+function isPidDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+}
+
+async function acquireInstallLock(installDir) {
+  const lockPath = path.join(installDir, ".install.lock");
+  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+  while (true) {
+    try {
+      const handle = await fsp.open(lockPath, "wx");
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, created_at: Date.now() }), "utf8");
+      } finally {
+        await handle.close();
+      }
+      return async () => {
+        await fsp.rm(lockPath, { force: true }).catch(() => {});
+      };
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      try {
+        const stat = await fsp.stat(lockPath);
+        const ageMs = Date.now() - stat.mtimeMs;
+        let stale = ageMs > LOCK_STALE_MS;
+        if (!stale && process.platform !== "win32") {
+          const raw = await fsp.readFile(lockPath, "utf8").catch(() => "");
+          try {
+            const info = JSON.parse(raw);
+            if (isPidDead(info && info.pid)) stale = true;
+          } catch {}
+        }
+        if (stale) {
+          await fsp.rm(lockPath, { force: true }).catch(() => {});
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr.code === "ENOENT") continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`timed out waiting for install lock ${lockPath}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
 async function finishInstall(binaryPath, version, target, install, downloaded = false) {
   const writeLauncher = install || !fs.lstatSync(path.join(pickUserBinDir(), shimName()), { throwIfNoEntry: false });
+  let shimWritten = false;
   if (writeLauncher) {
     const shimPath = await createShim(binaryPath);
+    shimWritten = shimPath !== null;
     if (downloaded && shimPath && !isOnPath(path.dirname(shimPath))) {
       console.error(`Added Vera to ${path.dirname(shimPath)}. Add that directory to PATH to run \`vera\` directly.`);
     }
   }
-  if (writeLauncher || downloaded) await writeInstallMetadata({ installMethod: currentInstallMethod(), version, binaryPath, target });
+  if (writeLauncher || downloaded) {
+    await writeInstallMetadata({
+      installMethod: currentInstallMethod(),
+      version,
+      binaryPath,
+      target,
+      preserveInstallMethod: !shimWritten,
+    });
+  }
   return { binaryPath, version };
 }
 
@@ -508,29 +622,56 @@ async function ensureBinaryInstalled(install = false) {
       asset.size <= 0 || asset.size > MAX_ARCHIVE_BYTES || !/^[0-9a-f]{64}$/.test(asset.sha256)) {
     throw new Error("invalid release archive metadata");
   }
+  validateUrl(asset.download_url);
   const version = manifest.version;
-  const installDir = path.join(defaultVeraHome(), "bin", version, target);
+  const installDir = path.join(defaultVeraHome(), "bin", cacheVersionDir(version), target);
   const binaryPath = path.join(installDir, binaryName());
   await fsp.mkdir(installDir, { recursive: true });
-  const tempRoot = await fsp.mkdtemp(path.join(installDir, ".install-"));
+  const releaseLock = await acquireInstallLock(installDir);
+  let downloaded = false;
   try {
-    const archivePath = path.join(tempRoot, asset.archive);
-    const stagedBinary = path.join(tempRoot, binaryName());
-    console.error(`Downloading Vera ${version} for ${target}...`);
-    await downloadFile(asset.download_url, archivePath, asset.size);
-    if (await sha256(archivePath) !== asset.sha256) throw new Error(`checksum mismatch for ${asset.archive}`);
-    await extractArchive(archivePath, stagedBinary, target);
-    if (process.platform !== "win32") await fsp.chmod(stagedBinary, 0o755);
-    const stat = await fsp.stat(stagedBinary);
-    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_BINARY_BYTES) throw new Error("invalid release binary");
-    const receiptPath = path.join(tempRoot, "receipt.json");
-    await fsp.writeFile(receiptPath, JSON.stringify({ version, target, size: stat.size, sha256: await sha256(stagedBinary) }));
-    await fsp.rename(stagedBinary, binaryPath);
-    await fsp.rename(receiptPath, `${binaryPath}.receipt.json`);
+    if (await verifyCachedBinary(binaryPath, version, target)) {
+      return await finishInstall(binaryPath, version, target, install, false);
+    }
+    const tempRoot = await fsp.mkdtemp(path.join(installDir, ".install-"));
+    try {
+      const archivePath = path.join(tempRoot, asset.archive);
+      const stagedBinary = path.join(tempRoot, binaryName());
+      console.error(`Downloading Vera ${version} for ${target}...`);
+      await downloadFile(asset.download_url, archivePath, asset.size);
+      if (await sha256(archivePath) !== asset.sha256) throw new Error(`checksum mismatch for ${asset.archive}`);
+      await extractArchive(archivePath, stagedBinary, target);
+      if (process.platform !== "win32") await fsp.chmod(stagedBinary, 0o755);
+      const stat = await fsp.stat(stagedBinary);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_BINARY_BYTES) throw new Error("invalid release binary");
+      const binaryDigest = await sha256(stagedBinary);
+      try {
+        await fsp.rename(stagedBinary, binaryPath);
+      } catch (error) {
+        if (process.platform === "win32" && ["EPERM", "EACCES"].includes(error.code) &&
+            await verifyCachedBinary(binaryPath, version, target, binaryDigest)) {
+          return await finishInstall(binaryPath, version, target, install, false);
+        }
+        throw error;
+      }
+      const publishedStat = await fsp.lstat(binaryPath, { bigint: true });
+      const receiptPath = path.join(tempRoot, "receipt.json");
+      await fsp.writeFile(receiptPath, JSON.stringify({
+        version,
+        target,
+        size: Number(publishedStat.size),
+        mtime_ns: String(publishedStat.mtimeNs),
+        sha256: binaryDigest,
+      }));
+      await fsp.rename(receiptPath, `${binaryPath}.receipt.json`);
+      downloaded = true;
+    } finally {
+      await fsp.rm(tempRoot, { recursive: true, force: true });
+    }
+    return await finishInstall(binaryPath, version, target, install, downloaded);
   } finally {
-    await fsp.rm(tempRoot, { recursive: true, force: true });
+    await releaseLock();
   }
-  return finishInstall(binaryPath, version, target, install, true);
 }
 
 async function runBinary(binaryPath, args) {
@@ -581,4 +722,17 @@ if (require.main === module) {
   });
 }
 
-module.exports = { defaultVeraHome, shimContents, shimTarget, detectMusl, fetchText, downloadFile, extractArchive, ensureBinaryInstalled, createShim, runBinary };
+module.exports = {
+  defaultVeraHome,
+  shimContents,
+  shimTarget,
+  detectMusl,
+  resolveTarget,
+  validateUrl,
+  fetchText,
+  downloadFile,
+  extractArchive,
+  ensureBinaryInstalled,
+  createShim,
+  runBinary,
+};
