@@ -71,6 +71,14 @@ fn store_notice(key: PathBuf, notice: Option<String>) {
     });
 }
 
+/// Remove any cached staleness result for `repo` so the next tool call
+/// observes the updated index immediately instead of waiting for `STALENESS_TTL`.
+pub fn invalidate_repo(repo: &Path) {
+    let key = cache_key(repo);
+    let mut guard = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    guard.retain(|cached| cached.repo != key);
+}
+
 /// Stale-index notice for `repo`, rescanning at most once per `STALENESS_TTL`.
 ///
 /// A scan failure is not a tool failure: it is logged and treated as fresh.
@@ -149,6 +157,13 @@ mod tests {
             notice_for_repo(first.path()).as_deref(),
             Some(cached.as_str()),
             "a second repository's check must not evict the first repository's cached scan"
+        );
+
+        invalidate_repo(first.path());
+        assert_eq!(
+            notice_for_repo(first.path()),
+            None,
+            "invalidating a repository must force an immediate rescan"
         );
     }
 }

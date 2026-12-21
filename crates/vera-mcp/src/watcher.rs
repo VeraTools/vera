@@ -4,17 +4,19 @@
 //! index updates after a debounce period. This keeps the index fresh
 //! without requiring manual update calls.
 
-use std::collections::HashSet;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
+use vera_core::CancellationToken;
 use vera_core::config::{IndexingConfig, InferenceBackend, VeraConfig};
 use vera_core::discovery::ExclusionMatcher;
 use vera_core::indexing::UpdateSummary;
+use vera_core::retrieval::search_service::SearchContext;
 use vera_core::storage::metadata::MetadataStore;
 
 /// Debounce interval: wait this long after the last file change before updating.
@@ -22,41 +24,26 @@ const DEBOUNCE_SECS: u64 = 2;
 const MAX_UPDATE_PASSES: usize = 8;
 
 #[derive(Default)]
-struct UpdateState {
-    updating: bool,
+struct WorkerState {
     pending: bool,
+    shutdown: bool,
+    #[cfg(target_os = "linux")]
+    new_dirs: Vec<PathBuf>,
 }
 
-type UpdateStateHandle = Arc<Mutex<UpdateState>>;
-
-/// Mark an event as pending, or claim the right to start an update if none is
-/// currently running.
-fn begin_update(state: &Mutex<UpdateState>) -> bool {
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    if state.updating {
-        state.pending = true;
-        false
-    } else {
-        state.updating = true;
-        state.pending = false;
-        true
-    }
-}
-
-#[cfg(test)]
-fn mark_update_pending(state: &Mutex<UpdateState>) {
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    if state.updating {
-        state.pending = true;
-    }
-}
+type WorkerSignal = Arc<(Mutex<WorkerState>, Condvar)>;
+type DebouncerSlot =
+    Arc<Mutex<Option<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>>>>;
 
 /// Runs one incremental update. Built once per watcher and reused across cycles,
-/// so the tokio runtime and the embedding model are paid for once rather than
-/// per debounce window.
+/// so the embedding model is paid for once rather than per debounce window.
 trait IncrementalUpdate: Send + Sync {
-    fn update(&self, repo_path: &Path, config: &VeraConfig)
-    -> Result<UpdateSummary, anyhow::Error>;
+    fn update(
+        &self,
+        repo_path: &Path,
+        config: &VeraConfig,
+        cancel: &CancellationToken,
+    ) -> Result<UpdateSummary, anyhow::Error>;
 }
 
 type Engine = Arc<dyn IncrementalUpdate>;
@@ -94,6 +81,9 @@ impl SharedEngine {
         {
             return Ok(Arc::clone(&cached.engine));
         }
+        // Drop the old engine before building its replacement so two local
+        // embedding models never coexist in VRAM or RAM.
+        *guard = None;
         let engine = (self.build)(runtime)?;
         *guard = Some(CachedEngine {
             provider_identity: runtime.provider_identity.clone(),
@@ -103,30 +93,49 @@ impl SharedEngine {
     }
 }
 
-/// The production engine: one tokio runtime and one embedding provider for a
-/// single effective provider identity.
+/// The production engine: shares the process-wide Tokio runtime and cached
+/// `SearchContext` embedding provider so watchers never duplicate models or
+/// thread pools.
 struct EmbeddingUpdateEngine {
-    runtime: tokio::runtime::Runtime,
-    provider: Option<vera_core::embedding::DynamicProvider>,
+    context: Option<Arc<SearchContext>>,
+    fallback_provider: Option<vera_core::embedding::DynamicProvider>,
     model_name: String,
 }
 
 impl EmbeddingUpdateEngine {
     fn build(runtime_config: &WatchRuntime) -> Result<Self, anyhow::Error> {
-        let runtime = tokio::runtime::Runtime::new()?;
-        let (provider, model_name) = if runtime_config.full_text_only {
-            (None, String::new())
-        } else {
-            let (provider, model_name) =
-                runtime.block_on(vera_core::embedding::create_dynamic_provider(
-                    &runtime_config.config,
-                    runtime_config.backend,
-                ))?;
-            (Some(provider), model_name)
-        };
+        let runtime =
+            crate::tools::runtime::shared_runtime().map_err(|err| anyhow::anyhow!(err))?;
+        if runtime_config.full_text_only {
+            return Ok(Self {
+                context: None,
+                fallback_provider: None,
+                model_name: String::new(),
+            });
+        }
+        let context = crate::tools::runtime::shared_search_context_for_watcher(
+            &runtime_config.config,
+            runtime_config.backend,
+        )?;
+        if context.embedding_provider().is_some()
+            && let Some(model_name) = context.model_name().map(str::to_string)
+        {
+            return Ok(Self {
+                context: Some(context),
+                fallback_provider: None,
+                model_name,
+            });
+        }
+        // Surface the real provider construction error when the shared context
+        // degraded to BM25-only (e.g., missing credentials or model files).
+        let (provider, model_name) =
+            runtime.block_on(vera_core::embedding::create_dynamic_provider(
+                &runtime_config.config,
+                runtime_config.backend,
+            ))?;
         Ok(Self {
-            runtime,
-            provider,
+            context: None,
+            fallback_provider: Some(provider),
             model_name,
         })
     }
@@ -137,31 +146,79 @@ impl IncrementalUpdate for EmbeddingUpdateEngine {
         &self,
         repo_path: &Path,
         config: &VeraConfig,
+        cancel: &CancellationToken,
     ) -> Result<UpdateSummary, anyhow::Error> {
-        self.runtime.block_on(
+        let runtime =
+            crate::tools::runtime::shared_runtime().map_err(|err| anyhow::anyhow!(err))?;
+        if let Some(context) = &self.context
+            && let Some(provider) = context.embedding_provider()
+        {
+            return runtime.block_on(
+                vera_core::indexing::update_repository_with_options_and_progress_and_cancellation(
+                    repo_path,
+                    Some(provider),
+                    config,
+                    &self.model_name,
+                    &vera_core::indexing::UpdateOptions::default(),
+                    |_| {},
+                    cancel,
+                ),
+            );
+        }
+        runtime.block_on(
             vera_core::indexing::update_repository_with_options_and_progress_and_cancellation(
                 repo_path,
-                self.provider.as_ref(),
+                self.fallback_provider.as_ref(),
                 config,
                 &self.model_name,
                 &vera_core::indexing::UpdateOptions::default(),
                 |_| {},
-                &vera_core::CancellationToken::new(),
+                cancel,
             ),
         )
     }
 }
 
-/// Handle to a running file watcher. Dropping it stops the watcher.
+/// Handle to a running file watcher. Dropping it stops the watcher, cancels
+/// any in-flight incremental update cooperatively, and joins the worker thread.
 pub struct WatchHandle {
-    _watcher: notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>,
+    debouncer: DebouncerSlot,
+    cancellation: CancellationToken,
+    worker_state: WorkerSignal,
+    worker_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WatchHandle {
+    fn drop(&mut self) {
+        // Stop filesystem notifications first so no new events arrive.
+        let debouncer = self
+            .debouncer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(debouncer);
+
+        // Cooperatively cancel any running incremental update.
+        self.cancellation.cancel();
+
+        // Wake the supervised worker thread and wait for it to finish cleanly.
+        {
+            let (lock, cvar) = &*self.worker_state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Start watching a project directory for file changes.
 ///
 /// When changes are detected (after debouncing), triggers an incremental
-/// index update in a background thread. Returns a handle that keeps the
-/// watcher alive; drop it to stop watching.
+/// index update on a supervised background worker thread. Returns a handle
+/// that keeps the watcher alive; drop it to stop watching cleanly.
 pub fn start_watching(repo_path: &Path) -> Result<WatchHandle, String> {
     start_watching_internal(repo_path, false)
 }
@@ -235,31 +292,25 @@ fn start_watching_with_runtime(
     let idx_dir = vera_core::indexing::index_dir(&repo_path);
     if !idx_dir.exists() {
         // This error surfaces to both audiences: `vera watch` (CLI) and the
-        // MCP `start_watch` tool, so it cannot assume MCP wording.
+        // MCP server, so it cannot assume MCP wording.
         return Err(
             "No index found. Run `vera index` (CLI) or call search_code (MCP) first to auto-index."
                 .to_string(),
         );
     }
 
-    ExclusionMatcher::new(&repo_path, indexing)
+    let initial_exclusions = ExclusionMatcher::new(&repo_path, indexing)
         .map_err(|e| format!("Failed to build watcher exclusions: {e:#}"))?;
 
-    // The index directory is filtered on its own, never through `exclusions`:
-    // an update cycle writes into it, so a watcher that reacts to those writes
-    // re-triggers itself. `no_default_excludes`, or a stored `default_excludes`
-    // without `.vera`, would switch that guard off. The same applies to the
-    // `.vera.build`/`.vera.old` staging siblings a full index swaps through.
     let index_dir = idx_dir.clone();
-
-    let update_state = Arc::new(Mutex::new(UpdateState::default()));
-    let update_state_clone = Arc::clone(&update_state);
+    let worker_state: WorkerSignal = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
+    let callback_state = Arc::clone(&worker_state);
     let repo_clone = repo_path.clone();
     let engine = Arc::new(SharedEngine {
         build,
         cached: Mutex::new(None),
     });
-    let resolve_runtime = Arc::clone(&resolve);
+    let resolve_callback = Arc::clone(&resolve);
 
     let mut debouncer = new_debouncer(
         debounce,
@@ -275,16 +326,14 @@ fn start_watching_with_runtime(
             let events: Vec<_> = events
                 .into_iter()
                 .filter(|e| {
-                    e.kind == DebouncedEventKind::Any
-                        && !vera_core::indexing::pipeline::path_in_index_artifacts(
-                            &index_dir, &e.path,
-                        )
+                    e.kind == DebouncedEventKind::Any && !is_index_artifact(&index_dir, &e.path)
                 })
                 .collect();
             if events.is_empty() {
                 return;
             }
-            let runtime = match resolve_runtime() {
+
+            let runtime = match resolve_callback() {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     warn!(error = %error, "Failed to resolve watcher runtime configuration");
@@ -298,61 +347,189 @@ fn start_watching_with_runtime(
                     return;
                 }
             };
-            let mut tracked_paths = None;
 
-            // Ignore the index directory always (including the `.vera.build`
-            // and `.vera.old` staging siblings a full index swaps in and
-            // out), plus the directories indexing would not walk anyway
-            // (target, node_modules, ...). A build churning target/ used to
-            // start a full update cycle per debounce window.
+            #[cfg(target_os = "linux")]
+            let created_dirs: Vec<PathBuf> = events
+                .iter()
+                .filter_map(|e| {
+                    (e.path.is_dir()
+                        && !is_index_artifact(&index_dir, &e.path)
+                        && !is_git_dir(&e.path)
+                        && !exclusions.is_excluded(&e.path))
+                    .then(|| e.path.clone())
+                })
+                .collect();
+
+            let mut metadata_store: Option<Option<MetadataStore>> = None;
+
             let has_relevant_changes = events.iter().any(|e| {
                 is_relevant_change(&e.path, &exclusions, || {
-                    tracked_paths
-                        .get_or_insert_with(|| load_tracked_paths(&index_dir, &repo_clone))
-                        .contains(&e.path)
+                    is_path_tracked(&mut metadata_store, &index_dir, &repo_clone, &e.path)
                 })
             });
 
-            if !has_relevant_changes {
+            let (lock, cvar) = &*callback_state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
                 return;
             }
 
-            // Coalesce events that arrive while an update is running. The
-            // completion path consumes this flag and performs a trailing pass.
-            if !begin_update(&update_state_clone) {
-                debug!("Skipping auto-update: previous update still running");
-                if progress_logs {
-                    eprintln!(
-                        "[watch] update already running, changes will be picked up next cycle"
-                    );
+            let mut should_notify = false;
+            #[cfg(target_os = "linux")]
+            if !created_dirs.is_empty() {
+                state.new_dirs.extend(created_dirs);
+                should_notify = true;
+            }
+
+            if has_relevant_changes {
+                if !state.pending && progress_logs {
+                    eprintln!("[watch] file changes detected, scheduling incremental update");
                 }
-                return;
+                state.pending = true;
+                should_notify = true;
             }
 
-            if progress_logs {
-                eprintln!("[watch] file changes detected, starting incremental update");
+            if should_notify {
+                cvar.notify_one();
             }
-
-            let repo = repo_clone.clone();
-            let state = Arc::clone(&update_state_clone);
-            let engine = Arc::clone(&engine);
-
-            let resolve = Arc::clone(&resolve_runtime);
-            spawn_update_worker(engine, repo, runtime, resolve, state, progress_logs);
         },
     )
     .map_err(|e| format!("Failed to create file watcher: {e}"))?;
 
-    debouncer
-        .watcher()
-        .watch(&repo_path, notify::RecursiveMode::Recursive)
-        .map_err(|e| watch_failure_message(&repo_path, &e))?;
+    register_watches(&mut debouncer, &repo_path, &idx_dir, &initial_exclusions)?;
+
+    let debouncer_slot: DebouncerSlot = Arc::new(Mutex::new(Some(debouncer)));
+    let cancellation = CancellationToken::new();
+
+    // Perform an initial freshness check after watches are registered so files
+    // edited before watcher registration are caught without loading models when
+    // the index is already fresh.
+    if vera_core::indexing::detect_staleness(&repo_path, indexing)
+        .is_ok_and(|freshness| freshness.is_stale())
+    {
+        let (lock, cvar) = &*worker_state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = true;
+        cvar.notify_one();
+    }
+
+    let worker_thread = spawn_supervised_worker(
+        engine,
+        repo_path.clone(),
+        idx_dir,
+        resolve,
+        Arc::clone(&worker_state),
+        Arc::clone(&debouncer_slot),
+        cancellation.clone(),
+        progress_logs,
+    )
+    .map_err(|e| format!("Failed to spawn file watcher worker thread: {e}"))?;
 
     info!(path = %repo_path.display(), "Started file watcher for auto-indexing");
 
     Ok(WatchHandle {
-        _watcher: debouncer,
+        debouncer: debouncer_slot,
+        cancellation,
+        worker_state,
+        worker_thread: Some(worker_thread),
     })
+}
+
+/// Register filesystem watches on `repo_path`.
+///
+/// On Linux (`inotify`), registering a single recursive watch on `repo_path`
+/// adds an inotify watch for every subdirectory inside `target/`,
+/// `node_modules/`, `.git/`, and `.vera/`, frequently exhausting
+/// `fs.inotify.max_user_watches`. Instead, walk only non-excluded directories
+/// and watch each non-recursively. On macOS (`FSEvents`) and Windows
+/// (`ReadDirectoryChangesW`), a single recursive watch uses one OS handle.
+fn register_watches(
+    debouncer: &mut notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>,
+    repo_path: &Path,
+    idx_dir: &Path,
+    exclusions: &ExclusionMatcher,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        for dir in collect_watch_directories(repo_path, idx_dir, exclusions) {
+            debouncer
+                .watcher()
+                .watch(&dir, notify::RecursiveMode::NonRecursive)
+                .map_err(|e| watch_failure_message(repo_path, &e))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (idx_dir, exclusions);
+        debouncer
+            .watcher()
+            .watch(repo_path, notify::RecursiveMode::Recursive)
+            .map_err(|e| watch_failure_message(repo_path, &e))
+    }
+}
+
+/// Walk `root` and collect all non-excluded, non-artifact, non-symlink
+/// directories to watch on per-directory watch backends (Linux `inotify`).
+#[cfg_attr(not(target_os = "linux"), cfg(test))]
+fn collect_watch_directories(
+    root: &Path,
+    idx_dir: &Path,
+    exclusions: &ExclusionMatcher,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        dirs.push(dir.clone());
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if is_index_artifact(idx_dir, &path)
+                || is_git_dir(&path)
+                || exclusions.is_excluded(&path)
+            {
+                continue;
+            }
+            stack.push(path);
+        }
+    }
+    dirs
+}
+
+#[cfg_attr(not(target_os = "linux"), cfg(test))]
+fn is_git_dir(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some(".git")
+}
+
+/// True when `path` belongs to `.vera`, its staging/checkpoint siblings
+/// (`.vera.build`, `.vera.old`, `.vera.resume`), or its lock file (`.vera.lock`).
+///
+/// Filtered independently of `ExclusionMatcher` so `no_default_excludes` or
+/// custom excludes can never cause an infinite watcher self-trigger loop.
+fn is_index_artifact(idx_dir: &Path, path: &Path) -> bool {
+    if vera_core::indexing::pipeline::path_in_index_artifacts(idx_dir, path) {
+        return true;
+    }
+    let Some(name) = idx_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lock_path = idx_dir.with_file_name(format!("{name}.lock"));
+    path.starts_with(&lock_path)
+}
+
+fn is_ignore_policy_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some(".veraignore" | ".gitignore")
+    )
 }
 
 fn resolve_watch_runtime() -> Result<WatchRuntime, anyhow::Error> {
@@ -387,12 +564,14 @@ fn resolve_watch_runtime() -> Result<WatchRuntime, anyhow::Error> {
             (String::new(), String::new())
         }
     };
+    let stable_gpu_mem_limit = if std::env::var_os("VERA_GPU_MEM_LIMIT_MB").is_some() {
+        config.embedding.gpu_mem_limit_mb
+    } else {
+        0
+    };
     let provider_identity = format!(
-        "{backend}|endpoint={endpoint}|model={model_name}|query_prefix={query_prefix}|document_prefix={document_prefix}|timeout={}|retries={}|gpu_mem_limit={}|low_vram={}",
-        config.embedding.timeout_secs,
-        config.embedding.max_retries,
-        config.embedding.gpu_mem_limit_mb,
-        config.embedding.low_vram,
+        "{backend}|endpoint={endpoint}|model={model_name}|query_prefix={query_prefix}|document_prefix={document_prefix}|timeout={}|retries={}|gpu_mem_limit={stable_gpu_mem_limit}|low_vram={}",
+        config.embedding.timeout_secs, config.embedding.max_retries, config.embedding.low_vram,
     );
     Ok(WatchRuntime {
         config,
@@ -402,27 +581,54 @@ fn resolve_watch_runtime() -> Result<WatchRuntime, anyhow::Error> {
     })
 }
 
-fn load_tracked_paths(idx_dir: &Path, repo_path: &Path) -> HashSet<std::path::PathBuf> {
-    let metadata_path = idx_dir.join("metadata.db");
-    let Ok(metadata) = MetadataStore::open_existing(&metadata_path) else {
-        return HashSet::new();
-    };
-    metadata
-        .tracked_files()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|path| repo_path.join(path))
-        .collect()
+/// Convert an event path under `repo_path` into the forward-slash relative path
+/// stored in `MetadataStore`.
+fn relative_metadata_path(repo_path: &Path, event_path: &Path) -> Option<String> {
+    let rel = event_path.strip_prefix(repo_path).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
-/// Keep excluded descendants quiet, but let a path that was indexed before it
-/// became excluded reach the incremental scan so its old rows can be purged.
+/// Targeted SQLite point lookup against `metadata.db` instead of loading every
+/// tracked file in the repository.
+fn is_path_tracked(
+    metadata_slot: &mut Option<Option<MetadataStore>>,
+    idx_dir: &Path,
+    repo_path: &Path,
+    event_path: &Path,
+) -> bool {
+    let Some(rel) = relative_metadata_path(repo_path, event_path) else {
+        return false;
+    };
+    let store = metadata_slot.get_or_insert_with(|| {
+        let metadata_path = idx_dir.join("metadata.db");
+        MetadataStore::open_existing(&metadata_path).ok()
+    });
+    store
+        .as_ref()
+        .is_some_and(|metadata| metadata.get_file_hash(&rel).ok().flatten().is_some())
+}
+
+/// Keep excluded descendants quiet, but let ignore-policy files (`.veraignore`,
+/// `.gitignore`) and paths that were indexed before becoming excluded reach
+/// the incremental scan so old rows can be purged or newly unignored files can
+/// be indexed.
 fn is_relevant_change(
     path: &Path,
     exclusions: &ExclusionMatcher,
     is_tracked: impl FnOnce() -> bool,
 ) -> bool {
-    !exclusions.is_excluded(path) || path.is_dir() || is_tracked()
+    is_ignore_policy_file(path) || !exclusions.is_excluded(path) || is_tracked()
 }
 
 /// Describe a failed `watch()` call, with the remedy for the one failure mode
@@ -440,92 +646,203 @@ fn watch_failure_message(repo_path: &Path, error: &notify::Error) -> String {
     format!("Failed to watch directory: {error}")
 }
 
-/// Run an update and any coalesced trailing passes, with a bound so a noisy
-/// filesystem cannot keep one worker alive forever.
-fn spawn_update_worker(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal watcher worker setup passes distinct owned handles without introducing a wrapper struct."
+)]
+fn spawn_supervised_worker(
     engine: Arc<SharedEngine>,
-    repo: std::path::PathBuf,
-    runtime: WatchRuntime,
+    repo: PathBuf,
+    idx_dir: PathBuf,
     resolve: RuntimeResolver,
-    state: UpdateStateHandle,
+    worker_state: WorkerSignal,
+    debouncer: DebouncerSlot,
+    cancellation: CancellationToken,
     progress_logs: bool,
-) {
-    std::thread::spawn(move || {
-        if run_incremental_update(&engine, &repo, &runtime, &state, progress_logs) {
-            // Pick up saved configuration changes made during a long busy period.
-            let runtime = resolve().unwrap_or_else(|error| {
-                warn!(error = %error, "Failed to refresh watcher runtime configuration");
-                runtime
-            });
-            spawn_update_worker(engine, repo, runtime, resolve, state, progress_logs);
-        }
-    });
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("vera-watcher-worker".to_string())
+        .spawn(move || {
+            run_worker_loop(
+                &engine,
+                &repo,
+                &idx_dir,
+                &resolve,
+                &worker_state,
+                &debouncer,
+                &cancellation,
+                progress_logs,
+            );
+        })
 }
 
-/// Returns whether a new bounded worker must continue the pending update.
-fn run_incremental_update(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Worker loop operates on distinct borrowed components owned by the supervised thread."
+)]
+fn run_worker_loop(
     engine: &SharedEngine,
     repo_path: &Path,
-    runtime: &WatchRuntime,
-    state: &UpdateStateHandle,
+    idx_dir: &Path,
+    resolve: &RuntimeResolver,
+    worker_state: &WorkerSignal,
+    debouncer: &DebouncerSlot,
+    cancellation: &CancellationToken,
     progress_logs: bool,
-) -> bool {
-    for pass in 0..MAX_UPDATE_PASSES {
-        debug!(path = %repo_path.display(), pass = pass + 1, "Auto-update triggered by file changes");
+) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (idx_dir, debouncer);
 
-        let result = engine
-            .get(runtime)
-            .and_then(|engine| engine.update(repo_path, &runtime.config));
+    let mut last_runtime: Option<WatchRuntime> = None;
 
-        match result {
-            Ok(summary) => {
-                let changed = summary.files_modified + summary.files_added + summary.files_deleted;
-                if changed > 0 {
-                    info!(
-                        modified = summary.files_modified,
-                        added = summary.files_added,
-                        deleted = summary.files_deleted,
-                        "Auto-update complete"
+    loop {
+        #[cfg(target_os = "linux")]
+        let dirs_to_watch: Vec<PathBuf>;
+
+        let should_update = {
+            let (lock, cvar) = &**worker_state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if state.pending || !state.new_dirs.is_empty() {
+                    break;
+                }
+                #[cfg(not(target_os = "linux"))]
+                if state.pending {
+                    break;
+                }
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                dirs_to_watch = std::mem::take(&mut state.new_dirs);
+            }
+            let pending = state.pending;
+            state.pending = false;
+            pending
+        };
+
+        let runtime = match resolve() {
+            Ok(runtime) => {
+                last_runtime = Some(runtime.clone());
+                runtime
+            }
+            Err(error) => {
+                warn!(error = %error, "Failed to refresh watcher runtime configuration");
+                let Some(prev) = last_runtime.clone() else {
+                    continue;
+                };
+                prev
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        if !dirs_to_watch.is_empty()
+            && let Ok(exclusions) = ExclusionMatcher::new(repo_path, &runtime.config.indexing)
+        {
+            let mut guard = debouncer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(debouncer) = guard.as_mut() {
+                for root_dir in dirs_to_watch {
+                    if !root_dir.is_dir() {
+                        continue;
+                    }
+                    for dir in collect_watch_directories(&root_dir, idx_dir, &exclusions) {
+                        if let Err(err) = debouncer
+                            .watcher()
+                            .watch(&dir, notify::RecursiveMode::NonRecursive)
+                        {
+                            warn!(path = %dir.display(), error = %err, "Failed to watch new directory");
+                        }
+                    }
+                }
+            }
+        }
+
+        if !should_update {
+            continue;
+        }
+
+        for pass in 0..MAX_UPDATE_PASSES {
+            if cancellation.is_cancelled() {
+                return;
+            }
+            debug!(path = %repo_path.display(), pass = pass + 1, "Auto-update triggered by file changes");
+
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                engine
+                    .get(&runtime)
+                    .and_then(|engine| engine.update(repo_path, &runtime.config, cancellation))
+            }));
+
+            match outcome {
+                Ok(Ok(summary)) => {
+                    crate::staleness::invalidate_repo(repo_path);
+                    let changed =
+                        summary.files_modified + summary.files_added + summary.files_deleted;
+                    if changed > 0 {
+                        info!(
+                            modified = summary.files_modified,
+                            added = summary.files_added,
+                            deleted = summary.files_deleted,
+                            "Auto-update complete"
+                        );
+                        if progress_logs {
+                            eprintln!(
+                                "[watch] update complete: {} modified, {} added, {} deleted",
+                                summary.files_modified, summary.files_added, summary.files_deleted
+                            );
+                        }
+                    } else {
+                        debug!("Auto-update: no changes detected");
+                        if progress_logs {
+                            eprintln!("[watch] no indexable changes detected");
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
+                    warn!(error = %e, "Auto-update failed");
+                    if progress_logs {
+                        eprintln!("[watch] update failed: {e}");
+                    }
+                }
+                Err(_) => {
+                    error!(
+                        path = %repo_path.display(),
+                        "Auto-update panicked; watcher recovered and will handle future changes"
                     );
                     if progress_logs {
-                        eprintln!(
-                            "[watch] update complete: {} modified, {} added, {} deleted",
-                            summary.files_modified, summary.files_added, summary.files_deleted
-                        );
-                    }
-                } else {
-                    debug!("Auto-update: no changes detected");
-                    if progress_logs {
-                        eprintln!("[watch] no indexable changes detected");
+                        eprintln!("[watch] update panicked; watcher recovered");
                     }
                 }
             }
-            Err(e) => {
-                warn!(error = %e, "Auto-update failed");
-                if progress_logs {
-                    eprintln!("[watch] update failed: {e}");
-                }
-            }
-        }
 
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.pending {
-            state.updating = false;
-            return false;
-        }
-        if pass + 1 == MAX_UPDATE_PASSES {
-            warn!(
-                path = %repo_path.display(),
-                limit = MAX_UPDATE_PASSES,
-                "Auto-update reached trailing pass limit; rescheduling pending changes"
-            );
+            let (lock, _) = &**worker_state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown || cancellation.is_cancelled() {
+                return;
+            }
+            if !state.pending {
+                break;
+            }
+            if pass + 1 == MAX_UPDATE_PASSES {
+                warn!(
+                    path = %repo_path.display(),
+                    limit = MAX_UPDATE_PASSES,
+                    "Auto-update reached trailing pass limit; refreshing runtime before continuing"
+                );
+                // Leave `state.pending = true` so the outer loop refreshes
+                // runtime configuration before starting the next batch.
+                break;
+            }
             state.pending = false;
-            return true;
         }
-        state.pending = false;
     }
-
-    unreachable!("each bounded worker returns after its final pass")
 }
 
 #[cfg(test)]
@@ -574,6 +891,7 @@ impl IncrementalUpdate for BlockingEngine {
         &self,
         _repo_path: &Path,
         _config: &VeraConfig,
+        _cancel: &CancellationToken,
     ) -> Result<UpdateSummary, anyhow::Error> {
         let update_number = self
             .updates
@@ -590,7 +908,7 @@ impl IncrementalUpdate for BlockingEngine {
 #[cfg(test)]
 struct ContinuousEngine {
     updates: Arc<std::sync::atomic::AtomicUsize>,
-    state: UpdateStateHandle,
+    worker_state: WorkerSignal,
 }
 
 #[cfg(test)]
@@ -599,12 +917,16 @@ impl IncrementalUpdate for ContinuousEngine {
         &self,
         _repo_path: &Path,
         _config: &VeraConfig,
+        _cancel: &CancellationToken,
     ) -> Result<UpdateSummary, anyhow::Error> {
         let pass = self
             .updates
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if pass < MAX_UPDATE_PASSES {
-            mark_update_pending(&self.state);
+            let (lock, cvar) = &*self.worker_state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending = true;
+            cvar.notify_one();
         }
         Ok(test_summary())
     }
@@ -623,14 +945,14 @@ fn shared_test_engine(engine: Engine) -> SharedEngine {
 mod tests {
     use super::*;
     use std::future::Future;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use vera_core::config::VeraConfig;
     use vera_core::embedding::{EmbeddingError, EmbeddingProvider};
     use vera_core::indexing::{index_repository, update_repository};
     use vera_core::storage::metadata::MetadataStore;
 
-    const TEST_DEBOUNCE: Duration = Duration::from_millis(300);
+    const TEST_DEBOUNCE: Duration = Duration::from_millis(100);
 
     /// Stands in for the real engine: records that it was built, and how many
     /// update cycles ran through it.
@@ -643,27 +965,30 @@ mod tests {
             &self,
             _repo_path: &Path,
             _config: &VeraConfig,
+            _cancel: &CancellationToken,
         ) -> Result<UpdateSummary, anyhow::Error> {
             self.updates.fetch_add(1, Ordering::SeqCst);
-            Ok(UpdateSummary {
-                embeddings_reused: 0,
-                embedding_requests: 0,
-                embedding_retries: 0,
-                embedding_timeouts: 0,
-                embedding_failed_batches: 0,
-                phase_secs: Default::default(),
-                files_modified: 0,
-                files_added: 0,
-                files_deleted: 0,
-                files_unchanged: 0,
-                files_with_tree_sitter_errors: 0,
-                files_using_tier0_fallback: 0,
-                parse_errors: Vec::new(),
-                files_deferred: 0,
-                files_unreadable: 0,
-                total_chunks: 0,
-                elapsed_secs: 0.0,
-            })
+            Ok(test_summary())
+        }
+    }
+
+    struct PanicOnceEngine {
+        updates: Arc<AtomicUsize>,
+        panicked: AtomicBool,
+    }
+
+    impl IncrementalUpdate for PanicOnceEngine {
+        fn update(
+            &self,
+            _repo_path: &Path,
+            _config: &VeraConfig,
+            _cancel: &CancellationToken,
+        ) -> Result<UpdateSummary, anyhow::Error> {
+            if !self.panicked.swap(true, Ordering::SeqCst) {
+                panic!("simulated watcher update panic");
+            }
+            self.updates.fetch_add(1, Ordering::SeqCst);
+            Ok(test_summary())
         }
     }
 
@@ -680,7 +1005,6 @@ mod tests {
     }
 
     struct IndexingEngine {
-        runtime: tokio::runtime::Runtime,
         config: VeraConfig,
     }
 
@@ -689,8 +1013,10 @@ mod tests {
             &self,
             repo_path: &Path,
             _config: &VeraConfig,
+            _cancel: &CancellationToken,
         ) -> Result<UpdateSummary, anyhow::Error> {
-            self.runtime.block_on(update_repository(
+            let rt = crate::tools::runtime::shared_runtime().map_err(|e| anyhow::anyhow!(e))?;
+            rt.block_on(update_repository(
                 repo_path,
                 &TestProvider,
                 &self.config,
@@ -702,15 +1028,14 @@ mod tests {
     fn indexing_builder(config: VeraConfig) -> EngineBuilder {
         Arc::new(move |_| {
             Ok(Arc::new(IndexingEngine {
-                runtime: tokio::runtime::Runtime::new()?,
                 config: config.clone(),
             }) as Engine)
         })
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
-        tokio::runtime::Runtime::new()
-            .expect("test runtime")
+        crate::tools::runtime::shared_runtime()
+            .expect("shared test runtime")
             .block_on(future)
     }
 
@@ -728,14 +1053,17 @@ mod tests {
                 &runtime.config,
                 "",
                 |_| {},
-                &vera_core::CancellationToken::new(),
+                &CancellationToken::new(),
             ),
         )
         .unwrap();
         let engine = EmbeddingUpdateEngine::build(&runtime).unwrap();
-        assert!(engine.provider.is_none());
+        assert!(engine.context.is_none());
+        assert!(engine.fallback_provider.is_none());
         std::fs::write(&source, "pub fn updated() {}\n").unwrap();
-        let summary = engine.update(dir.path(), &runtime.config).unwrap();
+        let summary = engine
+            .update(dir.path(), &runtime.config, &CancellationToken::new())
+            .unwrap();
         assert_eq!(summary.files_modified, 1);
         let index_dir = vera_core::indexing::index_dir(dir.path());
         assert!(vera_core::indexing::is_full_text_only(&index_dir).unwrap());
@@ -766,45 +1094,93 @@ mod tests {
             if predicate() {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(20));
         }
         predicate()
     }
 
-    /// Prove the watcher observes an indexable change and return the settled
-    /// update-cycle count as a baseline. Under load a single write can split
-    /// across debounce windows and legitimately run a trailing pass, so
-    /// callers compare against this baseline instead of asserting an absolute
-    /// cycle count.
-    fn write_and_settle(path: &std::path::Path, updates: &AtomicUsize) -> usize {
+    fn write_and_settle(path: &Path, updates: &AtomicUsize) -> usize {
         std::fs::write(path, "fn real() {}").expect("write");
         assert!(
             wait_until(Duration::from_secs(10), || updates.load(Ordering::SeqCst)
                 >= 1),
             "an indexable change must trigger an update cycle"
         );
-        // Absorb any debounce-split trailing pass before the baseline is read.
-        std::thread::sleep(TEST_DEBOUNCE * 6);
+        std::thread::sleep(TEST_DEBOUNCE * 4);
         updates.load(Ordering::SeqCst)
     }
 
     #[test]
-    fn tracked_paths_are_only_needed_for_excluded_files() {
+    fn tracked_paths_are_only_needed_for_excluded_entries_and_veraignore_always_triggers() {
         let repo = repo_fixture();
-        let exclusions = ExclusionMatcher::new(repo.path(), &IndexingConfig::default()).unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let exclusions = ExclusionMatcher::new(&root, &IndexingConfig::default()).unwrap();
+
         assert!(is_relevant_change(
-            &repo.path().join("src/lib.rs"),
+            &root.join("src/lib.rs"),
             &exclusions,
-            || panic!("tracked paths must stay unloaded")
+            || { panic!("non-excluded files must not consult tracked paths") }
         ));
         assert!(is_relevant_change(
-            &repo.path().join("target"),
+            &root.join(".veraignore"),
             &exclusions,
-            || panic!("directories do not need tracked paths")
+            || panic!(".veraignore edits must always be relevant")
         ));
-        let excluded_file = repo.path().join("target/deleted.rs");
+        // Excluded directories like `target` must NOT blindly bypass exclusions;
+        // they only trigger an update if that path was previously tracked as a file.
+        assert!(!is_relevant_change(
+            &root.join("target"),
+            &exclusions,
+            || false
+        ));
+        assert!(is_relevant_change(
+            &root.join("target"),
+            &exclusions,
+            || true
+        ));
+
+        let excluded_file = root.join("target/deleted.rs");
         assert!(is_relevant_change(&excluded_file, &exclusions, || true));
         assert!(!is_relevant_change(&excluded_file, &exclusions, || false));
+    }
+
+    #[test]
+    fn index_artifact_filter_excludes_vera_lock_and_staging_siblings() {
+        let repo = repo_fixture();
+        let root = repo.path().canonicalize().unwrap();
+        let idx_dir = vera_core::indexing::index_dir(&root);
+
+        assert!(is_index_artifact(&idx_dir, &root.join(".vera/metadata.db")));
+        assert!(is_index_artifact(&idx_dir, &root.join(".vera.lock")));
+        assert!(is_index_artifact(&idx_dir, &root.join(".vera.build/a")));
+        assert!(is_index_artifact(&idx_dir, &root.join(".vera.old/b")));
+        assert!(is_index_artifact(&idx_dir, &root.join(".vera.resume/c")));
+        assert!(!is_index_artifact(&idx_dir, &root.join("src/lib.rs")));
+    }
+
+    #[test]
+    fn collect_watch_directories_skips_excluded_git_and_index_dirs() {
+        let repo = repo_fixture();
+        let root = repo.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+
+        let idx_dir = vera_core::indexing::index_dir(&root);
+        let exclusions = ExclusionMatcher::new(&root, &IndexingConfig::default()).unwrap();
+        let dirs = collect_watch_directories(&root, &idx_dir, &exclusions);
+
+        assert!(dirs.contains(&root));
+        assert!(dirs.contains(&root.join("src")));
+        assert!(dirs.contains(&root.join("src/nested")));
+        assert!(!dirs.iter().any(|d| d.starts_with(root.join("target"))));
+        assert!(
+            !dirs
+                .iter()
+                .any(|d| d.starts_with(root.join("node_modules")))
+        );
+        assert!(!dirs.iter().any(|d| d.starts_with(root.join(".git"))));
+        assert!(!dirs.iter().any(|d| d.starts_with(root.join(".vera"))));
     }
 
     #[test]
@@ -817,75 +1193,162 @@ mod tests {
             first_started: Arc::clone(&first_started),
             release: Arc::clone(&release),
         });
-        let shared = shared_test_engine(engine);
-        let state = Arc::new(Mutex::new(UpdateState::default()));
-        assert!(begin_update(&state));
-        let runtime = test_runtime();
-        let worker_state = Arc::clone(&state);
-        let worker = std::thread::spawn(move || {
-            run_incremental_update(
-                &shared,
-                Path::new("/tmp/test-repo"),
-                &runtime,
-                &worker_state,
-                false,
-            );
-        });
+        let shared = Arc::new(shared_test_engine(engine));
+        let worker_state: WorkerSignal =
+            Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
+        let cancel = CancellationToken::new();
+        let debouncer: DebouncerSlot = Arc::new(Mutex::new(None));
+        let resolve: RuntimeResolver = Arc::new(|| Ok(test_runtime()));
 
+        let worker = spawn_supervised_worker(
+            shared,
+            PathBuf::from("/tmp/test-repo"),
+            PathBuf::from("/tmp/test-repo/.vera"),
+            resolve,
+            Arc::clone(&worker_state),
+            debouncer,
+            cancel.clone(),
+            false,
+        )
+        .unwrap();
+
+        {
+            let (lock, cvar) = &*worker_state;
+            lock.lock().unwrap().pending = true;
+            cvar.notify_one();
+        }
         first_started.wait();
-        assert!(
-            !begin_update(&state),
-            "the mid-update event must be coalesced"
-        );
+        {
+            let (lock, cvar) = &*worker_state;
+            lock.lock().unwrap().pending = true;
+            cvar.notify_one();
+        }
         release.wait();
-        worker.join().expect("update worker");
 
+        assert!(wait_until(Duration::from_secs(5), || {
+            updates.load(Ordering::SeqCst) == 2 && !worker_state.0.lock().unwrap().pending
+        }));
+
+        cancel.cancel();
+        {
+            let (lock, cvar) = &*worker_state;
+            lock.lock().unwrap().shutdown = true;
+            cvar.notify_all();
+        }
+        worker.join().expect("update worker");
         assert_eq!(updates.load(Ordering::SeqCst), 2);
-        let state = state.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!state.updating);
-        assert!(!state.pending);
     }
 
     #[test]
-    fn pending_event_at_the_trailing_pass_limit_reschedules_a_worker() {
+    fn pending_event_at_the_trailing_pass_limit_refreshes_runtime_and_continues() {
         let updates = Arc::new(AtomicUsize::new(0));
-        let state = Arc::new(Mutex::new(UpdateState::default()));
+        let worker_state: WorkerSignal =
+            Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
         let engine: Engine = Arc::new(ContinuousEngine {
             updates: Arc::clone(&updates),
-            state: Arc::clone(&state),
+            worker_state: Arc::clone(&worker_state),
         });
         let shared = Arc::new(shared_test_engine(engine));
         let resolves = Arc::new(AtomicUsize::new(0));
-        assert!(begin_update(&state));
+        let resolve: RuntimeResolver = Arc::new({
+            let resolves = Arc::clone(&resolves);
+            move || {
+                resolves.fetch_add(1, Ordering::SeqCst);
+                Ok(test_runtime())
+            }
+        });
+        let cancel = CancellationToken::new();
+        let debouncer: DebouncerSlot = Arc::new(Mutex::new(None));
 
-        spawn_update_worker(
+        let worker = spawn_supervised_worker(
             shared,
-            std::path::PathBuf::from("test-repo"),
-            test_runtime(),
-            Arc::new({
-                let resolves = Arc::clone(&resolves);
-                move || {
-                    resolves.fetch_add(1, Ordering::SeqCst);
-                    Ok(test_runtime())
-                }
-            }),
-            Arc::clone(&state),
+            PathBuf::from("test-repo"),
+            PathBuf::from("test-repo/.vera"),
+            resolve,
+            Arc::clone(&worker_state),
+            debouncer,
+            cancel.clone(),
             false,
-        );
+        )
+        .unwrap();
 
-        assert!(wait_until(Duration::from_secs(5), || !state
-            .lock()
-            .unwrap()
-            .updating));
-        assert_eq!(updates.load(Ordering::SeqCst), MAX_UPDATE_PASSES + 1);
+        {
+            let (lock, cvar) = &*worker_state;
+            lock.lock().unwrap().pending = true;
+            cvar.notify_one();
+        }
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            updates.load(Ordering::SeqCst) == MAX_UPDATE_PASSES + 1
+        }));
         assert_eq!(
             resolves.load(Ordering::SeqCst),
-            1,
-            "reschedule refreshes the runtime"
+            2,
+            "initial wake + trailing-limit refresh each resolve runtime"
         );
-        let state = state.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!state.updating);
-        assert!(!state.pending);
+
+        cancel.cancel();
+        {
+            let (lock, cvar) = &*worker_state;
+            lock.lock().unwrap().shutdown = true;
+            cvar.notify_all();
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn worker_recovers_after_engine_panic_and_processes_next_event() {
+        let updates = Arc::new(AtomicUsize::new(0));
+        let engine: Engine = Arc::new(PanicOnceEngine {
+            updates: Arc::clone(&updates),
+            panicked: AtomicBool::new(false),
+        });
+        let shared = Arc::new(shared_test_engine(engine));
+        let worker_state: WorkerSignal =
+            Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
+        let cancel = CancellationToken::new();
+        let debouncer: DebouncerSlot = Arc::new(Mutex::new(None));
+        let resolve: RuntimeResolver = Arc::new(|| Ok(test_runtime()));
+
+        let worker = spawn_supervised_worker(
+            shared,
+            PathBuf::from("test-repo"),
+            PathBuf::from("test-repo/.vera"),
+            resolve,
+            Arc::clone(&worker_state),
+            debouncer,
+            cancel.clone(),
+            false,
+        )
+        .unwrap();
+
+        // First trigger panics inside engine.update().
+        {
+            let (lock, cvar) = &*worker_state;
+            lock.lock().unwrap().pending = true;
+            cvar.notify_one();
+        }
+        assert!(wait_until(Duration::from_secs(5), || {
+            !worker_state.0.lock().unwrap().pending
+        }));
+
+        // Second trigger must still run cleanly instead of wedging forever.
+        {
+            let (lock, cvar) = &*worker_state;
+            lock.lock().unwrap().pending = true;
+            cvar.notify_one();
+        }
+        assert!(wait_until(Duration::from_secs(5), || {
+            updates.load(Ordering::SeqCst) == 1
+        }));
+
+        cancel.cancel();
+        {
+            let (lock, cvar) = &*worker_state;
+            lock.lock().unwrap().shutdown = true;
+            cvar.notify_all();
+        }
+        worker.join().unwrap();
     }
 
     #[test]
@@ -925,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_rebuilds_when_provider_identity_changes() {
+    fn engine_rebuilds_when_provider_identity_changes_and_drops_old_first() {
         let builds = Arc::new(AtomicUsize::new(0));
         let updates = Arc::new(AtomicUsize::new(0));
         let shared = SharedEngine {
@@ -968,18 +1431,19 @@ mod tests {
         )
         .expect("watcher starts");
 
-        // Presence first: a watcher that never fires would pass the absence
-        // assertion below on its own.
         let baseline = write_and_settle(&repo.path().join("src/real.rs"), &updates);
 
+        // Include creating a new nested directory under target/ to prove
+        // directory churn under excluded subtrees no longer bypasses exclusions.
+        std::fs::create_dir_all(repo.path().join("target/debug/deps")).expect("mkdir");
         for i in 0..5 {
             std::fs::write(
-                repo.path().join(format!("target/debug/artifact{i}.o")),
+                repo.path().join(format!("target/debug/deps/artifact{i}.o")),
                 format!("build output {i}"),
             )
             .expect("write");
         }
-        std::thread::sleep(TEST_DEBOUNCE * 6);
+        std::thread::sleep(TEST_DEBOUNCE * 4);
 
         assert_eq!(
             updates.load(Ordering::SeqCst),
@@ -988,13 +1452,8 @@ mod tests {
         );
     }
 
-    /// An update cycle writes into `.vera`, so a watcher that reacts to those
-    /// writes re-triggers itself forever. The index directory therefore cannot
-    /// be filtered through the configurable exclusions: `no_default_excludes`
-    /// (and a stored `default_excludes` that omits `.vera`) would switch the
-    /// guard off.
     #[test]
-    fn index_writes_never_trigger_updates_even_without_default_excludes() {
+    fn index_writes_and_vera_lock_never_trigger_updates_even_without_default_excludes() {
         let repo = repo_fixture();
         let builds = Arc::new(AtomicUsize::new(0));
         let updates = Arc::new(AtomicUsize::new(0));
@@ -1012,10 +1471,9 @@ mod tests {
         )
         .expect("watcher starts");
 
-        // Presence first: with the default exclusions off, an ordinary source
-        // change must still be seen, or the absence assertion below is vacuous.
         let baseline = write_and_settle(&repo.path().join("src/real.rs"), &updates);
 
+        std::fs::write(repo.path().join(".vera.lock"), "lock").expect("lock write");
         for i in 0..5 {
             std::fs::write(
                 repo.path().join(format!(".vera/chunk{i}.db")),
@@ -1023,18 +1481,15 @@ mod tests {
             )
             .expect("write");
         }
-        std::thread::sleep(TEST_DEBOUNCE * 6);
+        std::thread::sleep(TEST_DEBOUNCE * 4);
 
         assert_eq!(
             updates.load(Ordering::SeqCst),
             baseline,
-            "writes into the index directory must never trigger an update cycle"
+            "writes into the index directory or .vera.lock must never trigger an update cycle"
         );
     }
 
-    /// A full index build swaps staging siblings (`.vera.build`, `.vera.old`)
-    /// next to the live index. Those writes are index-internal too: `Path::
-    /// starts_with` on the live dir does not cover them, so the guard must.
     #[test]
     fn staging_dir_writes_never_trigger_updates() {
         let repo = repo_fixture();
@@ -1062,12 +1517,37 @@ mod tests {
                 .expect("write");
             }
         }
-        std::thread::sleep(TEST_DEBOUNCE * 6);
+        std::thread::sleep(TEST_DEBOUNCE * 4);
 
         assert_eq!(
             updates.load(Ordering::SeqCst),
             baseline,
             "writes into index staging directories must never trigger an update cycle"
+        );
+    }
+
+    #[test]
+    fn initial_stale_repository_triggers_catchup_update_on_start() {
+        let dir = crate::test_support::repo_indexed_as(
+            "pub fn modified_before_watch() {}\n",
+            "pub fn indexed_version() {}\n",
+        );
+        let builds = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(AtomicUsize::new(0));
+
+        let _handle = start_watching_with(
+            dir.path(),
+            false,
+            TEST_DEBOUNCE,
+            &IndexingConfig::default(),
+            counting_builder(Arc::clone(&builds), Arc::clone(&updates)),
+        )
+        .expect("watcher starts");
+
+        assert!(
+            wait_until(Duration::from_secs(5), || updates.load(Ordering::SeqCst)
+                >= 1),
+            "starting a watcher on an already-stale repo must schedule a catch-up update"
         );
     }
 

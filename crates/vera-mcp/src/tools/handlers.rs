@@ -15,11 +15,89 @@ use super::runtime::{
     cached_search_context, ensure_index_and_watcher, keyword_search_context, search_runtime,
 };
 
-/// Default total output budget for MCP responses (chars).
+/// Default total output budget for MCP responses (serialized JSON bytes).
 const MCP_OUTPUT_BUDGET: usize = 20_000;
 
-/// Serialize search results as compact JSON, applying a total character budget.
-/// When `signatures_only` is true, function/class bodies are stripped before output.
+/// Minimum and maximum result counts accepted by MCP tools.
+const MIN_LIMIT: usize = 1;
+const MAX_LIMIT: usize = 200;
+
+/// Maximum context lines before/after each match in `regex_search`.
+const MAX_CONTEXT_LINES: usize = 50;
+
+/// Maximum raw entries accepted in the `repos` array before deduplication.
+const MAX_RAW_REPOS_ARGS: usize = 64;
+
+/// Allowed root directories that MCP `repo` / `repos` / `path` arguments may
+/// target.
+///
+/// By default, requests are restricted to the server's own working directory
+/// (and its ancestor index root, if any). Operators can permit additional
+/// indexed repositories by setting `VERA_MCP_ALLOWED_ROOTS` to a
+/// `PATH`-separated list of directories, or `*` to allow any already-indexed
+/// repository.
+#[derive(Clone, Debug)]
+enum AllowedRoots {
+    WorkspaceOnly,
+    Explicit(Vec<std::path::PathBuf>),
+    Any,
+}
+
+impl AllowedRoots {
+    fn from_env() -> Self {
+        let Some(raw) = std::env::var_os("VERA_MCP_ALLOWED_ROOTS") else {
+            return Self::WorkspaceOnly;
+        };
+        if raw.is_empty() {
+            return Self::WorkspaceOnly;
+        }
+        if raw.to_str().is_some_and(|s| s.trim() == "*") {
+            return Self::Any;
+        }
+        let roots = std::env::split_paths(&raw)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.canonicalize().unwrap_or(p))
+            .collect();
+        Self::Explicit(roots)
+    }
+
+    fn permits(
+        &self,
+        candidate: &std::path::Path,
+        server_root: &std::path::Path,
+        cwd: &std::path::Path,
+    ) -> bool {
+        if candidate.starts_with(server_root) || candidate.starts_with(cwd) {
+            return true;
+        }
+        match self {
+            Self::WorkspaceOnly => false,
+            Self::Explicit(roots) => roots.iter().any(|allowed| candidate.starts_with(allowed)),
+            Self::Any => true,
+        }
+    }
+}
+
+fn clamped_limit(args: &Value, default: usize) -> usize {
+    args.get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .unwrap_or(default)
+        .clamp(MIN_LIMIT, MAX_LIMIT)
+}
+
+fn clamped_context(args: &Value, default: usize) -> usize {
+    args.get("context")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+        .unwrap_or(default)
+        .min(MAX_CONTEXT_LINES)
+}
+
+/// Serialize search results as compact JSON, enforcing `budget` against the
+/// actual serialized JSON byte length (including keys, metadata, and JSON
+/// escape expansion). When `signatures_only` is true, function/class bodies
+/// are stripped before output.
 fn compact_results_json(
     results: &[vera_core::types::SearchResult],
     budget: usize,
@@ -45,7 +123,6 @@ fn compact_results_json_with_repos(
         Vec::new()
     };
 
-    // Build a parallel vec of display content (signature or original).
     let display: Vec<&str> = results
         .iter()
         .enumerate()
@@ -58,7 +135,6 @@ fn compact_results_json_with_repos(
         })
         .collect();
 
-    let mut remaining = budget;
     #[derive(serde::Serialize)]
     struct WithRepo<'a> {
         #[serde(flatten)]
@@ -66,19 +142,39 @@ fn compact_results_json_with_repos(
         #[serde(skip_serializing_if = "Option::is_none")]
         repo: Option<&'a std::path::Path>,
     }
-    let mut compact = Vec::with_capacity(results.len());
+
+    if budget == 0 {
+        let compact: Vec<_> = results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| WithRepo {
+                result: CompactResult {
+                    file_path: &r.file_path,
+                    line_start: r.line_start,
+                    line_end: r.line_end,
+                    content: std::borrow::Cow::Borrowed(display[i]),
+                    symbol_name: r.symbol_name.as_deref(),
+                    symbol_type: r.symbol_type.as_ref(),
+                    part_index: r.part_index,
+                },
+                repo: repos.map(|repos| repos[i]),
+            })
+            .collect();
+        return serde_json::to_string(&compact);
+    }
+
+    let mut out = String::with_capacity(budget.min(4096));
+    out.push('[');
+
     for (i, r) in results.iter().enumerate() {
-        if budget > 0 && remaining == 0 {
+        let comma_len = usize::from(i > 0);
+        // Reserve 1 byte for the closing `]`.
+        let max_item_bytes = budget.saturating_sub(out.len() + comma_len + 1);
+        if max_item_bytes < 2 {
             break;
         }
-        let content = if budget > 0 {
-            let c = truncate_to_budget(display[i], remaining);
-            remaining = remaining.saturating_sub(c.len());
-            c
-        } else {
-            std::borrow::Cow::Borrowed(display[i])
-        };
-        compact.push(WithRepo {
+
+        let make_item = |content| WithRepo {
             result: CompactResult {
                 file_path: &r.file_path,
                 line_start: r.line_start,
@@ -89,9 +185,65 @@ fn compact_results_json_with_repos(
                 part_index: r.part_index,
             },
             repo: repos.map(|repos| repos[i]),
-        });
+        };
+
+        let empty_json = serde_json::to_string(&make_item(std::borrow::Cow::Borrowed("")))?;
+        if empty_json.len() > max_item_bytes {
+            break;
+        }
+
+        let avail_for_content = max_item_bytes - empty_json.len();
+        let mut raw_budget = avail_for_content;
+        let mut item_json =
+            serde_json::to_string(&make_item(truncate_to_budget(display[i], raw_budget)))?;
+
+        // JSON escaping (`\"`, `\n`, `\uXXXX`) can expand content bytes beyond
+        // `raw_budget`. Shrink iteratively until the serialized entry fits.
+        while item_json.len() > max_item_bytes && raw_budget > 0 {
+            let overflow = item_json.len() - max_item_bytes;
+            let next_budget = raw_budget.saturating_sub(overflow.max(raw_budget / 4).max(1));
+            raw_budget = next_budget;
+            item_json =
+                serde_json::to_string(&make_item(truncate_to_budget(display[i], raw_budget)))?;
+        }
+
+        if item_json.len() > max_item_bytes {
+            item_json = empty_json;
+        }
+
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&item_json);
     }
-    serde_json::to_string(&compact)
+
+    out.push(']');
+    Ok(out)
+}
+
+/// Serialize a homogeneous slice as a JSON array capped at `budget` bytes.
+fn budgeted_json_array<T: serde::Serialize>(
+    items: &[T],
+    budget: usize,
+) -> Result<String, serde_json::Error> {
+    if budget == 0 {
+        return serde_json::to_string(items);
+    }
+    let mut out = String::with_capacity(budget.min(4096));
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        let encoded = serde_json::to_string(item)?;
+        let comma_len = usize::from(idx > 0);
+        if out.len() + comma_len + encoded.len() + 1 > budget {
+            break;
+        }
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&encoded);
+    }
+    out.push(']');
+    Ok(out)
 }
 
 /// Wrap serialized results in a tool result, attaching a stale-index notice
@@ -152,14 +304,22 @@ fn degraded_search_notices(
 /// Returns a `ToolCallResult` — either success with JSON content or an
 /// error with a descriptive message. This function never panics.
 pub fn handle_tool_call(name: &str, arguments: &Value) -> ToolCallResult {
+    handle_tool_call_with_roots(name, arguments, &AllowedRoots::from_env())
+}
+
+fn handle_tool_call_with_roots(
+    name: &str,
+    arguments: &Value,
+    allowed_roots: &AllowedRoots,
+) -> ToolCallResult {
     match name {
-        "search_code" => handle_search_code(arguments),
-        "get_stats" => handle_get_stats(arguments),
-        "get_overview" => handle_get_overview(arguments),
-        "regex_search" => handle_regex_search(arguments),
-        "structural_search" => handle_structural_search(arguments),
-        "find_references" => handle_find_references(arguments),
-        "explain_path" => handle_explain_path(arguments),
+        "search_code" => handle_search_code(arguments, allowed_roots),
+        "get_stats" => handle_get_stats(arguments, allowed_roots),
+        "get_overview" => handle_get_overview(arguments, allowed_roots),
+        "regex_search" => handle_regex_search(arguments, allowed_roots),
+        "structural_search" => handle_structural_search(arguments, allowed_roots),
+        "find_references" => handle_find_references(arguments, allowed_roots),
+        "explain_path" => handle_explain_path(arguments, allowed_roots),
         _ => ToolCallResult::error(format!("Unknown tool: {name}")),
     }
 }
@@ -219,11 +379,17 @@ impl Repository {
 }
 
 /// Resolve `repo`, falling back to the legacy `path` argument when `repo` is absent or null.
-fn resolve_repository_or_path(args: &Value) -> Result<Repository, ToolCallResult> {
+fn resolve_repository_or_path(
+    args: &Value,
+    allow_worktree_seed: bool,
+    allowed_roots: &AllowedRoots,
+) -> Result<Repository, ToolCallResult> {
     resolve_repository(
         args.get("repo")
             .filter(|value| !value.is_null())
             .or_else(|| args.get("path")),
+        allow_worktree_seed,
+        allowed_roots,
     )
 }
 
@@ -233,34 +399,29 @@ fn resolve_repository_or_path(args: &Value) -> Result<Repository, ToolCallResult
 /// nearest indexed ancestor, as the CLI does, so a server started in (or a
 /// `repo` naming) a subdirectory uses the existing index instead of
 /// creating a nested one. Only the server's directory may lack an index: it is
-/// auto-indexed on first search.
-fn resolve_repository(repo: Option<&Value>) -> Result<Repository, ToolCallResult> {
+/// auto-indexed on first use of `search_code`, `structural_search`, or
+/// `find_references`.
+fn resolve_repository(
+    repo: Option<&Value>,
+    allow_worktree_seed: bool,
+    allowed_roots: &AllowedRoots,
+) -> Result<Repository, ToolCallResult> {
     let cwd = std::env::current_dir()
         .and_then(|cwd| cwd.canonicalize())
         .map_err(|e| ToolCallResult::error(format!("Failed to get working directory: {e}")))?;
-    resolve_repository_from(&cwd, repo)
+    resolve_repository_from(&cwd, repo, allow_worktree_seed, allowed_roots)
 }
 
 /// [`resolve_repository`] for a server whose canonical working directory is `cwd`.
 fn resolve_repository_from(
     cwd: &std::path::Path,
     repo: Option<&Value>,
+    allow_worktree_seed: bool,
+    allowed_roots: &AllowedRoots,
 ) -> Result<Repository, ToolCallResult> {
-    // Seeding the server's own worktree waits until a request needs it, so an
-    // explicit, already-indexed repository never depends on that seed.
-    let server_root = |seed: bool| -> Result<std::path::PathBuf, ToolCallResult> {
-        if let Some(root) = vera_core::indexing::find_index_root(cwd) {
-            return Ok(root);
-        }
-        let seeded = if seed {
-            super::runtime::seed_worktree_index(cwd)?
-        } else {
-            None
-        };
-        Ok(seeded
-            .or_else(|| vera_core::indexing::find_index_root(cwd))
-            .unwrap_or_else(|| cwd.to_path_buf()))
-    };
+    let server_root_existing =
+        vera_core::indexing::find_index_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+
     let (root, server_root) = match repo.filter(|value| !value.is_null()) {
         Some(value) => {
             let path = value
@@ -275,25 +436,46 @@ fn resolve_repository_from(
                     requested.display()
                 )));
             }
+            if !allowed_roots.permits(&requested, &server_root_existing, cwd) {
+                return Err(ToolCallResult::error(format!(
+                    "Repository {} is outside allowed MCP roots. Set VERA_MCP_ALLOWED_ROOTS to permit additional indexed repositories.",
+                    requested.display()
+                )));
+            }
+            // Explicit `repo` / `repos` arguments never seed linked worktrees:
+            // only an omitted (primary server) repo on an auto-indexing tool may.
             let root = match vera_core::indexing::find_index_root(&requested) {
-                Some(root) => root,
-                // An unindexed linked worktree is seeded from its own main checkout.
-                None => match super::runtime::seed_worktree_index(&requested)? {
-                    Some(root) => root,
-                    None if requested == server_root(false)? => requested,
-                    None => {
+                Some(root) => {
+                    if !allowed_roots.permits(&root, &server_root_existing, cwd) {
                         return Err(ToolCallResult::error(format!(
-                            "No index found at {} or any parent directory. Run `vera index {}` first.",
-                            requested.display(),
-                            requested.display()
+                            "Repository {} is outside allowed MCP roots. Set VERA_MCP_ALLOWED_ROOTS to permit additional indexed repositories.",
+                            root.display()
                         )));
                     }
-                },
+                    root
+                }
+                None if requested == server_root_existing => requested,
+                None => {
+                    return Err(ToolCallResult::error(format!(
+                        "No index found at {} or any parent directory. Run `vera index {}` first.",
+                        requested.display(),
+                        requested.display()
+                    )));
+                }
             };
-            (root, server_root(false)?)
+            (root, server_root_existing)
         }
         None => {
-            let server_root = server_root(true)?;
+            let server_root = if let Some(root) = vera_core::indexing::find_index_root(cwd) {
+                root
+            } else if allow_worktree_seed {
+                let seeded = super::runtime::seed_worktree_index(cwd)?;
+                seeded
+                    .or_else(|| vera_core::indexing::find_index_root(cwd))
+                    .unwrap_or_else(|| cwd.to_path_buf())
+            } else {
+                cwd.to_path_buf()
+            };
             (server_root.clone(), server_root)
         }
     };
@@ -303,31 +485,40 @@ fn resolve_repository_from(
     })
 }
 
-fn resolve_search_repositories(args: &Value) -> Result<Vec<Repository>, ToolCallResult> {
+fn resolve_search_repositories(
+    args: &Value,
+    allowed_roots: &AllowedRoots,
+) -> Result<Vec<Repository>, ToolCallResult> {
     let extras = match args.get("repos") {
         None => &[][..],
         Some(value) => value.as_array().map(Vec::as_slice).ok_or_else(|| {
             ToolCallResult::error("Parameter 'repos' must be an array of strings")
         })?,
     };
-    let git_scope = git_scope_from_args(args).map_err(ToolCallResult::error)?;
-    validate_git_scope(!extras.is_empty(), git_scope.is_some(), "repos")
-        .map_err(|err| ToolCallResult::error(err.to_string()))?;
-    let primary = resolve_repository(args.get("repo"))?;
-    let cwd = std::env::current_dir()
-        .and_then(|cwd| cwd.canonicalize())
-        .map_err(|err| ToolCallResult::error(format!("Failed to get working directory: {err}")))?;
-    let mut extra_roots = Vec::with_capacity(extras.len());
+    if extras.len() > MAX_RAW_REPOS_ARGS {
+        return Err(ToolCallResult::error(format!(
+            "Parameter 'repos' exceeds maximum length ({MAX_RAW_REPOS_ARGS})"
+        )));
+    }
     for value in extras {
-        // Unlike the primary, even the server directory must already be indexed
-        // when explicitly listed in repos (an unindexed linked worktree may be
-        // seeded from its main checkout). It never starts an indexer/watcher.
         if !value.is_string() {
             return Err(ToolCallResult::error(
                 "Parameter 'repos' must be an array of strings",
             ));
         }
-        let repo = resolve_repository_from(&cwd, Some(value))?;
+    }
+    let git_scope = git_scope_from_args(args).map_err(ToolCallResult::error)?;
+    validate_git_scope(!extras.is_empty(), git_scope.is_some(), "repos")
+        .map_err(|err| ToolCallResult::error(err.to_string()))?;
+    let primary = resolve_repository(args.get("repo"), true, allowed_roots)?;
+    let cwd = std::env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .map_err(|err| ToolCallResult::error(format!("Failed to get working directory: {err}")))?;
+    let mut extra_roots = Vec::with_capacity(extras.len());
+    for value in extras {
+        // Secondary entries in `repos` must already be indexed and within
+        // allowed roots; they never auto-index, seed worktrees, or start watchers.
+        let repo = resolve_repository_from(&cwd, Some(value), false, allowed_roots)?;
         if vera_core::indexing::find_index_root(&repo.root).is_none() {
             return Err(ToolCallResult::error(format!(
                 "No index found at {} or any parent directory. Run `vera index {}` first.",
@@ -441,7 +632,7 @@ fn regex_search_filters(
 }
 
 /// Handle the `search_code` tool.
-fn handle_search_code(args: &Value) -> ToolCallResult {
+fn handle_search_code(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResult {
     // Collect queries: support both single `query` and multi `queries`.
     let mut queries: Vec<String> = Vec::new();
     if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
@@ -470,17 +661,12 @@ fn handle_search_code(args: &Value) -> ToolCallResult {
 
     let mut filters = search_code_filters(args, scope);
 
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize);
-
     let backend = vera_core::config::store::resolve_runtime_backend(None);
     let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
     config.adjust_for_backend(backend);
-    let result_limit = limit.unwrap_or(config.retrieval.default_limit);
+    let result_limit = clamped_limit(args, config.retrieval.default_limit);
 
-    let repos = match resolve_search_repositories(args) {
+    let repos = match resolve_search_repositories(args, allowed_roots) {
         Ok(repos) => repos,
         Err(err) => return err,
     };
@@ -621,8 +807,8 @@ fn fuse_multi_query_results(
 }
 
 /// Handle the `get_stats` tool.
-fn handle_get_stats(args: &Value) -> ToolCallResult {
-    let repo = match resolve_repository_or_path(args) {
+fn handle_get_stats(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResult {
+    let repo = match resolve_repository_or_path(args, false, allowed_roots) {
         Ok(repo) => repo,
         Err(e) => return e,
     };
@@ -636,8 +822,8 @@ fn handle_get_stats(args: &Value) -> ToolCallResult {
 }
 
 /// Handle the `get_overview` tool.
-fn handle_get_overview(args: &Value) -> ToolCallResult {
-    let repo = match resolve_repository_or_path(args) {
+fn handle_get_overview(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResult {
+    let repo = match resolve_repository_or_path(args, false, allowed_roots) {
         Ok(repo) => repo,
         Err(e) => return e,
     };
@@ -661,7 +847,7 @@ fn handle_get_overview(args: &Value) -> ToolCallResult {
 }
 
 /// Handle the `regex_search` tool.
-fn handle_regex_search(args: &Value) -> ToolCallResult {
+fn handle_regex_search(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResult {
     let pattern = match args.get("pattern").and_then(|v| v.as_str()) {
         Some(p) => p,
         None => return ToolCallResult::error("Missing required parameter: pattern"),
@@ -671,22 +857,14 @@ fn handle_regex_search(args: &Value) -> ToolCallResult {
         Err(err) => return err,
     };
 
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
-        .unwrap_or(20);
+    let limit = clamped_limit(args, 20);
     let ignore_case = args
         .get("ignore_case")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let context = args
-        .get("context")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
-        .unwrap_or(2);
+    let context = clamped_context(args, 2);
 
-    let repo = match resolve_repository(args.get("repo")) {
+    let repo = match resolve_repository(args.get("repo"), false, allowed_roots) {
         Ok(repo) => repo,
         Err(err) => return err,
     };
@@ -722,7 +900,7 @@ fn handle_regex_search(args: &Value) -> ToolCallResult {
     }
 }
 
-fn handle_structural_search(args: &Value) -> ToolCallResult {
+fn handle_structural_search(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResult {
     let kind = match args.get("kind").and_then(|v| v.as_str()) {
         Some(value) => match value.parse::<vera_core::retrieval::StructuralSearchKind>() {
             Ok(kind) => kind,
@@ -737,19 +915,16 @@ fn handle_structural_search(args: &Value) -> ToolCallResult {
         Ok(scope) => scope,
         Err(err) => return err,
     };
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
-        .unwrap_or(20);
+    let limit = clamped_limit(args, 20);
     let query = args.get("query").and_then(|v| v.as_str());
 
-    let repo = match resolve_repository(args.get("repo")) {
+    let repo = match resolve_repository(args.get("repo"), true, allowed_roots) {
         Ok(repo) => repo,
         Err(err) => return err,
     };
 
     let mut filters = search_code_filters(args, scope);
+    rewrite_absolute_path_filters(&repo.root, &mut filters.path_glob);
     if let Err(err) = apply_git_scope_filters(args, &repo.root, &mut filters) {
         return err;
     }
@@ -774,7 +949,7 @@ fn handle_structural_search(args: &Value) -> ToolCallResult {
     }
 }
 
-fn handle_find_references(args: &Value) -> ToolCallResult {
+fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResult {
     let symbol = match args.get("symbol").and_then(|v| v.as_str()) {
         Some(symbol) if !symbol.trim().is_empty() => symbol.trim(),
         Some(_) => return ToolCallResult::error("Parameter 'symbol' must not be empty"),
@@ -784,13 +959,9 @@ fn handle_find_references(args: &Value) -> ToolCallResult {
         .get("callees")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
-        .unwrap_or(20);
+    let limit = clamped_limit(args, 20);
 
-    let repo = match resolve_repository(args.get("repo")) {
+    let repo = match resolve_repository(args.get("repo"), true, allowed_roots) {
         Ok(repo) => repo,
         Err(err) => return err,
     };
@@ -811,7 +982,7 @@ fn handle_find_references(args: &Value) -> ToolCallResult {
                     results.retain(|result| paths.contains(&result.file_path));
                 }
                 results.truncate(limit);
-                match serde_json::to_string(&results) {
+                match budgeted_json_array(&results, MCP_OUTPUT_BUDGET) {
                     Ok(json) => results_with_staleness(&repo.root, json),
                     Err(err) => {
                         ToolCallResult::error(format!("Failed to serialize references: {err}"))
@@ -845,13 +1016,13 @@ fn handle_find_references(args: &Value) -> ToolCallResult {
     }
 }
 
-fn handle_explain_path(args: &Value) -> ToolCallResult {
+fn handle_explain_path(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResult {
     let path = match args.get("path").and_then(|v| v.as_str()) {
         Some(path) => path,
         None => return ToolCallResult::error("Missing required parameter: path"),
     };
 
-    let repo = match resolve_repository(args.get("repo")) {
+    let repo = match resolve_repository(args.get("repo"), false, allowed_roots) {
         Ok(repo) => repo,
         Err(err) => return err,
     };
@@ -922,14 +1093,27 @@ mod tests {
         dir
     }
 
+    fn allow_paths(paths: &[&std::path::Path]) -> AllowedRoots {
+        AllowedRoots::Explicit(
+            paths
+                .iter()
+                .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+                .collect(),
+        )
+    }
+
     #[test]
     fn repos_merge_relative_results_with_provenance_and_deduplicate_roots() {
         let primary = keyword_repo();
         let extra = keyword_repo();
-        let result = handle_search_code(&serde_json::json!({
-            "repo": primary.path(), "repos": [primary.path(), extra.path(), extra.path().join("src")],
-            "queries": ["dependency_marker", "dependency_caller"], "limit": 10,
-        }));
+        let allowed = allow_paths(&[primary.path(), extra.path()]);
+        let result = handle_search_code(
+            &serde_json::json!({
+                "repo": primary.path(), "repos": [primary.path(), extra.path(), extra.path().join("src")],
+                "queries": ["dependency_marker", "dependency_caller"], "limit": 10,
+            }),
+            &allowed,
+        );
         assert!(!result.is_error, "{:?}", result.content);
         let hits: Value = serde_json::from_str(&result.content[0].text).unwrap();
         let hits = hits.as_array().unwrap();
@@ -958,19 +1142,26 @@ mod tests {
         assert_eq!(keys.len(), hits.len());
         assert_eq!(result.content.len(), 1, "{:?}", result.content);
 
-        let single = handle_search_code(&serde_json::json!({
-            "repo": primary.path(), "repos": [primary.path().join("src")], "query": "dependency_marker",
-        }));
+        let single = handle_search_code(
+            &serde_json::json!({
+                "repo": primary.path(), "repos": [primary.path().join("src")], "query": "dependency_marker",
+            }),
+            &allowed,
+        );
         let legacy = handle_search_code(
             &serde_json::json!({"repo": primary.path(), "query": "dependency_marker"}),
+            &allowed,
         );
         assert_eq!(single.content[0].text, legacy.content[0].text);
         assert!(!single.content[0].text.contains("\"repo\""));
 
-        let filtered = handle_search_code(&serde_json::json!({
-            "repo": primary.path(), "repos": [extra.path()], "query": "dependency_marker",
-            "path": extra.path().join("src"),
-        }));
+        let filtered = handle_search_code(
+            &serde_json::json!({
+                "repo": primary.path(), "repos": [extra.path()], "query": "dependency_marker",
+                "path": extra.path().join("src"),
+            }),
+            &allowed,
+        );
         assert!(!filtered.is_error, "{:?}", filtered.content);
         let hits: Value = serde_json::from_str(&filtered.content[0].text).unwrap();
         assert!(!hits.as_array().unwrap().is_empty());
@@ -986,8 +1177,9 @@ mod tests {
     fn repos_require_existing_indexes_and_reject_git_scopes_and_excess_roots() {
         let primary = keyword_repo();
         let missing = temporary_repo();
+        let allowed = allow_paths(&[primary.path(), missing.path()]);
         let args = serde_json::json!({"repo": primary.path(), "repos": [missing.path()], "query": "marker"});
-        let result = handle_search_code(&args);
+        let result = handle_search_code(&args, &allowed);
         assert!(result.is_error);
         assert!(result.content[0].text.contains("No index found at"));
         assert!(!missing.path().join(".vera").exists());
@@ -998,7 +1190,7 @@ mod tests {
         ] {
             let mut args = args.clone();
             args[key] = value;
-            let result = handle_search_code(&args);
+            let result = handle_search_code(&args, &allowed);
             assert!(result.is_error);
             assert!(
                 result.content[0]
@@ -1015,8 +1207,12 @@ mod tests {
             })
             .collect();
         let paths: Vec<_> = extras.iter().map(|dir| dir.path()).collect();
+        let mut all_allowed = vec![primary.path()];
+        all_allowed.extend(paths.iter().copied());
+        let allowed_all = allow_paths(&all_allowed);
         let result = handle_search_code(
             &serde_json::json!({"repo": primary.path(), "repos": paths, "query": "marker"}),
+            &allowed_all,
         );
         assert!(result.is_error);
         assert!(result.content[0].text.contains("At most 8 search indexes"));
@@ -1026,6 +1222,7 @@ mod tests {
     fn secondary_format_failure_returns_primary_results_and_notice() {
         let primary = keyword_repo();
         let extra = keyword_repo();
+        let allowed = allow_paths(&[primary.path(), extra.path()]);
         let store = vera_core::storage::metadata::MetadataStore::open(
             &extra.path().join(".vera/metadata.db"),
         )
@@ -1037,9 +1234,12 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        let result = handle_search_code(&serde_json::json!({
-            "repo": primary.path(), "repos": [extra.path()], "query": "dependency_marker",
-        }));
+        let result = handle_search_code(
+            &serde_json::json!({
+                "repo": primary.path(), "repos": [extra.path()], "query": "dependency_marker",
+            }),
+            &allowed,
+        );
         assert!(!result.is_error, "{:?}", result.content);
         let hits: Value = serde_json::from_str(&result.content[0].text).unwrap();
         assert!(!hits.as_array().unwrap().is_empty());
@@ -1059,6 +1259,7 @@ mod tests {
     #[test]
     fn search_tools_query_a_secondary_keyword_index() {
         let dir = keyword_repo();
+        let allowed = allow_paths(&[dir.path()]);
         for (tool, mut args) in [
             (
                 "regex_search",
@@ -1078,7 +1279,7 @@ mod tests {
             ),
         ] {
             args["repo"] = serde_json::json!(dir.path());
-            let result = handle_tool_call(tool, &args);
+            let result = handle_tool_call_with_roots(tool, &args, &allowed);
             assert!(!result.is_error, "{tool}: {:?}", result.content);
             let hits: Value = serde_json::from_str(&result.content[0].text).unwrap();
             let hits = hits.as_array().unwrap();
@@ -1100,10 +1301,12 @@ mod tests {
     #[test]
     fn secondary_repo_metadata_and_path_tools_use_its_root() {
         let dir = keyword_repo();
+        let allowed = allow_paths(&[dir.path()]);
         for tool in ["get_stats", "get_overview", "explain_path"] {
-            let result = handle_tool_call(
+            let result = handle_tool_call_with_roots(
                 tool,
                 &serde_json::json!({"repo": dir.path(), "path": "src/dependency.rs"}),
+                &allowed,
             );
             assert!(!result.is_error, "{tool}: {:?}", result.content);
         }
@@ -1113,11 +1316,15 @@ mod tests {
                 serde_json::json!({"repo": null, "path": dir.path()}),
                 serde_json::json!({"repo": dir.path(), "path": null}),
             ] {
-                let result = handle_tool_call(tool, &args);
+                let result = handle_tool_call_with_roots(tool, &args, &allowed);
                 assert!(!result.is_error, "{tool}: {:?}", result.content);
             }
-            let absent = handle_tool_call(tool, &serde_json::json!({}));
-            let null = handle_tool_call(tool, &serde_json::json!({"repo": null, "path": null}));
+            let absent = handle_tool_call_with_roots(tool, &serde_json::json!({}), &allowed);
+            let null = handle_tool_call_with_roots(
+                tool,
+                &serde_json::json!({"repo": null, "path": null}),
+                &allowed,
+            );
             assert_eq!(null.is_error, absent.is_error);
             // The server directory may resolve to a live checkout index whose
             // stats can change between calls; only errors are compared verbatim.
@@ -1125,9 +1332,10 @@ mod tests {
                 assert_eq!(null.content[0].text, absent.content[0].text);
             }
         }
-        let result = handle_tool_call(
+        let result = handle_tool_call_with_roots(
             "find_references",
             &serde_json::json!({"repo": dir.path(), "symbol": "dependency_caller", "callees": true}),
+            &allowed,
         );
         assert!(!result.is_error, "{:?}", result.content);
         assert!(result.content[0].text.contains("dependency_marker"));
@@ -1137,6 +1345,7 @@ mod tests {
     fn unindexed_secondary_repo_is_never_created() {
         let dir = temporary_repo();
         let root = dir.path().canonicalize().unwrap();
+        let allowed = allow_paths(&[&root]);
         let args = serde_json::json!({
             "repo": dir.path(),
             "query": "dependency_marker",
@@ -1158,7 +1367,7 @@ mod tests {
                 "find_references",
                 "explain_path",
             ] {
-                let result = handle_tool_call(tool, &args);
+                let result = handle_tool_call_with_roots(tool, &args, &allowed);
                 assert!(result.is_error, "{tool}");
                 assert_eq!(
                     result.content[0].text,
@@ -1186,6 +1395,22 @@ mod tests {
     }
 
     #[test]
+    fn workspace_boundary_rejects_external_repositories_by_default() {
+        let external = keyword_repo();
+        let result = handle_tool_call_with_roots(
+            "search_code",
+            &serde_json::json!({"repo": external.path(), "query": "dependency_marker"}),
+            &AllowedRoots::WorkspaceOnly,
+        );
+        assert!(result.is_error);
+        assert!(
+            result.content[0].text.contains("outside allowed MCP roots"),
+            "{:?}",
+            result.content
+        );
+    }
+
+    #[test]
     fn repository_resolution_recognizes_the_server_root() {
         let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
         // A checkout with its own index resolves the test directory to it.
@@ -1196,7 +1421,8 @@ mod tests {
             Some(serde_json::json!(".")),
             Some(serde_json::json!(cwd)),
         ] {
-            let repo = resolve_repository(value.as_ref()).unwrap();
+            let repo =
+                resolve_repository(value.as_ref(), false, &AllowedRoots::WorkspaceOnly).unwrap();
             assert!(repo.is_server_repo);
             assert_eq!(repo.root, server_root);
         }
@@ -1206,14 +1432,17 @@ mod tests {
     fn repository_resolution_uses_the_index_above_a_subdirectory() {
         let dir = keyword_repo();
         let root = dir.path().canonicalize().unwrap();
-        let repo = resolve_repository(Some(&serde_json::json!(root.join("src")))).unwrap();
+        let allowed = allow_paths(&[&root]);
+        let repo = resolve_repository(Some(&serde_json::json!(root.join("src"))), false, &allowed)
+            .unwrap();
         assert_eq!(repo.root, root);
         assert!(!repo.is_server_repo);
         assert!(!root.join("src/.vera").exists());
 
-        let result = handle_tool_call(
+        let result = handle_tool_call_with_roots(
             "search_code",
             &serde_json::json!({"repo": root.join("src"), "query": "dependency_marker"}),
+            &allowed,
         );
         assert!(!result.is_error, "{:?}", result.content);
         assert!(result.content[0].text.contains("src/dependency.rs"));
@@ -1229,7 +1458,13 @@ mod tests {
             Some(serde_json::json!(".")),
             Some(serde_json::json!(root)),
         ] {
-            let repo = resolve_repository_from(&subdir, value.as_ref()).unwrap();
+            let repo = resolve_repository_from(
+                &subdir,
+                value.as_ref(),
+                false,
+                &AllowedRoots::WorkspaceOnly,
+            )
+            .unwrap();
             assert_eq!(repo.root, root);
             assert!(repo.is_server_repo);
         }
@@ -1239,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_worktree_lookup_bootstraps_and_resolves_the_toplevel() {
+    fn primary_worktree_lookup_bootstraps_only_for_auto_indexing_tools() {
         use std::process::Command;
         if !Command::new("git")
             .arg("--version")
@@ -1288,9 +1523,14 @@ mod tests {
         )
         .unwrap();
         let other = keyword_repo();
+        let allowed = allow_paths(&[other.path(), &worktree]);
+
+        // An explicit indexed repository must never seed the server worktree.
         let explicit = resolve_repository_from(
             &worktree.join("src"),
             Some(&serde_json::json!(other.path().to_str().unwrap())),
+            true,
+            &allowed,
         )
         .unwrap();
         assert!(!explicit.is_server_repo);
@@ -1298,7 +1538,42 @@ mod tests {
             !vera_core::indexing::index_exists(&worktree),
             "an explicit indexed repository must not seed the server worktree"
         );
-        let repo = resolve_repository_from(&worktree.join("src"), None).unwrap();
+
+        // Read-only tools (`allow_worktree_seed = false`) must never seed the worktree.
+        let readonly = resolve_repository_from(
+            &worktree.join("src"),
+            None,
+            false,
+            &AllowedRoots::WorkspaceOnly,
+        )
+        .unwrap();
+        assert!(readonly.is_server_repo);
+        assert!(
+            !vera_core::indexing::index_exists(&worktree),
+            "read-only tools must not seed an unindexed worktree"
+        );
+
+        // Explicit secondary `repo` naming the unindexed worktree must not seed it either.
+        let secondary_worktree = resolve_repository_from(
+            other.path(),
+            Some(&serde_json::json!(worktree.to_str().unwrap())),
+            true,
+            &allowed,
+        );
+        assert!(secondary_worktree.is_err());
+        assert!(
+            !vera_core::indexing::index_exists(&worktree),
+            "explicit secondary repo must never seed a worktree"
+        );
+
+        // Primary server repo with `allow_worktree_seed = true` seeds and resolves the toplevel.
+        let repo = resolve_repository_from(
+            &worktree.join("src"),
+            None,
+            true,
+            &AllowedRoots::WorkspaceOnly,
+        )
+        .unwrap();
         assert!(repo.is_server_repo);
         assert_eq!(repo.root, worktree);
         let index = existing_index_dir(&repo.root).unwrap();
@@ -1358,7 +1633,10 @@ mod tests {
             serde_json::json!(dir.path().join("src/dependency.rs")),
             serde_json::json!(42),
         ] {
-            assert!(resolve_repository(Some(&value)).is_err(), "{value}");
+            assert!(
+                resolve_repository(Some(&value), false, &AllowedRoots::Any).is_err(),
+                "{value}"
+            );
         }
     }
 
@@ -1471,9 +1749,11 @@ mod tests {
         // An unindexed secondary repository fails only after the queries
         // passed parameter validation.
         let dir = temporary_repo();
-        let result = handle_tool_call(
+        let allowed = allow_paths(&[dir.path()]);
+        let result = handle_tool_call_with_roots(
             "search_code",
             &serde_json::json!({"queries": ["foo", "bar"], "repo": dir.path()}),
+            &allowed,
         );
         assert!(result.is_error);
         assert!(
@@ -1481,6 +1761,79 @@ mod tests {
             "{:?}",
             result.content
         );
+    }
+
+    #[test]
+    fn structural_search_rewrites_absolute_path_filters() {
+        let dir = keyword_repo();
+        let allowed = allow_paths(&[dir.path()]);
+        let result = handle_tool_call_with_roots(
+            "structural_search",
+            &serde_json::json!({
+                "repo": dir.path(),
+                "kind": "definitions",
+                "query": "dependency_marker",
+                "path": dir.path().join("src"),
+            }),
+            &allowed,
+        );
+        assert!(!result.is_error, "{:?}", result.content);
+        let hits: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert!(!hits.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn limit_and_context_are_clamped_to_safe_bounds() {
+        assert_eq!(clamped_limit(&serde_json::json!({"limit": 0}), 20), 1);
+        assert_eq!(
+            clamped_limit(&serde_json::json!({"limit": 50_000}), 20),
+            200
+        );
+        assert_eq!(clamped_limit(&serde_json::json!({}), 20), 20);
+        assert_eq!(clamped_context(&serde_json::json!({"context": 0}), 2), 0);
+        assert_eq!(
+            clamped_context(&serde_json::json!({"context": 9999}), 2),
+            50
+        );
+    }
+
+    #[test]
+    fn compact_results_json_and_budgeted_array_enforce_serialized_byte_budget() {
+        // Heavy JSON escape expansion (`\"` and `\n` double byte size).
+        let heavy = "\"\n".repeat(400);
+        let results: Vec<_> = (0..10)
+            .map(|i| vera_core::types::SearchResult {
+                file_path: format!("src/file_{i}.rs"),
+                line_start: 1,
+                line_end: 10,
+                content: heavy.clone(),
+                language: vera_core::types::Language::Rust,
+                score: 1.0,
+                symbol_name: Some(format!("sym_{i}")),
+                symbol_type: Some(vera_core::types::SymbolType::Function),
+                part_index: None,
+            })
+            .collect();
+        let budget = 600;
+        let json = compact_results_json(&results, budget, false).unwrap();
+        assert!(
+            json.len() <= budget,
+            "serialized JSON length {} exceeded budget {}",
+            json.len(),
+            budget
+        );
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed.is_array());
+
+        let items: Vec<String> = (0..100).map(|i| format!("callee_symbol_{i:04}")).collect();
+        let arr = budgeted_json_array(&items, 120).unwrap();
+        assert!(
+            arr.len() <= 120,
+            "serialized array {} exceeded 120",
+            arr.len()
+        );
+        let parsed_arr: Value = serde_json::from_str(&arr).unwrap();
+        assert!(!parsed_arr.as_array().unwrap().is_empty());
     }
 
     fn stub_result(name: &str) -> vera_core::types::SearchResult {
