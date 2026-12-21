@@ -231,20 +231,6 @@ fn source_for_indexing_hash_with_config<'a>(
     }
 }
 
-fn source_for_indexing_hash<'a>(
-    content: &'a str,
-    rel_path: &str,
-    language: Language,
-    repo_root: &Path,
-    max_file_size_bytes: u64,
-) -> Cow<'a, str> {
-    let config = crate::config::IndexingConfig {
-        max_file_size_bytes,
-        ..Default::default()
-    };
-    source_for_indexing_hash_with_config(content, rel_path, language, repo_root, &config)
-}
-
 /// Incrementally update the index for a repository.
 ///
 /// Only re-indexes files whose content has changed since the last index/update.
