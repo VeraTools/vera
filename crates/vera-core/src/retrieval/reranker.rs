@@ -167,7 +167,7 @@ pub struct RerankerConfig {
 impl std::fmt::Debug for RerankerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RerankerConfig")
-            .field("base_url", &self.base_url)
+            .field("base_url", &"[redacted]")
             .field("model_id", &self.model_id)
             .field("api_key", &"[redacted]")
             .field("timeout", &self.timeout)
@@ -644,7 +644,7 @@ pub async fn rerank_results_cancellable(
     top_n: usize,
     cancel: &CancellationToken,
 ) -> Result<Vec<SearchResult>, RerankerError> {
-    if results.is_empty() || top_n == 0 {
+    if results.is_empty() {
         return Ok(Vec::new());
     }
 

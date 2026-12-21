@@ -159,7 +159,7 @@ pub(crate) async fn search_vector_with_cached_stores_timed(
 /// Perform post-filtered vector search with paged SQLite hydration.
 ///
 /// Used when filter-during-scan is disabled or cannot evaluate a filter (e.g.
-/// `symbol_type`), scanning up to `scan_limit` vector candidates and hydrating
+/// `symbol_type`), sizing the candidate pool from `scan_limit` and hydrating
 /// SQLite chunks in bounded pages until `result_limit` matching chunks are found.
 pub(crate) async fn search_vector_with_cached_stores_post_filtered_timed(
     vector_store: Arc<Mutex<VectorStore>>,
@@ -207,39 +207,6 @@ pub(crate) async fn search_vector_with_cached_stores_post_filtered_timed(
         VectorSearchError::StorageError(anyhow::anyhow!("vector search task panicked: {e}"))
     })??;
 
-    Ok((results, embed_elapsed))
-}
-
-pub(crate) async fn search_vector_with_stores_post_filtered_timed(
-    vector_store: &VectorStore,
-    metadata_store: &MetadataStore,
-    provider: &impl EmbeddingProvider,
-    query: &str,
-    scan_limit: usize,
-    result_limit: usize,
-    filters: &SearchFilters,
-) -> Result<(Vec<SearchResult>, Duration), VectorSearchError> {
-    crate::indexing::freshness::ensure_index_chunking_compatible(
-        metadata_store,
-        std::path::Path::new("."),
-    )?;
-    if scan_limit == 0 || result_limit == 0 {
-        return Ok((Vec::new(), Duration::ZERO));
-    }
-
-    let embed_start = Instant::now();
-    let query_embedding = generate_query_embedding(provider, query, vector_store.dim()).await?;
-    let embed_elapsed = embed_start.elapsed();
-
-    let results = search_vector_from_embedding_post_filtered(
-        vector_store,
-        metadata_store,
-        query,
-        scan_limit,
-        result_limit,
-        &query_embedding,
-        filters,
-    )?;
     Ok((results, embed_elapsed))
 }
 

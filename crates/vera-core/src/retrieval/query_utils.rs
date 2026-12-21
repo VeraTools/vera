@@ -77,20 +77,16 @@ pub(crate) fn is_english_lead_stopword(token: &str) -> bool {
             | "these"
             | "those"
             | "all"
-            | "any"
             | "each"
-            | "some"
             | "no"
             | "show"
             | "find"
-            | "list"
             | "explain"
             | "describe"
             | "check"
             | "make"
             | "use"
             | "using"
-            | "get"
             | "i"
             | "we"
             | "you"
@@ -115,11 +111,10 @@ pub(crate) fn looks_like_compound_identifier(token: &str) -> bool {
         return true;
     }
     let bytes = token.as_bytes();
-    // Internal lower -> upper transition (`parseConfig`, `StateManager`).
-    if bytes
-        .windows(2)
-        .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
-    {
+    // Internal lower/digit -> upper transition (`parseConfig`, `StateManager`, `Base64Encoder`).
+    if bytes.windows(2).any(|pair| {
+        (pair[0].is_ascii_lowercase() || pair[0].is_ascii_digit()) && pair[1].is_ascii_uppercase()
+    }) {
         return true;
     }
     // Acronym prefix followed by lowercase word (`HTTPServer`, `IOError`).

@@ -369,8 +369,8 @@ pub(super) fn split_camel_identifier(value: &str) -> Vec<String> {
 
 /// Extract CamelCase/camelCase identifiers embedded in NL queries.
 ///
-/// "How does StateManager handle transitions" → ["statemanager"]
-/// "Where is the parseConfig function" → ["parseconfig"]
+/// "How does StateManager handle transitions" → ["StateManager"]
+/// "Where is the parseConfig function" → ["parseConfig"]
 ///
 /// These are compound identifiers that contain mixed case transitions,
 /// indicating a specific code symbol the user is asking about.
@@ -387,10 +387,10 @@ pub(super) fn extract_embedded_symbols(
                 return None;
             }
             // Must have a case transition (CamelCase or camelCase).
-            let has_case_transition = trimmed
-                .as_bytes()
-                .windows(2)
-                .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase());
+            let has_case_transition = trimmed.as_bytes().windows(2).any(|pair| {
+                (pair[0].is_ascii_lowercase() || pair[0].is_ascii_digit())
+                    && pair[1].is_ascii_uppercase()
+            });
             if !has_case_transition {
                 return None;
             }

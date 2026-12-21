@@ -39,7 +39,7 @@ pub(crate) fn sanitize_error_body_with_secrets(body: &str, secrets: &[&str]) -> 
     let mut scrubbed = body.to_string();
     for secret in secrets {
         let trimmed = secret.trim();
-        if trimmed.len() >= 4 && !trimmed.eq_ignore_ascii_case("none") {
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
             scrubbed = scrubbed.replace(trimmed, "[redacted]");
         }
     }
@@ -60,12 +60,12 @@ fn redact_secrets(text: &str) -> String {
         [
             (pattern(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>()]+"#), "[url]"),
             (
-                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}\]]+"#),
+                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}\[\]]+"#),
                 "$1 [redacted]",
             ),
             (
                 pattern(
-                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&\]]+"#,
+                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&\[\]]+"#,
                 ),
                 "${1}[redacted]",
             ),

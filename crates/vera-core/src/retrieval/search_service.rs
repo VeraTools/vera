@@ -493,7 +493,7 @@ impl SearchContext {
     }
 }
 
-/// Execute a search against the index at `index_dir`.
+/// Return cached search stores for `index_dir`, opening and caching them on a miss.
 fn open_or_reuse_search_stores(
     cache: &Mutex<Vec<(PathBuf, Arc<SearchStores>)>>,
     index_dir: &Path,
@@ -603,7 +603,10 @@ pub(crate) fn compute_fetch_limit_with_config(
     result_limit: usize,
     config: &VeraConfig,
 ) -> usize {
-    let mut fetch_limit = if filters.is_empty() || filters.only_excludes_generated() {
+    let mut fetch_limit = if filters.is_empty()
+        || (filters.only_excludes_generated()
+            && config.retrieval.vector_filter_during_scan_enabled())
+    {
         result_limit
     } else {
         result_limit.saturating_mul(3).max(result_limit + 20)

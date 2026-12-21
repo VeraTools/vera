@@ -34,7 +34,10 @@ pub async fn execute_iterative_search_with_context(
     result_limit: usize,
     hops: usize,
 ) -> Result<(Vec<SearchResult>, SearchTimings)> {
-    let fetch_per_hop = result_limit.max(1);
+    if result_limit == 0 {
+        return Ok((Vec::new(), SearchTimings::default()));
+    }
+    let fetch_per_hop = result_limit;
 
     let (initial_results, mut timings) = context
         .search(index_dir, query, intent, config, filters, fetch_per_hop)
@@ -51,10 +54,7 @@ pub async fn execute_iterative_search_with_context(
     let mut frontier: Vec<SearchResult> = initial_results;
 
     for _hop in 0..hops {
-        let follow_up_symbols: Vec<String> = select_follow_up_symbols(&frontier)
-            .into_iter()
-            .filter(|sym| queried_symbols.insert(sym.to_ascii_lowercase()))
-            .collect();
+        let follow_up_symbols = select_follow_up_symbols(&frontier, &mut queried_symbols);
         if follow_up_symbols.is_empty() {
             break;
         }
@@ -93,8 +93,10 @@ pub async fn execute_iterative_search_with_context(
     Ok((fused, timings))
 }
 
-fn select_follow_up_symbols(initial_results: &[SearchResult]) -> Vec<String> {
-    let mut seen = HashSet::new();
+fn select_follow_up_symbols(
+    initial_results: &[SearchResult],
+    queried_symbols: &mut HashSet<String>,
+) -> Vec<String> {
     let mut symbols = Vec::new();
 
     for result in initial_results {
@@ -109,7 +111,7 @@ fn select_follow_up_symbols(initial_results: &[SearchResult]) -> Vec<String> {
         ) {
             continue;
         }
-        if seen.insert(name.to_string()) {
+        if queried_symbols.insert(lower) {
             symbols.push(name.to_string());
             if symbols.len() == 5 {
                 break;
@@ -152,10 +154,15 @@ mod tests {
             result_with_symbol("sixth"),
         ];
 
-        let first = select_follow_up_symbols(&results);
-        let second = select_follow_up_symbols(&results);
+        let mut queried_a = HashSet::new();
+        let first = select_follow_up_symbols(&results, &mut queried_a);
+        let mut queried_b = HashSet::new();
+        let second = select_follow_up_symbols(&results, &mut queried_b);
 
         assert_eq!(first, second);
         assert_eq!(first, vec!["first", "second", "third", "fourth", "fifth"]);
+
+        let next_hop = select_follow_up_symbols(&results, &mut queried_a);
+        assert_eq!(next_hop, vec!["sixth"]);
     }
 }

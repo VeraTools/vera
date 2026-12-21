@@ -42,6 +42,7 @@ pub fn search_regex(
     let regex = RegexBuilder::new(pattern)
         .case_insensitive(case_insensitive)
         .multi_line(true)
+        .crlf(true)
         .build()
         .map_err(|e| anyhow::anyhow!("Invalid regex pattern: {e}"))?;
 

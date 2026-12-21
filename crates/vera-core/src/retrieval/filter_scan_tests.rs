@@ -1108,6 +1108,7 @@ async fn val_017_include_generated_fallback() {
     let chunks = vec![
         chunk_for("src/a.rs", Language::Rust, "a:0"),
         chunk_for("src/b.rs", Language::Rust, "b:0"),
+        chunk_for("src/generated/gen.rs", Language::Rust, "gen:0"),
     ];
     let _ = setup_small_index(dir.path(), chunks, dim);
     let stores = Arc::new(SearchStores::open(dir.path()).unwrap());
@@ -1148,6 +1149,7 @@ async fn val_017_include_generated_fallback() {
     )
     .await
     .unwrap();
+    assert!(opt.iter().all(|r| r.file_path != "src/generated/gen.rs"));
     assert_eq!(opt.len(), legacy.len());
     for (o, l) in opt.iter().zip(legacy.iter()) {
         assert_eq!(o.file_path, l.file_path);

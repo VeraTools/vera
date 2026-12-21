@@ -25,7 +25,7 @@ use crate::retrieval::reranker::{Reranker, rerank_results};
 use crate::retrieval::vector::{
     VectorSearchError, search_vector_with_cached_stores_filtered_timed,
     search_vector_with_cached_stores_post_filtered_timed, search_vector_with_cached_stores_timed,
-    search_vector_with_stores_post_filtered_timed, search_vector_with_stores_timed,
+    search_vector_with_stores_timed,
 };
 use crate::storage::bm25::Bm25Index;
 use crate::storage::eligibility::{EligibilityMap, is_map_evaluable, resolve_query_eligibility};
@@ -809,17 +809,23 @@ async fn search_hybrid_inner(
             (None, _, Some(vector_store)) => {
                 let vector_metadata_result =
                     MetadataStore::open_existing(&index_dir.join("metadata.db"))
-                        .context("failed to open metadata store");
+                        .context("failed to open metadata store")
+                        .and_then(|meta| {
+                            crate::indexing::freshness::ensure_index_chunking_compatible(
+                                &meta, index_dir,
+                            )?;
+                            Ok(meta)
+                        });
                 match vector_metadata_result {
                     Ok(vector_metadata) => {
-                        search_vector_with_stores_post_filtered_timed(
-                            &vector_store,
-                            &vector_metadata,
+                        search_vector_with_cached_stores_post_filtered_timed(
+                            Arc::new(Mutex::new(vector_store)),
+                            Arc::new(Mutex::new(vector_metadata)),
                             provider,
                             vector_query,
                             index_count,
                             filtered_limit,
-                            filters,
+                            filters.clone(),
                         )
                         .await
                     }
@@ -1198,7 +1204,8 @@ pub fn fuse_rrf_multi_weighted(
         // Deduplicate within a single ranked list so two entries sharing
         // `(file_path, line_start, line_end)` are not double-counted.
         let mut seen_in_set: HashSet<(&str, u32, u32)> = HashSet::with_capacity(result_set.len());
-        for (rank_0, result) in result_set.iter().enumerate() {
+        let mut effective_rank: usize = 0;
+        for result in *result_set {
             let key = (
                 result.file_path.as_str(),
                 result.line_start,
@@ -1207,7 +1214,8 @@ pub fn fuse_rrf_multi_weighted(
             if !seen_in_set.insert(key) {
                 continue;
             }
-            let rrf_score = weight / (rrf_k + (rank_0 + 1) as f64);
+            effective_rank += 1;
+            let rrf_score = weight / (rrf_k + effective_rank as f64);
 
             fused
                 .entry(key)

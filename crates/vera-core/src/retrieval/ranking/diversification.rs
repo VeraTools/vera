@@ -97,7 +97,11 @@ pub(super) fn diversify_by_file(results: Vec<SearchResult>) -> Vec<SearchResult>
             *count += 1;
             let effective_score = if *count > FILE_SATURATION_THRESHOLD {
                 let excess = (*count - FILE_SATURATION_THRESHOLD) as f64;
-                min_score + (result.score - min_score) * FILE_SATURATION_DECAY.powf(excess)
+                if result.score < 0.0 {
+                    min_score + (result.score - min_score) * FILE_SATURATION_DECAY.powf(excess)
+                } else {
+                    result.score * FILE_SATURATION_DECAY.powf(excess)
+                }
             } else {
                 result.score
             };

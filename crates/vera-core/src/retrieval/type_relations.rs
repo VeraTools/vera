@@ -5,14 +5,13 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::corpus::{ContentClass, classify_content};
 use crate::parsing::signatures;
 use crate::path_containment::canonical_project_root;
 use crate::retrieval::file_scan::{
-    IndexedLanguages, allows_class, line_context_snippet, live_content_matches_index,
-    smallest_symbol_chunk_for_line, symbol_for_line,
+    CachedSourceFile, IndexedLanguages, line_context_snippet, smallest_symbol_chunk_for_line,
+    symbol_for_line,
 };
-use crate::types::{Chunk, SearchFilters, SearchResult, SymbolType};
+use crate::types::{SearchFilters, SearchResult, SymbolType};
 
 pub fn search_explicit_implementations(
     index_dir: &Path,
@@ -33,8 +32,7 @@ pub fn search_explicit_implementations(
     let relations = store.find_type_relations(&symbol)?;
     let mut results = Vec::new();
     let mut seen = HashSet::new();
-    type CachedFileEntry = Option<(String, Vec<Chunk>, bool)>;
-    let mut cached_file: Option<(String, CachedFileEntry)> = None;
+    let mut cached_file = CachedSourceFile::default();
 
     for relation in relations {
         if results.len() >= limit {
@@ -46,44 +44,20 @@ pub fn search_explicit_implementations(
             continue;
         }
 
-        let cache_hit = cached_file
-            .as_ref()
-            .is_some_and(|(path, _)| path == &relation.file_path);
-        if !cache_hit {
-            let loaded = match crate::discovery::read_source_lossy_capped(
-                &root_dir,
-                Path::new(&relation.file_path),
-                max_file_size_bytes,
-            ) {
-                Ok(content) => {
-                    let class = classify_content(&relation.file_path, language, &content);
-                    let allowed = allows_class(filters, class)
-                        && !(matches!(filters.include_generated, Some(false))
-                            && matches!(class, ContentClass::Generated));
-                    if allowed {
-                        let fresh = live_content_matches_index(
-                            &store,
-                            &relation.file_path,
-                            language,
-                            &content,
-                        );
-                        let chunks = store.get_chunks_by_file(&relation.file_path)?;
-                        Some((content, chunks, fresh))
-                    } else {
-                        None
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!("skipping {}: {e}", relation.file_path);
-                    None
-                }
-            };
-            cached_file = Some((relation.file_path.clone(), loaded));
-        }
-
-        let Some((_, Some((live_content, chunks, fresh)))) = cached_file.as_ref() else {
+        let Some(loaded) = cached_file.load(
+            &root_dir,
+            &store,
+            &relation.file_path,
+            language,
+            filters,
+            max_file_size_bytes,
+        )?
+        else {
             continue;
         };
+        let live_content = &loaded.content;
+        let chunks = &loaded.chunks;
+        let fresh = loaded.fresh;
 
         let line = relation.line;
         let mut line_start = line;
@@ -109,7 +83,7 @@ pub fn search_explicit_implementations(
 
         let content = match snippet {
             Some(s) => s,
-            None if *fresh => {
+            None if fresh => {
                 let (snippet, start, end) = line_context_snippet(live_content, line, 2);
                 line_start = start;
                 line_end = end;

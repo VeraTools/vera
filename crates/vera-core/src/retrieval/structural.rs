@@ -1,6 +1,6 @@
 //! Agent-oriented structural search intents built on top of the index.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -168,11 +168,11 @@ fn search_definitions(
             .then(a.part_index.cmp(&b.part_index))
     });
 
-    let mut split_seen: HashSet<(String, String, Option<crate::types::SymbolType>)> =
-        HashSet::new();
+    let mut last_split_part: HashMap<(String, String, Option<crate::types::SymbolType>), u32> =
+        HashMap::new();
     let mut results = Vec::with_capacity(filtered.len().min(limit));
     for result in filtered {
-        if result.part_index.is_some() {
+        if let Some(part_index) = result.part_index {
             let key = (
                 result
                     .symbol_name
@@ -182,8 +182,16 @@ fn search_definitions(
                 result.file_path.clone(),
                 result.symbol_type,
             );
-            if !split_seen.insert(key) {
-                continue;
+            // Collapse only monotonically increasing part continuations so
+            // independently split same-named declarations in one file remain visible.
+            if let Some(prev_part) = last_split_part.get_mut(&key) {
+                let is_continuation = part_index > *prev_part;
+                *prev_part = part_index;
+                if is_continuation {
+                    continue;
+                }
+            } else {
+                last_split_part.insert(key, part_index);
             }
         }
         results.push(result);

@@ -398,15 +398,26 @@ pub(crate) fn collect_stem_matched_definitions(
     }
 
     matched_files.sort_by(|a, b| path_depth(a).cmp(&path_depth(b)).then(a.cmp(b)));
-    matched_files.truncate(MAX_STEM_MATCHED_FILES);
 
     let mut results = Vec::new();
+    let mut eligible_files = 0usize;
     for file_path in matched_files {
+        if eligible_files >= MAX_STEM_MATCHED_FILES {
+            break;
+        }
         let chunks = store.get_chunks_by_file(file_path)?;
+        let mut added_for_file = false;
         for chunk in chunks {
             if is_definition_chunk(&chunk) {
-                results.push(chunk);
+                let candidate = chunk.clone().into_search_result(1.0);
+                if filters.matches(&candidate) {
+                    results.push(chunk);
+                    added_for_file = true;
+                }
             }
+        }
+        if added_for_file {
+            eligible_files += 1;
         }
     }
 
@@ -584,29 +595,39 @@ pub(crate) fn extract_exact_filename(query: &str) -> Option<String> {
 }
 
 pub(crate) fn extract_exact_identifier_case(query: &str) -> Option<String> {
+    const SYMBOL_CUES: &[&str] = &[
+        "class",
+        "struct",
+        "trait",
+        "interface",
+        "enum",
+        "function",
+        "method",
+        "definition",
+        "impl",
+    ];
+    let is_symbol_cue = |token: &str| {
+        SYMBOL_CUES
+            .iter()
+            .any(|cue| token.eq_ignore_ascii_case(cue))
+    };
+
     let tokens: Vec<&str> = query.split_whitespace().collect();
     let single_token_query = tokens.len() == 1;
-    let lower = query.to_ascii_lowercase();
-    let has_symbol_cue = tokens.len() <= 3
-        && [
-            "class",
-            "struct",
-            "trait",
-            "interface",
-            "enum",
-            "function",
-            "method",
-            "definition",
-            "impl",
-        ]
-        .iter()
-        .any(|cue| lower.contains(cue));
-
-    tokens
+    let trimmed_tokens: Vec<&str> = tokens
         .into_iter()
         .map(trim_query_token)
         .filter(|token| !token.is_empty())
+        .collect();
+    let has_symbol_cue =
+        trimmed_tokens.len() <= 3 && trimmed_tokens.iter().any(|token| is_symbol_cue(token));
+
+    trimmed_tokens
+        .into_iter()
         .find(|token| {
+            if !single_token_query && is_symbol_cue(token) {
+                return false;
+            }
             (!looks_like_filename(token) || contains_namespace_separator(token))
                 && (looks_like_compound_identifier(token)
                     || single_token_query

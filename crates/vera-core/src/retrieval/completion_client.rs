@@ -31,7 +31,7 @@ pub struct CompletionClientConfig {
 impl std::fmt::Debug for CompletionClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompletionClientConfig")
-            .field("base_url", &self.base_url)
+            .field("base_url", &"[redacted]")
             .field("model_id", &self.model_id)
             .field("api_key", &"[redacted]")
             .field("timeout", &self.timeout)
@@ -353,15 +353,6 @@ fn json_value_to_queries(value: &serde_json::Value) -> Option<Vec<String>> {
         "sub_queries",
     ] {
         if let Some(parsed) = object.get(key).and_then(extract_array) {
-            return Some(parsed);
-        }
-    }
-
-    // Fall back to any object field holding a non-empty array of strings.
-    for val in object.values() {
-        if let Some(parsed) = extract_array(val)
-            && !parsed.is_empty()
-        {
             return Some(parsed);
         }
     }
