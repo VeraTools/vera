@@ -320,6 +320,18 @@ def environment_for(arm: str, run_dir: Path, model: str, effort: str) -> dict[st
     env["FACTORY_HOME_OVERRIDE"] = str(build_factory_home(run_dir, model, effort))
     path_parts: list[str] = []
     if arm == "with-vera":
+        # Isolate the local arm from any ambient VERA_BACKEND=api or API keys so
+        # it never routes requests to a paid API endpoint.
+        env.pop("VERA_BACKEND", None)
+        for api_var in (
+            "EMBEDDING_MODEL_BASE_URL",
+            "EMBEDDING_MODEL_ID",
+            "EMBEDDING_MODEL_API_KEY",
+            "RERANKER_MODEL_BASE_URL",
+            "RERANKER_MODEL_ID",
+            "RERANKER_MODEL_API_KEY",
+        ):
+            env.pop(api_var, None)
         env["VERA_LOCAL"] = "1"
         path_parts.append(str(VERA_BINARY.parent))
     elif arm == "with-vera-qwen":

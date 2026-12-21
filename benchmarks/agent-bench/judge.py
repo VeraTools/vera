@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Grade agent-bench answers against the answer key with agy opus, blind to arm."""
+import hashlib
 import json
 import re
 import subprocess
@@ -18,7 +19,14 @@ def key_sections():
         out[int(parts[i])] = parts[i + 1].strip()
     return out
 
-def judge(question_text, key_text, answer, out_file):
+def answer_fingerprint(question_text, key_text, answer):
+    h = hashlib.sha256()
+    for part in (question_text, key_text, answer):
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+def judge(question_text, key_text, answer, out_file, fingerprint):
     prompt = (
         "You are grading a coding agent's answer about the Flask codebase against a verified answer key. "
         "Be strict but fair: cite-based claims must match the key's verified behavior; use the rubric; "
@@ -32,7 +40,12 @@ def judge(question_text, key_text, answer, out_file):
         ["agy", "--print", prompt, "--model", "claude-opus-4-6-thinking"],
         capture_output=True, text=True, timeout=1800,
     )
-    out_file.write_text(proc.stdout + "\n=== STDERR ===\n" + proc.stderr)
+    out_file.write_text(
+        f"ANSWER_SHA256: {fingerprint}\n"
+        + proc.stdout
+        + "\n=== STDERR ===\n"
+        + proc.stderr
+    )
     if proc.returncode != 0:
         raise SystemExit(f"judge: agy exited {proc.returncode}; see {out_file}")
     m = re.search(r"(?m)^SCORE:\s*(\d+)\s*$", proc.stdout)
@@ -64,16 +77,17 @@ def main():
             print(f"skip {arm} q{qn}: failed run")
             continue
         out_file = judge_dir / f"{arm}-q{qn:02d}.txt"
-        # Resume: a prior judge pass may have graded this cell (crash recovery,
-        # or a re-run after fill-in cells refreshed the results file). Reuse the
-        # recorded score instead of paying for the opus call again.
+        fp = answer_fingerprint(qtext[qn], keys[qn], entry["answer"])
+        # Resume only when the cached judgment matches the exact (question, rubric, answer) digest.
         if out_file.exists():
-            m = re.search(r"(?m)^SCORE:\s*(\d+)\s*$", out_file.read_text())
-            if m and 0 <= int(m.group(1)) <= 10:
+            cached = out_file.read_text()
+            hm = re.search(r"(?m)^ANSWER_SHA256:\s*([0-9a-f]{64})\s*$", cached)
+            m = re.search(r"(?m)^SCORE:\s*(\d+)\s*$", cached)
+            if hm and hm.group(1) == fp and m and 0 <= int(m.group(1)) <= 10:
                 entry["score"] = int(m.group(1))
                 print(f"resume {arm} q{qn:02d}: {entry['score']}", flush=True)
                 continue
-        score = judge(qtext[qn], keys[qn], entry["answer"], out_file)
+        score = judge(qtext[qn], keys[qn], entry["answer"], out_file, fp)
         entry["score"] = score
         print(f"{arm} q{qn:02d}: {score}", flush=True)
         # Persist after every cell so a crash mid-run loses no graded scores.

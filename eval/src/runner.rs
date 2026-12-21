@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use crate::metrics;
 use crate::types::{
-    AggregateMetrics, BenchmarkTask, EvalReport, LaneProvenance, PerformanceMetrics,
-    RetrievalResult, SembleSnapshot, TaskEvaluation, TaskResult, TaskSetIdentity, VersionInfo,
+    AggregateMetrics, BenchmarkTask, EvalReport, LaneProvenance, RetrievalResult, SembleSnapshot,
+    TaskEvaluation, TaskResult, TaskSetIdentity, VersionInfo,
 };
 
 pub const METRIC_CONTRACT: &str = "vera-graded-2-1-task-mean-v1";
@@ -52,6 +52,16 @@ pub trait ToolAdapter {
         path_scope: Option<&str>,
     ) -> Vec<RetrievalResult>;
 
+    /// Execute a search query and return ranked results plus any fallback reasons.
+    fn search_with_status(
+        &self,
+        query: &str,
+        repo_path: &str,
+        path_scope: Option<&str>,
+    ) -> (Vec<RetrievalResult>, Option<String>, Option<String>) {
+        (self.search(query, repo_path, path_scope), None, None)
+    }
+
     /// Index a repository (if the tool requires pre-indexing).
     /// Returns (index_time_secs, storage_size_bytes).
     fn index(&self, repo_path: &str) -> (f64, u64);
@@ -84,10 +94,16 @@ pub fn run_benchmark_scoped(
 ) -> EvalReport {
     let timestamp = utc_rfc3339_now();
 
-    // Index all repos and measure time/storage
+    // Index only repositories actually referenced by the selected tasks,
+    // so sliced `--task-id` / `--category` runs never index untouched repos.
+    let referenced_repos: std::collections::HashSet<&str> =
+        tasks.iter().map(|task| task.repo.as_str()).collect();
     let mut total_index_time = 0.0;
     let mut total_storage = 0u64;
-    for path in repo_paths.values() {
+    for (repo_name, path) in repo_paths {
+        if !referenced_repos.contains(repo_name.as_str()) {
+            continue;
+        }
         let (time, size) = adapter.index(path);
         total_index_time += time;
         total_storage += size;
@@ -101,13 +117,16 @@ pub fn run_benchmark_scoped(
             let scope = benchmark_roots.get(&task.repo).map(String::as_str);
 
             let start = Instant::now();
-            let results = adapter.search(&task.query, repo_path, scope);
+            let (results, semantic_fallback, rerank_fallback) =
+                adapter.search_with_status(&task.query, repo_path, scope);
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
             TaskResult {
                 task_id: task.id.clone(),
                 results,
                 latency_ms,
+                semantic_fallback,
+                rerank_fallback,
             }
         })
         .collect();
@@ -119,8 +138,9 @@ pub fn run_benchmark_scoped(
     let performance =
         metrics::compute_performance_metrics(&task_results, total_index_time, total_storage);
 
-    // Compute per-category aggregates
-    let per_category = compute_category_aggregates(&per_task, &performance);
+    // Compute per-category aggregates with per-category latency and token counts.
+    let per_category =
+        compute_category_aggregates(&per_task, &task_results, total_index_time, total_storage);
 
     // Compute overall aggregate
     let aggregate = metrics::aggregate_metrics(&per_task, performance);
@@ -148,11 +168,18 @@ pub fn run_benchmark_scoped(
     }
 }
 
-/// Compute aggregate metrics per task category.
+/// Compute aggregate metrics per task category using that category's own
+/// latency distribution and token counts.
 fn compute_category_aggregates(
     evaluations: &[TaskEvaluation],
-    performance: &PerformanceMetrics,
+    task_results: &[TaskResult],
+    index_time_secs: f64,
+    storage_size_bytes: u64,
 ) -> HashMap<String, AggregateMetrics> {
+    let result_by_id: HashMap<&str, &TaskResult> = task_results
+        .iter()
+        .map(|r| (r.task_id.as_str(), r))
+        .collect();
     let mut by_category: HashMap<String, Vec<&TaskEvaluation>> = HashMap::new();
 
     for eval in evaluations {
@@ -165,8 +192,17 @@ fn compute_category_aggregates(
     by_category
         .into_iter()
         .map(|(cat, evals)| {
+            let cat_results: Vec<TaskResult> = evals
+                .iter()
+                .filter_map(|e| result_by_id.get(e.task_id.as_str()).copied().cloned())
+                .collect();
+            let cat_perf = metrics::compute_performance_metrics(
+                &cat_results,
+                index_time_secs,
+                storage_size_bytes,
+            );
             let owned: Vec<TaskEvaluation> = evals.into_iter().cloned().collect();
-            let agg = metrics::aggregate_metrics(&owned, performance.clone());
+            let agg = metrics::aggregate_metrics(&owned, cat_perf);
             (cat, agg)
         })
         .collect()
@@ -253,6 +289,7 @@ pub fn run_benchmark_with_mock(mock: &MockAdapter, tasks: &[BenchmarkTask]) -> E
                     line_start: 1,
                     line_end: 10,
                     score: 0.1,
+                    content_chars: None,
                 });
             }
 
@@ -264,6 +301,7 @@ pub fn run_benchmark_with_mock(mock: &MockAdapter, tasks: &[BenchmarkTask]) -> E
                     line_start: gt.line_start,
                     line_end: gt.line_end,
                     score: 0.9,
+                    content_chars: None,
                 });
             }
 
@@ -271,6 +309,8 @@ pub fn run_benchmark_with_mock(mock: &MockAdapter, tasks: &[BenchmarkTask]) -> E
                 task_id: task.id.clone(),
                 results,
                 latency_ms: mock.simulated_latency_ms,
+                semantic_fallback: None,
+                rerank_fallback: None,
             }
         })
         .collect();
@@ -280,7 +320,7 @@ pub fn run_benchmark_with_mock(mock: &MockAdapter, tasks: &[BenchmarkTask]) -> E
 
     let performance = metrics::compute_performance_metrics(&task_results, 1.5, 1024 * 1024);
 
-    let per_category = compute_category_aggregates(&per_task, &performance);
+    let per_category = compute_category_aggregates(&per_task, &task_results, 1.5, 1024 * 1024);
     let aggregate = metrics::aggregate_metrics(&per_task, performance);
 
     EvalReport {
