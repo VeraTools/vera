@@ -1,8 +1,2 @@
-target/
-.vera/
-.git/
-.junie/
-.agents/
-benchmarks/results/
-secrets.env
-.output.txt
+*
+!dist/vera

@@ -7,14 +7,16 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from docker_publication import image_digest, main as docker_main, newest_stable
+from docker_publication import cpu_backend_for_tag, image_digest, main as docker_main, newest_stable
 from generate_release_manifest import TARGETS, build_manifest, validate_manifest
-from verify_release_archive import stage_binary
-from preserve_release_assets import preserve_assets
+from preserve_release_assets import preserve_assets, release_is_complete
+from release_versions import previous_tag
+from verify_release_archive import stage_binary, verify_all_archives
 
 
 class ReleaseToolsTests(unittest.TestCase):
@@ -203,6 +205,68 @@ class ReleaseToolsTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertIn('ghcr.io/veratools/vera@' + digest, command)
             self.assertIn('ghcr.io/veratools/vera:cpu', command)
+
+    def test_previous_tag_follows_semver_and_skips_prereleases_for_stable(self):
+        tags = ['v2.1.0', 'v2.1.1-rc.1', 'v2.1.1', 'v2.1.2-rc.1', 'v2.1.2', 'v2.10.0']
+        self.assertEqual(previous_tag(tags, 'v2.1.2'), 'v2.1.1')
+        self.assertEqual(previous_tag(tags, 'v2.1.2-rc.1'), 'v2.1.1')
+        self.assertEqual(previous_tag(tags, 'v2.1.1'), 'v2.1.0')
+        self.assertEqual(previous_tag(tags, 'v2.10.0'), 'v2.1.2')
+        self.assertIsNone(previous_tag(tags, 'v2.1.0'))
+
+    def test_cpu_backend_for_historical_docker_tags(self):
+        self.assertEqual(cpu_backend_for_tag('v2.6.0'), 'blink-code')
+        self.assertEqual(cpu_backend_for_tag('v2.5.0'), 'potion-code')
+        self.assertEqual(cpu_backend_for_tag('v2.0.0'), 'potion-code')
+        self.assertEqual(cpu_backend_for_tag('v1.4.2'), '')
+
+    def test_release_is_complete_checks_manifest_and_all_six_assets(self):
+        manifest = self.manifest()
+        assets = [{'name': asset['archive'], 'size': asset['size'],
+                   'digest': 'sha256:' + asset['sha256']} for asset in manifest['assets'].values()]
+        assets.append({'name': 'release-manifest.json', 'size': 10})
+        published = {'draft': False, 'assets': assets}
+
+        def run(command, **kwargs):
+            if command[1] == 'api':
+                return subprocess.CompletedProcess(command, 0, json.dumps(published), '')
+            directory = Path(command[command.index('--dir') + 1])
+            (directory / 'release-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch('preserve_release_assets.subprocess.run', side_effect=run):
+            self.assertTrue(release_is_complete('v2.0.0', 'VeraTools/vera'))
+            published['assets'] = published['assets'][:-2]
+            self.assertFalse(release_is_complete('v2.0.0', 'VeraTools/vera'))
+
+    def test_verify_all_archives_enforces_ustar_and_zip_layouts(self):
+        for target, ext in TARGETS.items():
+            archive = self.root / f'vera-{target}.{ext}'
+            if ext == 'tar.gz':
+                with tarfile.open(archive, 'w:gz', format=tarfile.USTAR_FORMAT) as bundle:
+                    info = tarfile.TarInfo(f'vera-{target}/vera')
+                    payload = b'binary-bytes'
+                    info.size = len(payload)
+                    bundle.addfile(info, io.BytesIO(payload))
+            else:
+                with zipfile.ZipFile(archive, 'w') as bundle:
+                    bundle.writestr(f'vera-{target}/vera.exe', b'exe-bytes')
+        manifest = self.manifest()
+        (self.root / 'release-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        verify_all_archives(self.root, 'v2.0.0', 'VeraTools/vera')
+
+        # PAX headers (e.g. from macOS BSD tar without --format ustar) must be rejected.
+        mac_archive = self.root / 'vera-aarch64-apple-darwin.tar.gz'
+        with tarfile.open(mac_archive, 'w:gz', format=tarfile.PAX_FORMAT) as bundle:
+            info = tarfile.TarInfo('vera-aarch64-apple-darwin/vera')
+            info.pax_headers = {'SCHILY.xattr.com.apple.provenance': 'x'}
+            payload = b'binary-bytes'
+            info.size = len(payload)
+            bundle.addfile(info, io.BytesIO(payload))
+        manifest = self.manifest()
+        (self.root / 'release-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'unsupported tar header typeflag'):
+            verify_all_archives(self.root, 'v2.0.0', 'VeraTools/vera')
 
 
 if __name__ == '__main__':

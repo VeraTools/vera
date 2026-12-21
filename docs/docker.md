@@ -15,7 +15,7 @@ Each image sets `VERA_BACKEND`, which takes priority over a backend saved with `
 
 ## Run the MCP server
 
-The container starts `vera mcp` by default. Mount your project at `/workspace` and make it the working directory with `-w`. Keep `-i` so the server can read from stdin.
+The container runs as a non-root user (`vera`, UID 10001) with `/workspace` as its default working directory and starts `vera mcp` by default. Mount your project at `/workspace` and keep `-i` so the server can read from stdin. On Linux hosts where the mounted workspace is owned by your user, pass `--user "$(id -u):$(id -g)"` so `.vera/` stays owned by you.
 
 CPU:
 
@@ -73,16 +73,16 @@ For a GPU image, add its device flags to `args`, for example:
 
 Starting with 2.6, the CPU image uses Blink Code. To keep an existing Potion index, pass `-e VERA_BACKEND=potion-code` to `docker run`. To switch models, rebuild with `index --replace .` in the mounted repository.
 
-On first use, the CPU image downloads the selected model, and the GPU images download their ONNX models and runtime. They are stored in `/root/.local/share/vera/` inside the container. Mount a volume there so later runs reuse them:
+On first use, the CPU image downloads the selected model, and the GPU images download their ONNX models and runtime. Images set `VERA_HOME=/var/cache/vera`, so mount a volume there to reuse downloaded models across runs:
 
 ```bash
 docker run --rm -i \
   -v "$(pwd):/workspace" -w /workspace \
-  -v vera-models:/root/.local/share/vera \
+  -v vera-models:/var/cache/vera \
   ghcr.io/veratools/vera:cpu
 ```
 
-Older setups that mount a volume at `/root/.vera/` still work. You can also set `VERA_HOME` to choose the data path.
+If you are migrating from an older setup that mounted a volume at `/root/.local/share/vera` or `/root/.vera`, pass `-e VERA_HOME=/root/.local/share/vera` (or move the volume mount to `/var/cache/vera`). You can set `VERA_HOME` to any writable path inside the container.
 
 ## Run other commands
 
@@ -99,8 +99,8 @@ docker run --rm -v "$(pwd):/workspace" -w /workspace ghcr.io/veratools/vera:cpu 
 | Image | Host requirements |
 |---|---|
 | `cuda` | NVIDIA driver that supports CUDA 13.1, and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) |
-| `rocm` | AMD GPU with ROCm 6 drivers; `/dev/kfd` and `/dev/dri` accessible |
-| `openvino` | Intel GPU or iGPU with the Intel compute runtime; `/dev/dri` accessible; Linux x86_64 only |
+| `rocm` | AMD GPU with ROCm 6 drivers; `/dev/kfd` and `/dev/dri` accessible (add `--group-add video --group-add render` if host device GIDs differ) |
+| `openvino` | Intel GPU or iGPU with the Intel compute runtime; `/dev/dri` accessible (add `--group-add render` if host device GID differs); Linux x86_64 only |
 
 ## Build the images yourself
 
