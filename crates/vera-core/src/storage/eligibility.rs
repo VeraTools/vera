@@ -49,81 +49,15 @@ pub(crate) fn reset_eligibility_build_count() {
 }
 
 const SENTINEL_PATH_ID: u32 = u32::MAX;
-const SENTINEL_LANGUAGE: u16 = u16::MAX;
+const SENTINEL_LANGUAGE: u8 = u8::MAX;
 
-/// Compact language map size sentinel; valid ids are 0..66.
-pub(crate) fn language_to_compact(lang: Language) -> u16 {
-    match lang {
-        Language::Rust => 0,
-        Language::TypeScript => 1,
-        Language::JavaScript => 2,
-        Language::Python => 3,
-        Language::Go => 4,
-        Language::Java => 5,
-        Language::C => 6,
-        Language::Cpp => 7,
-        Language::Ruby => 8,
-        Language::Swift => 9,
-        Language::Kotlin => 10,
-        Language::Scala => 11,
-        Language::Zig => 12,
-        Language::Lua => 13,
-        Language::Bash => 14,
-        Language::CSharp => 15,
-        Language::Php => 16,
-        Language::Haskell => 17,
-        Language::Elixir => 18,
-        Language::Dart => 19,
-        Language::Sql => 20,
-        Language::Hcl => 21,
-        Language::Protobuf => 22,
-        Language::Html => 23,
-        Language::Css => 24,
-        Language::Scss => 25,
-        Language::Vue => 26,
-        Language::GraphQl => 27,
-        Language::CMake => 28,
-        Language::Dockerfile => 29,
-        Language::Xml => 30,
-        Language::ObjectiveC => 31,
-        Language::Perl => 32,
-        Language::Julia => 33,
-        Language::Nix => 34,
-        Language::OCaml => 35,
-        Language::Groovy => 36,
-        Language::Clojure => 37,
-        Language::CommonLisp => 38,
-        Language::Erlang => 39,
-        Language::FSharp => 40,
-        Language::Fortran => 41,
-        Language::PowerShell => 42,
-        Language::R => 43,
-        Language::Matlab => 44,
-        Language::DLang => 45,
-        Language::Fish => 46,
-        Language::Zsh => 47,
-        Language::Luau => 48,
-        Language::Scheme => 49,
-        Language::Racket => 50,
-        Language::Elm => 51,
-        Language::Glsl => 52,
-        Language::Hlsl => 53,
-        Language::Svelte => 54,
-        Language::Astro => 55,
-        Language::Makefile => 56,
-        Language::Ini => 57,
-        Language::Nginx => 58,
-        Language::Prisma => 59,
-        Language::Rst => 60,
-        Language::Toml => 61,
-        Language::Yaml => 62,
-        Language::Json => 63,
-        Language::Markdown => 64,
-        Language::Unknown => 65,
-    }
+/// Compact language id derived directly from `#[repr(u8)] Language`.
+#[inline]
+pub(crate) const fn language_to_compact(lang: Language) -> u8 {
+    lang as u8
 }
 
-pub(crate) fn parse_language_compact(s: &str) -> Option<u16> {
+pub(crate) fn parse_language_compact(s: &str) -> Option<u8> {
     // Language Display is lower-case; parsing is case-insensitive via eq_ignore_ascii_case in matches_file.
     // Try FromStr after lowercasing; it expects lower-case wire names.
     let lower = s.to_ascii_lowercase();
@@ -160,9 +94,13 @@ pub struct EligibilityMap {
     /// Per-row path-id, length = max_rowid, index = rowid-1. SENTINEL for missing.
     pub path_ids: Vec<u32>,
     /// Per-row language compact, length = max_rowid, index = rowid-1. SENTINEL for missing.
-    pub languages: Vec<u16>,
+    pub languages: Vec<u8>,
     /// Maximum rowid used to size arrays.
     pub max_rowid: i64,
+    /// Vector store generation captured atomically with this map.
+    pub generation: u64,
+    /// Vector store database identity captured atomically with this map.
+    pub database_id: String,
 }
 
 impl EligibilityMap {
@@ -181,20 +119,76 @@ impl EligibilityMap {
                     metadata_path.display()
                 ))
             })?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
-        // ATTACH vector db as vecdb.
-        let vector_path_str = vector_path.to_str().ok_or_else(|| {
+        // ATTACH vector db as vecdb via bound parameter (supports quotes and non-UTF-8 Unix paths).
+        #[cfg(unix)]
+        let vector_path_param = rusqlite::types::ToSqlOutput::Borrowed(
+            rusqlite::types::ValueRef::Text(vector_path.as_os_str().as_encoded_bytes()),
+        );
+        #[cfg(not(unix))]
+        let vector_path_param = vector_path.to_str().ok_or_else(|| {
             EligibilityError::Io("eligibility: vector path is not valid unicode".to_string())
         })?;
-        let vector_path_str = vector_path_str.replace('\'', "''");
-        conn.execute_batch(&format!("ATTACH DATABASE '{vector_path_str}' AS vecdb"))
+        conn.execute("ATTACH DATABASE ?1 AS vecdb", [vector_path_param])
             .map_err(|e| {
                 EligibilityError::Io(format!("eligibility: failed to attach vector db: {e}"))
             })?;
 
-        // Distinct paths.
+        // Pin both attached databases to a single consistent read snapshot.
+        let tx = conn.unchecked_transaction().map_err(|e| {
+            EligibilityError::Io(format!(
+                "eligibility: failed to begin read snapshot transaction: {e}"
+            ))
+        })?;
+
+        // Read vector store generation and database_id from the pinned snapshot.
+        let generation_str: String = tx
+            .query_row(
+                "SELECT value FROM vecdb.vector_store_meta WHERE key = 'generation'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                EligibilityError::Stale(format!(
+                    "eligibility: failed to read vector store generation: {e}"
+                ))
+            })?;
+        let generation: u64 = generation_str.parse().map_err(|e| {
+            EligibilityError::Corrupted(format!(
+                "eligibility: invalid vector store generation '{generation_str}': {e}"
+            ))
+        })?;
+        let database_id: String = tx
+            .query_row(
+                "SELECT value FROM vecdb.vector_store_meta WHERE key = 'database_id'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                EligibilityError::Stale(format!(
+                    "eligibility: failed to read vector store database_id: {e}"
+                ))
+            })?;
+
+        // Max rowid: use vecdb.sqlite_sequence high-water mark to match flat snapshot sizing.
+        let max_rowid: i64 = tx
+            .query_row(
+                "SELECT COALESCE(
+                    (SELECT seq FROM vecdb.sqlite_sequence WHERE name = 'chunk_id_map'),
+                    (SELECT MAX(rowid) FROM vecdb.chunk_id_map),
+                    0
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                EligibilityError::Io(format!("eligibility: failed to read max rowid: {e}"))
+            })?;
+
+        // Distinct paths, pre-normalized to '/' once.
         let distinct_paths: Vec<String> = {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare("SELECT DISTINCT file_path FROM chunks ORDER BY file_path")
                 .map_err(|e| {
                     EligibilityError::Io(format!(
@@ -210,53 +204,34 @@ impl EligibilityMap {
                 })?;
             let mut paths = Vec::new();
             for r in rows {
-                paths.push(r.map_err(|e| {
+                let raw = r.map_err(|e| {
                     EligibilityError::Corrupted(format!(
                         "eligibility: failed to read distinct path: {e}"
                     ))
-                })?);
+                })?;
+                paths.push(if raw.contains('\\') {
+                    raw.replace('\\', "/")
+                } else {
+                    raw
+                });
             }
             paths
         };
 
-        if distinct_paths.is_empty() {
-            // Empty index edge: still build empty map with zero rows; but we need max_rowid.
-            // Continue to allocate arrays (maybe zero).
-        }
-
         let mut path_to_id: HashMap<String, u32> = HashMap::with_capacity(distinct_paths.len());
         for (idx, path) in distinct_paths.iter().enumerate() {
-            let key = path.replace('\\', "/");
-            // Note: if distinct table contains both 'a\b' and 'a/b' they'd collide; but indexing is consistent slash.
-            path_to_id.insert(key, idx as u32);
+            path_to_id.insert(path.clone(), idx as u32);
         }
-
-        // Max rowid: use sqlite_sequence high-water mark to match flat snapshot sizing.
-        let max_rowid: i64 = conn
-            .query_row(
-                "SELECT COALESCE(
-                    (SELECT seq FROM sqlite_sequence WHERE name = 'chunk_id_map'),
-                    (SELECT MAX(rowid) FROM vecdb.chunk_id_map),
-                    0
-                )",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| {
-                EligibilityError::Io(format!("eligibility: failed to read max rowid: {e}"))
-            })?;
 
         let size = if max_rowid < 0 { 0 } else { max_rowid as usize };
         let mut path_ids = vec![SENTINEL_PATH_ID; size];
         let mut languages = vec![SENTINEL_LANGUAGE; size];
 
-        // If there are no rows, skip join.
-        if size > 0 && !distinct_paths.is_empty() {
-            let mut stmt = conn
+        if size > 0 {
+            let mut stmt = tx
                 .prepare(
                     "SELECT vecdb.chunk_id_map.rowid, chunks.file_path, chunks.language \
-                     FROM vecdb.chunk_id_map JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id \
-                     ORDER BY vecdb.chunk_id_map.rowid",
+                     FROM vecdb.chunk_id_map JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id",
                 )
                 .map_err(|e| {
                     EligibilityError::Io(format!("eligibility: failed to prepare join: {e}"))
@@ -281,11 +256,21 @@ impl EligibilityMap {
                     ))
                 })?;
                 if rowid <= 0 || rowid > max_rowid {
-                    continue;
+                    return Err(EligibilityError::Stale(format!(
+                        "eligibility: rowid {rowid} exceeds max_rowid {max_rowid}"
+                    )));
                 }
                 let idx = (rowid - 1) as usize;
-                let key = file_path.replace('\\', "/");
-                let pid = path_to_id.get(&key).copied().unwrap_or(SENTINEL_PATH_ID);
+                let normalized: std::borrow::Cow<'_, str> = if file_path.contains('\\') {
+                    std::borrow::Cow::Owned(file_path.replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(file_path.as_str())
+                };
+                let pid = path_to_id.get(normalized.as_ref()).copied().ok_or_else(|| {
+                    EligibilityError::Stale(format!(
+                        "eligibility: joined file_path '{file_path}' missing from distinct_paths"
+                    ))
+                })?;
                 let lang_compact = parse_language_compact(&lang_str).ok_or_else(|| {
                     EligibilityError::Corrupted(format!(
                         "invalid stored language '{lang_str}' for chunk row {rowid}"
@@ -294,50 +279,9 @@ impl EligibilityMap {
                 path_ids[idx] = pid;
                 languages[idx] = lang_compact;
             }
-        } else if size > 0 {
-            // Distinct paths empty but rows exist? still need join but path map empty -> all sentinels remain.
-            // Still run join to populate languages.
-            let mut stmt = conn
-                .prepare(
-                    "SELECT vecdb.chunk_id_map.rowid, chunks.file_path, chunks.language \
-                     FROM vecdb.chunk_id_map JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id \
-                     ORDER BY vecdb.chunk_id_map.rowid",
-                )
-                .map_err(|e| {
-                    EligibilityError::Io(format!(
-                        "eligibility: failed to prepare join (empty distinct): {e}"
-                    ))
-                })?;
-            let mut rows = stmt.query([]).map_err(|e| {
-                EligibilityError::Io(format!("eligibility: failed to query join: {e}"))
-            })?;
-            while let Some(row) = rows.next().map_err(|e| {
-                EligibilityError::Io(format!("eligibility: failed to fetch join row: {e}"))
-            })? {
-                let rowid: i64 = row
-                    .get(0)
-                    .map_err(|e| EligibilityError::Corrupted(format!("eligibility: rowid: {e}")))?;
-                let _file_path: String = row.get(1).map_err(|e| {
-                    EligibilityError::Corrupted(format!("eligibility: file_path: {e}"))
-                })?;
-                let lang_str: String = row.get(2).map_err(|e| {
-                    EligibilityError::Corrupted(format!("eligibility: language: {e}"))
-                })?;
-                if rowid <= 0 || rowid > max_rowid {
-                    continue;
-                }
-                let idx = (rowid - 1) as usize;
-                // path remains sentinel
-                let lang_compact = parse_language_compact(&lang_str).ok_or_else(|| {
-                    EligibilityError::Corrupted(format!(
-                        "invalid stored language '{lang_str}' for chunk row {rowid}"
-                    ))
-                })?;
-                languages[idx] = lang_compact;
-            }
         }
 
-        // DETACH to clean up (optional).
+        drop(tx);
         let _ = conn.execute_batch("DETACH DATABASE vecdb");
 
         Ok(Self {
@@ -346,13 +290,9 @@ impl EligibilityMap {
             path_ids,
             languages,
             max_rowid,
+            generation,
+            database_id,
         })
-    }
-
-    /// Verify the map is consistent with current max_rowid (e.g. after vector update).
-    /// If size mismatches, caller should treat as stale and rebuild/fallback.
-    pub fn is_consistent_with_max_rowid(&self, current_max_rowid: i64) -> bool {
-        self.max_rowid == current_max_rowid
     }
 }
 
@@ -365,7 +305,7 @@ pub enum PathEligibility {
 
 pub struct QueryEligibility {
     pub path: PathEligibility,
-    pub language: Option<u16>, // None => all, Some => specific compact; None + Path::All would be unfiltered but we never build for that.
+    pub language: Option<u8>, // None => all, Some => specific compact; None + Path::All would be unfiltered but we never build for that.
     // For instrumentation: whether language was unknown -> empty
     pub language_empty: bool,
 }
@@ -407,19 +347,15 @@ pub fn resolve_query_eligibility(
             let mut allowed = vec![false; map.distinct_paths.len()];
             let mut any = false;
             for exact_path in exact.iter() {
-                let key = exact_path.replace('\\', "/");
-                // Note: we also need to handle normalization like leading ./ etc? Use same as path_to_id key: slash only.
-                // But exact_paths equality in SearchFilters uses slash-only; so we match that.
-                if let Some(&pid) = map.path_to_id.get(&key) {
+                let key: std::borrow::Cow<'_, str> = if exact_path.contains('\\') {
+                    std::borrow::Cow::Owned(exact_path.replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(exact_path.as_str())
+                };
+                // Match `SearchFilters::matches_file`: slash normalization only.
+                if let Some(&pid) = map.path_to_id.get(key.as_ref()) {
                     allowed[pid as usize] = true;
                     any = true;
-                } else {
-                    // Also try with stripped leading ./ and trailing /
-                    let stripped = key.strip_prefix("./").unwrap_or(&key).trim_end_matches('/');
-                    if let Some(&pid2) = map.path_to_id.get(stripped) {
-                        allowed[pid2 as usize] = true;
-                        any = true;
-                    }
                 }
             }
             if !any {
@@ -577,6 +513,8 @@ mod tests {
             path_ids,
             languages,
             max_rowid: 4,
+            generation: 0,
+            database_id: String::new(),
         }
     }
 

@@ -748,7 +748,7 @@ where
         };
         let bm25_dir = idx_dir.join("bm25");
         let bm25_index =
-            Bm25Index::open(&bm25_dir).context("failed to open BM25 index for update")?;
+            Bm25Index::open_existing(&bm25_dir).context("failed to open BM25 index for update")?;
 
         // Queue all BM25 deletions before additions in one writer lifecycle.
         // Publish it before file hashes certify the replacement stores.

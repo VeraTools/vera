@@ -595,6 +595,7 @@ impl Chunk {
 /// rather than derived, so the JSON wire name is always the same string
 /// `--lang` accepts. A derived `rename_all` lowercases the Rust variant name,
 /// which silently diverges for any variant not named after its own wire name.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Language {
     Rust,

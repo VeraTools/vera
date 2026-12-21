@@ -859,7 +859,7 @@ fn store_worker(
     let bm25_writer = bm25_index
         .begin_bulk_build()
         .context("failed to open bulk BM25 writer")?;
-    let mut vector_store = None;
+    let mut vector_writer: Option<crate::storage::vector::VectorBulkWriter> = None;
     let mut stored_dim = None;
     let mut busy = setup_start.elapsed();
 
@@ -898,16 +898,19 @@ fn store_worker(
                             job.window_dim
                         );
                     } else {
-                        let store = VectorStore::open(&build_dir.join(VECTOR_DB), job.window_dim)
-                            .context("failed to open staging vector store")?;
+                        let writer = VectorStore::begin_bulk_build(
+                            &build_dir.join(VECTOR_DB),
+                            job.window_dim,
+                        )
+                        .context("failed to open staging vector bulk writer")?;
                         metadata_store
                             .set_index_meta("embedding_dim", &job.window_dim.to_string())
                             .context("failed to store embedding_dim")?;
-                        vector_store = Some(store);
+                        vector_writer = Some(writer);
                         stored_dim = Some(job.window_dim);
                     }
                 }
-                if let Some(vector_store) = vector_store.as_ref() {
+                if let Some(vector_writer) = vector_writer.as_mut() {
                     let batch: Vec<(&str, &[f32])> = job
                         .embeddings
                         .iter()
@@ -916,7 +919,7 @@ fn store_worker(
                     // The staging store is freshly created, so every chunk id
                     // is new and the re-insert defenses of insert_batch
                     // cannot match.
-                    vector_store
+                    vector_writer
                         .insert_batch_fresh(&batch)
                         .context("failed to insert vectors")?;
                 }
@@ -939,6 +942,11 @@ fn store_worker(
                     metadata_store
                         .set_index_meta("embedding_dim", &fallback_dim.to_string())
                         .context("failed to store embedding_dim")?;
+                }
+                if let Some(writer) = vector_writer.take() {
+                    writer
+                        .finish()
+                        .context("failed to finalize staging vector sidecar")?;
                 }
                 // Commit the BM25 index once for the whole build.
                 // Certification stays last: it attests that every staged

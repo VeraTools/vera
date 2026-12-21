@@ -1307,6 +1307,7 @@ mod indexed_files_cache_tests {
             .unwrap()
             .insert_chunks(&[chunk("src/a.rs")])
             .unwrap();
+        let _bm25 = crate::storage::bm25::Bm25Index::open(&index_dir.join("bm25")).unwrap();
 
         let stores = SearchStores::open(index_dir).unwrap();
 

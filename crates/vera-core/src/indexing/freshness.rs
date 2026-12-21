@@ -22,7 +22,7 @@ pub const INDEX_FORMAT_VERSION_KEY: &str = "index_format_version";
 /// Increment this when the on-disk chunk or index format changes incompatibly.
 /// Eval harness `reuse_index` gates on this value; a missing or mismatched
 /// version forces a full re-index so stale chunk identity is never reused.
-pub const INDEX_FORMAT_VERSION: &str = "2";
+pub const INDEX_FORMAT_VERSION: &str = "3";
 /// Written last during index publication; its absence means the index was not
 /// fully written (interrupted build). `reuse_index` refuses to reuse an index
 /// lacking this marker.

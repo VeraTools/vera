@@ -220,7 +220,7 @@ impl SearchStores {
             index_dir,
             &completeness_metadata,
         )?;
-        let bm25 = Bm25Index::open(&index_dir.join("bm25"))
+        let bm25 = Bm25Index::open_existing(&index_dir.join("bm25"))
             .context("failed to open BM25 index for search")?;
         let bm25_metadata = super::open_search_metadata(index_dir)?;
         let vector_metadata = MetadataStore::open_existing(&metadata_path)
@@ -391,7 +391,8 @@ impl SearchStores {
         }
 
         let store = Arc::new(Mutex::new(
-            VectorStore::open(&self.vector_path, dim).context("failed to open vector store")?,
+            VectorStore::open_existing_readonly(&self.vector_path, dim)
+                .context("failed to open vector store")?,
         ));
         let stamp = vector_store_stamp(&self.vector_path);
         *cached = Some(CachedVectorStore {
@@ -599,7 +600,7 @@ async fn search_hybrid_inner(
                         bm25_candidates,
                     )
                 }),
-            None => Bm25Index::open(&bm25_dir)
+            None => Bm25Index::open_existing(&bm25_dir)
                 .context("failed to open BM25 index for search")
                 .and_then(|index| {
                     let store = MetadataStore::open_existing(&metadata_path)
@@ -654,7 +655,7 @@ async fn search_hybrid_inner(
         None => None,
     };
     let vector_store_direct: Option<VectorStore> = if stores.is_none() {
-        match VectorStore::open(&index_dir.join("vectors.db"), stored_dim) {
+        match VectorStore::open_existing_readonly(&index_dir.join("vectors.db"), stored_dim) {
             Ok(v) => Some(v),
             Err(e) => {
                 vector_store_error = Some(e);

@@ -1046,9 +1046,10 @@ mod tests {
                 ),
             );
             if let Err(err) = res {
-                let err_msg = err.to_string();
+                let err_msg = format!("{err:#}");
                 assert!(
                     err_msg.contains("tantivy")
+                        || err_msg.contains("BM25")
                         || err_msg.contains("Failed to initialize local embedding provider")
                         || err_msg.contains("No such file")
                         || err_msg.contains("not found"),
@@ -1057,6 +1058,9 @@ mod tests {
                 );
             }
         }
+
+        // Create an empty BM25 index so step 2 tests metadata-dimension inference cleanly.
+        let _bm25 = crate::storage::bm25::Bm25Index::open(&index_dir.join("bm25")).unwrap();
 
         // 2. Test metadata-dimension inference path (API provider returns None for expected_dim)
         // The dummy provider credentials are already set by the guard above.
