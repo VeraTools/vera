@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 use anyhow::{Result, bail};
 use cap_std::fs::Dir;
 use regex::{Captures, Regex};
-use tree_sitter::Parser;
 
 use crate::corpus::{ContentClass, classify_content};
 use crate::parsing::languages;
@@ -463,9 +462,9 @@ impl SyntaxFilter {
 
         let tree =
             languages::tree_sitter_grammar_for_path(language, file_path).and_then(|grammar| {
-                let mut parser = Parser::new();
-                parser.set_language(&grammar).ok()?;
-                parser.parse(content, None)
+                crate::parsing::with_parser(&grammar, |parser| parser.parse(content, None))
+                    .ok()
+                    .flatten()
             });
         Self(tree)
     }

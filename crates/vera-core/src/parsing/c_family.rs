@@ -1,5 +1,6 @@
 //! Conservative recovery for C-family syntax in source-search indexes.
 
+use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -24,15 +25,23 @@ pub(super) fn recover(
     if language != Language::C || !tree.root_node().has_error() {
         return Some((tree, language));
     }
-    let extension = file_path.rsplit('.').next().unwrap_or_default();
-    if !extension.eq_ignore_ascii_case("h") {
+    let is_dot_h = Path::new(file_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h"));
+    if !is_dot_h {
         return Some((tree, language));
     }
-    parser
-        .set_language(&super::languages::tree_sitter_grammar(Language::Cpp)?)
-        .ok()?;
-    let candidate = parser.parse(source, None)?;
-    let candidate = recover_annotations(parser, source, candidate)?;
+    let cpp_grammar = super::languages::tree_sitter_grammar(Language::Cpp)?;
+    parser.set_language(&cpp_grammar).ok()?;
+    let cpp_result = parser
+        .parse(source, None)
+        .and_then(|candidate| recover_annotations(parser, source, candidate));
+    // Always restore C on the shared parser so thread-local language caches stay accurate.
+    if let Some(c_grammar) = super::languages::tree_sitter_grammar(Language::C) {
+        let _ = parser.set_language(&c_grammar);
+    }
+    let candidate = cpp_result?;
     if !candidate.root_node().has_error() && has_cpp_construct(&candidate) {
         Some((candidate, Language::Cpp))
     } else {
@@ -47,13 +56,13 @@ fn recover_annotations(parser: &mut Parser, source: &str, tree: Tree) -> Option<
     if !tree.root_node().has_error() {
         return Some(tree);
     }
-    let mut masked = source.as_bytes().to_vec();
+    let mut masked: Option<Vec<u8>> = None;
     let guards_changed = mask_linkage_guards(source, &tree, &mut masked);
     let mut annotations_changed = false;
     // Removing a linkage wrapper can expose annotation errors that were
     // previously swallowed by a file-wide ERROR node.
     let guard_tree = if guards_changed {
-        parser.parse(&masked, None)
+        parser.parse(masked.as_deref().unwrap_or(source.as_bytes()), None)
     } else {
         None
     };
@@ -77,7 +86,8 @@ fn recover_annotations(parser: &mut Parser, source: &str, tree: Tree) -> Option<
                 && is_code_offset(scan_tree, node.start_byte())
             {
                 let start = node.start_byte() + text.len() - trimmed.len();
-                masked[start..start + token.len()].fill(b' ');
+                let buf = masked.get_or_insert_with(|| source.as_bytes().to_vec());
+                buf[start..start + token.len()].fill(b' ');
                 annotations_changed = true;
             }
         }
@@ -95,7 +105,7 @@ fn recover_annotations(parser: &mut Parser, source: &str, tree: Tree) -> Option<
         return Some(tree);
     }
     let candidate = if annotations_changed {
-        parser.parse(&masked, None)?
+        parser.parse(masked.as_deref().unwrap_or(source.as_bytes()), None)?
     } else {
         guard_tree?
     };
@@ -108,7 +118,7 @@ fn recover_annotations(parser: &mut Parser, source: &str, tree: Tree) -> Option<
 
 /// Match only the conventional, three-line C++ linkage wrappers. This is not
 /// a preprocessor: no conditional branch containing declarations is discarded.
-fn mask_linkage_guards(source: &str, tree: &Tree, masked: &mut [u8]) -> bool {
+fn mask_linkage_guards(source: &str, tree: &Tree, masked: &mut Option<Vec<u8>>) -> bool {
     static GUARD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"(?m)^[\t ]*#[\t ]*(?:ifdef[\t ]+__cplusplus|if[\t ]+defined[\t ]*(?:\([\t ]*__cplusplus[\t ]*\)|[\t ]+__cplusplus))[\t ]*\r?\n"#,
@@ -116,7 +126,11 @@ fn mask_linkage_guards(source: &str, tree: &Tree, masked: &mut [u8]) -> bool {
             r#"[\t ]*#[\t ]*endif[\t ]*(?://[^\r\n]*|/\*(?:[^*\r\n]|\*+[^*/\r\n])*\*+/)?[\t ]*\r?$"#,
         )).expect("valid linkage guard regex")
     });
+    if !source.contains("__cplusplus") {
+        return false;
+    }
     let mut openings = Vec::new();
+    let mut brace_leaves: Option<Vec<(usize, bool)>> = None;
     let mut changed = false;
     for captures in GUARD.captures_iter(source) {
         let whole = captures.get(0).expect("whole guard");
@@ -127,56 +141,73 @@ fn mask_linkage_guards(source: &str, tree: &Tree, masked: &mut [u8]) -> bool {
         }
         if body.as_str().starts_with("extern") {
             openings.push((whole.range(), body.end() - 1));
-        } else if let Some((open_range, open_brace)) = openings.pop()
-            && matching_braces(tree, open_brace, body.start())
-        {
-            for range in [open_range, whole.range()] {
-                for byte in &mut masked[range] {
-                    if !matches!(*byte, b'\r' | b'\n') {
-                        *byte = b' ';
+        } else if let Some((open_range, open_brace)) = openings.pop() {
+            let leaves = brace_leaves.get_or_insert_with(|| collect_brace_leaves(tree));
+            if matching_braces(leaves, open_brace, body.start()) {
+                let buf = masked.get_or_insert_with(|| source.as_bytes().to_vec());
+                for range in [open_range, whole.range()] {
+                    for byte in &mut buf[range] {
+                        if !matches!(*byte, b'\r' | b'\n') {
+                            *byte = b' ';
+                        }
                     }
                 }
+                changed = true;
             }
-            changed = true;
         }
     }
     changed
 }
 
-/// Require the two wrapper braces to match lexically; skip comments, string
-/// literals and synthetic missing tokens by inspecting actual brace leaves.
-fn matching_braces(tree: &Tree, opening: usize, closing: usize) -> bool {
-    let mut depth = 0usize;
+/// Collect actual non-missing `{` / `}` brace leaf byte offsets once per tree
+/// in source order so multiple linkage-guard pairs can be checked without
+/// re-walking the AST.
+fn collect_brace_leaves(tree: &Tree) -> Vec<(usize, bool)> {
+    let mut leaves = Vec::new();
     let mut cursor = tree.walk();
-    loop {
+    'walk: loop {
         let node = cursor.node();
-        if node.start_byte() > closing {
-            return false;
-        }
-        if node.start_byte() >= opening && node.start_byte() <= closing && !node.is_missing() {
+        if !node.is_missing() {
             match node.kind() {
-                "{" => depth += 1,
-                "}" => {
-                    let Some(next) = depth.checked_sub(1) else {
-                        return false;
-                    };
-                    depth = next;
-                    if depth == 0 {
-                        return node.start_byte() == closing;
-                    }
-                }
+                "{" => leaves.push((node.start_byte(), true)),
+                "}" => leaves.push((node.start_byte(), false)),
                 _ => {}
             }
         }
-        if node.end_byte() > opening && cursor.goto_first_child() {
+        if cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return false;
+                break 'walk;
             }
         }
     }
+    leaves
+}
+
+/// Require the two wrapper braces to match lexically using pre-collected
+/// brace leaves (which already exclude comments, strings, and missing tokens).
+fn matching_braces(leaves: &[(usize, bool)], opening: usize, closing: usize) -> bool {
+    let start_idx = leaves.partition_point(|&(offset, _)| offset < opening);
+    let mut depth = 0usize;
+    for &(offset, is_open) in &leaves[start_idx..] {
+        if offset > closing {
+            return false;
+        }
+        if is_open {
+            depth += 1;
+        } else {
+            let Some(next) = depth.checked_sub(1) else {
+                return false;
+            };
+            depth = next;
+            if depth == 0 {
+                return offset == closing;
+            }
+        }
+    }
+    false
 }
 
 fn is_code_offset(tree: &Tree, offset: usize) -> bool {
@@ -458,9 +489,9 @@ mod tests {
             .set_language(&super::super::languages::tree_sitter_grammar(Language::C).unwrap())
             .unwrap();
         let tree = parser.parse(source, None).unwrap();
-        let mut masked = source.as_bytes().to_vec();
+        let mut masked = None;
         assert!(!super::mask_linkage_guards(source, &tree, &mut masked));
-        assert_eq!(masked, source.as_bytes());
+        assert!(masked.is_none());
     }
 
     #[test]
@@ -474,8 +505,9 @@ mod tests {
                 .set_language(&super::super::languages::tree_sitter_grammar(Language::C).unwrap())
                 .unwrap();
             let tree = parser.parse(source, None).unwrap();
-            let mut masked = source.as_bytes().to_vec();
+            let mut masked = None;
             assert!(!super::mask_linkage_guards(source, &tree, &mut masked));
+            assert!(masked.is_none());
         }
     }
     #[test]

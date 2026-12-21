@@ -1034,24 +1034,19 @@ pub(crate) fn parse_discovered_files_parallel(
             let language = detect_language_for_path(&file.absolute_path);
             let stamp = stamp.filter(|_| language != Language::Rst);
 
-            // RST files need preprocessing before chunking, but refs
-            // come from the raw source, so they can't share a single parse.
+            // RST files need Sphinx preprocessing before chunking; RST has no
+            // call-site syntax (`is_call_node(Rst, _)` is always false).
             // The hash is computed before the parse so the error branch can
             // store the hash of the source that was actually attempted;
             // otherwise a parse-failing RST file looks modified on every
             // update and is re-parsed forever.
             let hash;
             let parsed = if language == Language::Rst {
-                let refs = parsing::parse_and_extract_references_for_path(
-                    &source,
-                    &file.relative_path,
-                    language,
-                );
-                let normalized_source = match parsing::sphinx::preprocess_rst_with_limit(
+                let normalized_source = match parsing::sphinx::preprocess_rst_with_config(
                     &source,
                     &file.absolute_path,
                     repo_root.as_path(),
-                    config.indexing.max_file_size_bytes,
+                    &config.indexing,
                 ) {
                     Ok(preprocessed) => Some(preprocessed),
                     Err(err) => {
@@ -1065,28 +1060,21 @@ pub(crate) fn parse_discovered_files_parallel(
                 };
                 let src = normalized_source.as_deref().unwrap_or(&source);
                 hash = content_hash(src);
-                parsing::parse_file_with_diagnostics(
-                    src,
-                    &file.relative_path,
-                    language,
-                    &config.indexing,
-                )
-                .map(|(chunks, _ignored_refs, diagnostics)| (chunks, refs, diagnostics))
+                parsing::parse_file_full(src, &file.relative_path, language, &config.indexing)
             } else {
                 hash = content_hash(&source);
-                parsing::parse_file_with_diagnostics(
-                    &source,
-                    &file.relative_path,
-                    language,
-                    &config.indexing,
-                )
+                parsing::parse_file_full(&source, &file.relative_path, language, &config.indexing)
             };
 
             match parsed {
-                Ok((chunks, refs, diagnostics)) => {
+                Ok(parsing::ParsedFile {
+                    chunks,
+                    references: refs,
+                    type_relations,
+                    diagnostics,
+                }) => {
                     let language = chunks.first().map_or(language, |chunk| chunk.language);
                     let chunk_count = chunks.len() as u64;
-                    let type_relations = parsing::type_relations::extract_type_relations(&chunks);
                     debug!(
                         file = %file.relative_path,
                         chunks = chunk_count,

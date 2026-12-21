@@ -4,19 +4,28 @@
 //! Tier 1A languages get full AST-based parsing; others fall back to Tier 0.
 
 use tree_sitter::Language as TsLanguage;
+use tree_sitter_language::LanguageFn;
 
 use crate::types::Language;
 
-extern crate tree_sitter_hcl;
-
 unsafe extern "C" {
     fn tree_sitter_sql() -> *const ();
-    fn tree_sitter_hcl() -> *const ();
     fn tree_sitter_proto() -> *const ();
     fn tree_sitter_scss() -> *const ();
     fn tree_sitter_vue() -> *const ();
     fn tree_sitter_dockerfile() -> *const ();
     fn tree_sitter_astro() -> *const ();
+}
+
+/// Construct a `TsLanguage` from a linked C grammar entrypoint using the
+/// official `tree_sitter_language::LanguageFn::from_raw` constructor.
+///
+/// # Safety
+/// `entrypoint` must return a valid, non-null `TSLanguage` descriptor pointer
+/// with static process lifetime.
+unsafe fn from_raw_grammar(entrypoint: unsafe extern "C" fn() -> *const ()) -> TsLanguage {
+    // SAFETY: Caller guarantees `entrypoint` returns a valid static TSLanguage pointer.
+    TsLanguage::new(unsafe { LanguageFn::from_raw(entrypoint) })
 }
 
 /// Returns the tree-sitter grammar for a given language, if supported.
@@ -44,34 +53,21 @@ pub fn tree_sitter_grammar(lang: Language) -> Option<TsLanguage> {
         Language::Haskell => tree_sitter_haskell::LANGUAGE.into(),
         Language::Elixir => tree_sitter_elixir::LANGUAGE.into(),
         Language::Dart => tree_sitter_dart::LANGUAGE.into(),
-        // SAFETY: this linked grammar returns a process-lifetime TSLanguage descriptor.
-        // TsLanguage is repr(transparent) over that same descriptor pointer.
-        Language::Sql => unsafe { std::mem::transmute::<*const (), TsLanguage>(tree_sitter_sql()) },
-        // SAFETY: this linked grammar returns a process-lifetime TSLanguage descriptor.
-        // TsLanguage is repr(transparent) over that same descriptor pointer.
-        Language::Hcl => unsafe { std::mem::transmute::<*const (), TsLanguage>(tree_sitter_hcl()) },
-        // SAFETY: this linked grammar returns a process-lifetime TSLanguage descriptor.
-        // TsLanguage is repr(transparent) over that same descriptor pointer.
-        Language::Protobuf => unsafe {
-            std::mem::transmute::<*const (), TsLanguage>(tree_sitter_proto())
-        },
+        // SAFETY: linked vendored grammar returning a static TSLanguage descriptor.
+        Language::Sql => unsafe { from_raw_grammar(tree_sitter_sql) },
+        Language::Hcl => tree_sitter_hcl::LANGUAGE.into(),
+        // SAFETY: linked vendored grammar returning a static TSLanguage descriptor.
+        Language::Protobuf => unsafe { from_raw_grammar(tree_sitter_proto) },
         Language::Html => tree_sitter_html::LANGUAGE.into(),
         Language::Css => tree_sitter_css::LANGUAGE.into(),
-        // SAFETY: this linked grammar returns a process-lifetime TSLanguage descriptor.
-        // TsLanguage is repr(transparent) over that same descriptor pointer.
-        Language::Scss => unsafe {
-            std::mem::transmute::<*const (), TsLanguage>(tree_sitter_scss())
-        },
-        // SAFETY: this linked grammar returns a process-lifetime TSLanguage descriptor.
-        // TsLanguage is repr(transparent) over that same descriptor pointer.
-        Language::Vue => unsafe { std::mem::transmute::<*const (), TsLanguage>(tree_sitter_vue()) },
+        // SAFETY: linked vendored grammar returning a static TSLanguage descriptor.
+        Language::Scss => unsafe { from_raw_grammar(tree_sitter_scss) },
+        // SAFETY: linked vendored grammar returning a static TSLanguage descriptor.
+        Language::Vue => unsafe { from_raw_grammar(tree_sitter_vue) },
         Language::GraphQl => tree_sitter_graphql::LANGUAGE.into(),
         Language::CMake => tree_sitter_cmake::LANGUAGE.into(),
-        // SAFETY: this linked grammar returns a process-lifetime TSLanguage descriptor.
-        // TsLanguage is repr(transparent) over that same descriptor pointer.
-        Language::Dockerfile => unsafe {
-            std::mem::transmute::<*const (), TsLanguage>(tree_sitter_dockerfile())
-        },
+        // SAFETY: linked vendored grammar returning a static TSLanguage descriptor.
+        Language::Dockerfile => unsafe { from_raw_grammar(tree_sitter_dockerfile) },
         Language::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
         // Tier 2A code languages
         Language::ObjectiveC => tree_sitter_objc::LANGUAGE.into(),
@@ -100,11 +96,8 @@ pub fn tree_sitter_grammar(lang: Language) -> Option<TsLanguage> {
         Language::Hlsl => tree_sitter_hlsl::LANGUAGE_HLSL.into(),
         // Tier 2B structural/config/frontend languages
         Language::Svelte => tree_sitter_svelte_next::LANGUAGE.into(),
-        // SAFETY: this linked grammar returns a process-lifetime TSLanguage descriptor.
-        // TsLanguage is repr(transparent) over that same descriptor pointer.
-        Language::Astro => unsafe {
-            std::mem::transmute::<*const (), TsLanguage>(tree_sitter_astro())
-        },
+        // SAFETY: linked vendored grammar returning a static TSLanguage descriptor.
+        Language::Astro => unsafe { from_raw_grammar(tree_sitter_astro) },
         Language::Makefile => tree_sitter_make::LANGUAGE.into(),
         Language::Ini => tree_sitter_ini::LANGUAGE.into(),
         Language::Nginx => tree_sitter_nginx::LANGUAGE.into(),
@@ -270,6 +263,53 @@ mod tests {
     #[test]
     fn grammars_parse_samples_without_errors() {
         let cases: &[(Language, &str)] = &[
+            (Language::Rust, "fn hello() -> i32 { 1 }\n"),
+            (
+                Language::TypeScript,
+                "function hello(x: number): number { return x; }\n",
+            ),
+            (Language::JavaScript, "function hello(x) { return x; }\n"),
+            (Language::Python, "def hello(x):\n    return x\n"),
+            (
+                Language::Go,
+                "package main\nfunc hello() int { return 1 }\n",
+            ),
+            (Language::Java, "class Hello { int run() { return 1; } }\n"),
+            (Language::C, "int hello(void) { return 1; }\n"),
+            (
+                Language::Cpp,
+                "class Hello { public: int run() { return 1; } };\n",
+            ),
+            (Language::Ruby, "def hello\n  1\nend\n"),
+            (Language::Bash, "hello() {\n  echo hi\n}\n"),
+            (Language::Kotlin, "fun hello(): Int = 1\n"),
+            (Language::Swift, "func hello() -> Int { return 1 }\n"),
+            (Language::Zig, "fn hello() i32 { return 1; }\n"),
+            (Language::Lua, "local function hello() return 1 end\n"),
+            (Language::Scala, "object Hello { def run(): Int = 1 }\n"),
+            (
+                Language::CSharp,
+                "class Hello { int Run() { return 1; } }\n",
+            ),
+            (Language::Php, "<?php\nfunction hello() { return 1; }\n"),
+            (Language::Haskell, "hello :: Int -> Int\nhello x = x + 1\n"),
+            (
+                Language::Elixir,
+                "defmodule Hello do\n  def run, do: 1\nend\n",
+            ),
+            (Language::Dart, "int hello() { return 1; }\n"),
+            (
+                Language::Sql,
+                "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);\n",
+            ),
+            (
+                Language::Hcl,
+                "resource \"aws_s3_bucket\" \"data\" {\n  bucket = \"demo\"\n}\n",
+            ),
+            (
+                Language::Protobuf,
+                "syntax = \"proto3\";\nmessage User { string id = 1; }\n",
+            ),
             (Language::Html, "<div></div>"),
             (Language::Css, "body { color: red; }"),
             (Language::Scss, "$color: red; body { color: $color; }"),

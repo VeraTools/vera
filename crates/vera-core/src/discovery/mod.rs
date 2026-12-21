@@ -333,6 +333,86 @@ impl ExclusionMatcher {
     }
 }
 
+/// Evaluates discovery exclusion and ignore rules for Sphinx `.. include::`
+/// targets without rejecting legitimate `.rst.inc` fragments.
+pub(crate) struct IncludePolicy {
+    canonical_root: PathBuf,
+    overrides: Override,
+    strategy: IgnoreStrategy,
+    no_ignore: bool,
+}
+
+impl IncludePolicy {
+    pub(crate) fn new(canonical_root: PathBuf, config: &IndexingConfig) -> Result<Self> {
+        let overrides = build_overrides(&canonical_root, config)?;
+        let strategy = determine_ignore_strategy(&canonical_root, config)?;
+        Ok(Self {
+            canonical_root,
+            overrides,
+            strategy,
+            no_ignore: config.no_ignore,
+        })
+    }
+
+    /// True if `relative` (already normalized relative to `canonical_root`) is
+    /// excluded by default excludes, CLI `--exclude`, `.veraignore`, `.ignore`,
+    /// `.gitignore`, `.git/info/exclude`, or global gitignore.
+    pub(crate) fn is_excluded(&self, relative: &Path) -> Result<bool> {
+        if override_matches_path_or_any_parents(&self.overrides, relative) {
+            return Ok(true);
+        }
+        if self.no_ignore {
+            return Ok(false);
+        }
+
+        let candidate = self.canonical_root.join(relative);
+        for decision in [
+            explain_custom_ignore_match(
+                &self.canonical_root,
+                relative,
+                self.strategy.use_veraignore,
+            )?,
+            explain_named_ignore_match(
+                &self.canonical_root,
+                relative,
+                ".ignore",
+                PathReason::DotIgnore,
+            )?,
+            if self.strategy.use_gitignore {
+                explain_named_ignore_match(
+                    &self.canonical_root,
+                    relative,
+                    ".gitignore",
+                    PathReason::Gitignore,
+                )?
+            } else {
+                IgnoreDecision::None
+            },
+            if self.strategy.use_gitignore {
+                explain_git_exclude_match(&self.canonical_root, &candidate)?
+            } else {
+                IgnoreDecision::None
+            },
+            if self.strategy.use_gitignore {
+                explain_git_global_match(&candidate)?
+            } else {
+                IgnoreDecision::None
+            },
+        ] {
+            match decision {
+                IgnoreDecision::Ignore(_) => return Ok(true),
+                IgnoreDecision::Whitelist(_) => return Ok(false),
+                IgnoreDecision::None => {}
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(crate) fn normalize_relative_include_path(path: &Path) -> Option<PathBuf> {
+    normalize_relative_path(path)
+}
+
 /// Discover source files in a directory tree.
 ///
 /// Walks the directory respecting .gitignore patterns and default exclusions.

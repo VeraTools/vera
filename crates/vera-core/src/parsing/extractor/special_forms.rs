@@ -6,91 +6,50 @@ use super::classify::classify_node;
 use super::names::extract_name;
 use crate::types::{Language, SymbolType};
 
-/// Extract a symbol from a Scheme `list` node if it starts with `define` or `define-syntax`.
+/// Keyword-to-symbol-type table for Scheme `list` define forms.
+pub(super) const SCHEME_DEFINE_KINDS: &[(&[&str], SymbolType)] =
+    &[(&["define", "define-syntax"], SymbolType::Function)];
+
+/// Keyword-to-symbol-type table for Racket `list` define/module/struct forms.
+pub(super) const RACKET_DEFINE_KINDS: &[(&[&str], SymbolType)] = &[
+    (&["define", "define-syntax"], SymbolType::Function),
+    (&["module", "module*", "module+"], SymbolType::Module),
+    (&["struct"], SymbolType::Struct),
+];
+
+/// Extract a symbol from a Scheme/Racket `list` node matching `keyword_types`.
 ///
-/// Scheme AST: `list` → first child `symbol` "define" → second child is either
-/// a `list` (procedure: name is its first `symbol`) or a `symbol` (variable definition).
-pub(super) fn extract_scheme_define(
+/// AST: `list` → first `symbol` child is the keyword → next meaningful child is
+/// either a `list` (procedure: name is its first `symbol`) or a `symbol`
+/// (variable/module/struct name).
+pub(super) fn extract_sexp_define(
     node: &tree_sitter::Node<'_>,
     source: &[u8],
-) -> Option<RawSymbol> {
-    let mut cursor = node.walk();
-    let children: Vec<_> = node.children(&mut cursor).collect();
-
-    // Need at least: ( symbol <something> )
-    // Find the first `symbol` child (skip parentheses)
-    let first_sym = children.iter().find(|c| c.kind() == "symbol")?;
-    let keyword = first_sym.utf8_text(source).ok()?;
-
-    let sym_type = match keyword {
-        "define" | "define-syntax" => SymbolType::Function,
-        _ => return None,
-    };
-
-    // The name is in the next meaningful child after the keyword
-    let after_keyword: Vec<_> = children
-        .iter()
-        .skip_while(|c| c.start_byte() <= first_sym.start_byte())
-        .filter(|c| c.kind() != "(" && c.kind() != ")")
-        .collect();
-
-    let name = if let Some(next) = after_keyword.first() {
-        if next.kind() == "list" {
-            // (define (hello ...) ...) → name is first symbol in the inner list
-            let mut inner_cursor = next.walk();
-            next.children(&mut inner_cursor)
-                .find(|c| c.kind() == "symbol")
-                .and_then(|c| c.utf8_text(source).ok().map(|s| s.to_string()))
-        } else if next.kind() == "symbol" {
-            // (define x 42) → name is the symbol directly
-            next.utf8_text(source).ok().map(|s| s.to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Some(RawSymbol::at(node, name, sym_type))
-}
-
-/// Extract a symbol from a Racket `list` node for define/module/struct forms.
-pub(super) fn extract_racket_define(
-    node: &tree_sitter::Node<'_>,
-    source: &[u8],
+    keyword_types: &[(&[&str], SymbolType)],
 ) -> Option<RawSymbol> {
     let mut cursor = node.walk();
     let children: Vec<_> = node.children(&mut cursor).collect();
 
     let first_sym = children.iter().find(|c| c.kind() == "symbol")?;
     let keyword = first_sym.utf8_text(source).ok()?;
+    let sym_type = keyword_types
+        .iter()
+        .find_map(|(keywords, ty)| keywords.contains(&keyword).then_some(*ty))?;
 
-    let sym_type = match keyword {
-        "define" | "define-syntax" => SymbolType::Function,
-        "module" | "module*" | "module+" => SymbolType::Module,
-        "struct" => SymbolType::Struct,
-        _ => return None,
-    };
-
-    let after_keyword: Vec<_> = children
+    let next = children
         .iter()
         .skip_while(|c| c.start_byte() <= first_sym.start_byte())
-        .filter(|c| c.kind() != "(" && c.kind() != ")")
-        .collect();
+        .find(|c| c.kind() != "(" && c.kind() != ")");
 
-    let name = if let Some(next) = after_keyword.first() {
-        if next.kind() == "list" {
+    let name = match next {
+        Some(next) if next.kind() == "list" => {
             let mut inner_cursor = next.walk();
             next.children(&mut inner_cursor)
                 .find(|c| c.kind() == "symbol")
-                .and_then(|c| c.utf8_text(source).ok().map(|s| s.to_string()))
-        } else if next.kind() == "symbol" {
-            next.utf8_text(source).ok().map(|s| s.to_string())
-        } else {
-            None
+                .and_then(|c| c.utf8_text(source).ok().map(str::to_string))
         }
-    } else {
-        None
+        Some(next) if next.kind() == "symbol" => next.utf8_text(source).ok().map(str::to_string),
+        _ => None,
     };
 
     Some(RawSymbol::at(node, name, sym_type))
@@ -326,48 +285,52 @@ pub(super) fn extract_bash_case_items(
         SymbolType::Function,
     ));
 
-    fn visit(
-        node: tree_sitter::Node<'_>,
-        source: &[u8],
-        function_name: Option<&str>,
-        symbols: &mut Vec<RawSymbol>,
-    ) {
-        if node.kind() == "case_statement" {
-            let mut cursor = node.walk();
-            for item in node
-                .named_children(&mut cursor)
-                .filter(|child| child.kind() == "case_item")
-            {
-                let mut value_cursor = item.walk();
-                let Some(pattern) = item
-                    .children_by_field_name("value", &mut value_cursor)
-                    .next()
-                    .and_then(|value| value.utf8_text(source).ok())
-                    .and_then(bash_case_pattern_name)
-                else {
-                    continue;
-                };
-
-                let name = function_name
-                    .map(|parent| format!("{parent} {pattern}"))
-                    .unwrap_or(pattern);
-                symbols.push(RawSymbol::at(&item, Some(name), SymbolType::Function));
-            }
-        }
-
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            // The generic extractor treats a function definition as a leaf;
-            // do not attribute a nested function's case arms to its parent.
-            if child.kind() != "function_definition" {
-                visit(child, source, function_name, symbols);
-            }
-        }
+    let mut cursor = function_node.walk();
+    if !cursor.goto_first_child() {
+        return;
     }
 
-    let mut cursor = function_node.walk();
-    for child in function_node.named_children(&mut cursor) {
-        visit(child, source, function_name.as_deref(), symbols);
+    loop {
+        let node = cursor.node();
+        // The generic extractor treats a function definition as a leaf;
+        // do not descend into nested functions or attribute their case arms to the parent.
+        let descend = if node.is_named() && node.kind() != "function_definition" {
+            if node.kind() == "case_statement" {
+                let mut item_cursor = node.walk();
+                for item in node
+                    .named_children(&mut item_cursor)
+                    .filter(|child| child.kind() == "case_item")
+                {
+                    let mut value_cursor = item.walk();
+                    let Some(pattern) = item
+                        .children_by_field_name("value", &mut value_cursor)
+                        .next()
+                        .and_then(|value| value.utf8_text(source).ok())
+                        .and_then(bash_case_pattern_name)
+                    else {
+                        continue;
+                    };
+
+                    let name = function_name
+                        .as_deref()
+                        .map(|parent| format!("{parent} {pattern}"))
+                        .unwrap_or(pattern);
+                    symbols.push(RawSymbol::at(&item, Some(name), SymbolType::Function));
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        if descend && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() || cursor.node().id() == function_node.id() {
+                return;
+            }
+        }
     }
 }
 
@@ -386,23 +349,13 @@ fn bash_case_pattern_name(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// Refine a Go type_spec into the correct SymbolType based on the type child.
-pub(super) fn refine_go_type_spec(node: &tree_sitter::Node<'_>, source: &[u8]) -> SymbolType {
-    if let Some(type_child) = node.child_by_field_name("type") {
-        match type_child.kind() {
-            "struct_type" => return SymbolType::Struct,
-            "interface_type" => return SymbolType::Interface,
-            _ => {}
-        }
-    }
-    // Check the text for common patterns
-    let text = node.utf8_text(source).unwrap_or("");
-    if text.contains("struct") {
-        SymbolType::Struct
-    } else if text.contains("interface") {
-        SymbolType::Interface
-    } else {
-        SymbolType::TypeAlias
+/// Refine a Go `type_spec` into the correct `SymbolType` based on its `type`
+/// field without matching substrings against the declared type's own name.
+pub(super) fn refine_go_type_spec(node: &tree_sitter::Node<'_>, _source: &[u8]) -> SymbolType {
+    match node.child_by_field_name("type").map(|child| child.kind()) {
+        Some("struct_type") => SymbolType::Struct,
+        Some("interface_type") => SymbolType::Interface,
+        _ => SymbolType::TypeAlias,
     }
 }
 
@@ -477,98 +430,6 @@ pub(super) fn extract_python_class_methods(
                                 start_row: item.start_position().row,
                                 end_row: item.end_position().row,
                             });
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn extract_general_class_methods(
-    class_node: tree_sitter::Node<'_>,
-    source: &[u8],
-    lang: Language,
-    symbols: &mut Vec<RawSymbol>,
-    class_sym_type: SymbolType,
-) {
-    // ALWAYS push the class/wrapper itself
-    let name = extract_name(&class_node, source);
-    symbols.push(RawSymbol::at(&class_node, name, class_sym_type));
-
-    let mut cursor = class_node.walk();
-
-    for child in class_node.children(&mut cursor) {
-        let ckind = child.kind();
-        if ckind.contains("body") || ckind.contains("block") || ckind == "declaration_list" {
-            let mut inner_cursor = child.walk();
-            for item in child.children(&mut inner_cursor) {
-                if let Some(sym_type) = classify_node(lang, item.kind()) {
-                    let mut end_byte = item.end_byte();
-                    let mut end_row = item.end_position().row;
-
-                    // Dart detached method body
-                    if lang == Language::Dart
-                        && item.kind() == "method_signature"
-                        && let Some(next) = item.next_sibling()
-                        && next.kind() == "function_body"
-                    {
-                        end_byte = next.end_byte();
-                        end_row = next.end_position().row;
-                    }
-
-                    let name = extract_name(&item, source);
-                    symbols.push(RawSymbol {
-                        name,
-                        symbol_type: sym_type,
-                        start_byte: item.start_byte(),
-                        end_byte,
-                        start_row: item.start_position().row,
-                        end_row,
-                    });
-                } else if lang == Language::Dart && item.kind() == "class_member" {
-                    let mut cm_cursor = item.walk();
-                    for cm_child in item.children(&mut cm_cursor) {
-                        if let Some(sym_type) = classify_node(lang, cm_child.kind()) {
-                            let mut end_byte = cm_child.end_byte();
-                            let mut end_row = cm_child.end_position().row;
-
-                            if cm_child.kind() == "method_signature"
-                                && let Some(next) = cm_child.next_sibling()
-                                && next.kind() == "function_body"
-                            {
-                                end_byte = next.end_byte();
-                                end_row = next.end_position().row;
-                            }
-
-                            let name = extract_name(&cm_child, source);
-                            symbols.push(RawSymbol {
-                                name,
-                                symbol_type: sym_type,
-                                start_byte: cm_child.start_byte(),
-                                end_byte,
-                                start_row: cm_child.start_position().row,
-                                end_row,
-                            });
-                        }
-                    }
-                } else if lang == Language::Java && class_sym_type == SymbolType::Enum {
-                    // Java enum methods can be nested under enum_body_declarations
-                    // wrappers instead of appearing as direct enum_body children.
-                    let mut java_cursor = item.walk();
-                    for java_child in item.children(&mut java_cursor) {
-                        if let Some(sym_type) = classify_node(lang, java_child.kind()) {
-                            let name = extract_name(&java_child, source);
-                            symbols.push(RawSymbol::at(&java_child, name, sym_type));
-                            continue;
-                        }
-
-                        let mut java_inner_cursor = java_child.walk();
-                        for java_inner in java_child.children(&mut java_inner_cursor) {
-                            if let Some(sym_type) = classify_node(lang, java_inner.kind()) {
-                                let name = extract_name(&java_inner, source);
-                                symbols.push(RawSymbol::at(&java_inner, name, sym_type));
-                            }
                         }
                     }
                 }

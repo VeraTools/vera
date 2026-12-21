@@ -64,27 +64,29 @@ pub fn extract_symbols(tree: &tree_sitter::Tree, source: &[u8], lang: Language) 
 ///
 /// Returns a sorted list of `(start_row, title_text)` pairs. Rows are 0-based.
 pub fn extract_rst_section_titles(tree: &tree_sitter::Tree, source: &[u8]) -> Vec<(u32, String)> {
-    fn walk(node: tree_sitter::Node<'_>, source: &[u8], out: &mut Vec<(u32, String)>) {
+    let mut titles = Vec::new();
+    let mut cursor = tree.root_node().walk();
+    loop {
+        let node = cursor.node();
         if node.kind() == "title"
             && let Ok(text) = node.utf8_text(source)
         {
             let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
             if !title.is_empty() {
-                out.push((node.start_position().row as u32, title));
+                titles.push((node.start_position().row as u32, title));
             }
         }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            walk(child, source, out);
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                titles.sort_by_key(|(row, _)| *row);
+                titles.dedup_by(|a, b| a.0 == b.0);
+                return titles;
+            }
         }
     }
-
-    let mut titles = Vec::new();
-    walk(tree.root_node(), source, &mut titles);
-    titles.sort_by_key(|(row, _)| *row);
-    titles.dedup_by(|a, b| a.0 == b.0);
-    titles
 }
 
 /// Iterates siblings using a single `TreeCursor`, avoiding per-level cursor
@@ -199,7 +201,7 @@ fn collect_symbols(
     // Handle Scheme S-expressions: (define (name ...) ...)
     if lang == Language::Scheme
         && kind == "list"
-        && let Some(sym) = extract_scheme_define(&node, source)
+        && let Some(sym) = extract_sexp_define(&node, source, SCHEME_DEFINE_KINDS)
     {
         symbols.push(sym);
         return;
@@ -208,7 +210,7 @@ fn collect_symbols(
     // Handle Racket S-expressions: (define (name ...) ...), (module ...), (struct ...)
     if lang == Language::Racket
         && kind == "list"
-        && let Some(sym) = extract_racket_define(&node, source)
+        && let Some(sym) = extract_sexp_define(&node, source, RACKET_DEFINE_KINDS)
     {
         symbols.push(sym);
         return;
@@ -338,35 +340,6 @@ fn collect_symbols(
             return;
         }
 
-        // For Objective-C classes, extract methods as separate chunks
-        if lang == Language::ObjectiveC
-            && (kind == "class_interface"
-                || kind == "class_implementation"
-                || kind == "category_interface"
-                || kind == "category_implementation")
-        {
-            let name = extract_name(&node, source);
-            symbols.push(RawSymbol::at(&node, name, sym_type));
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if let Some(child_sym) = classify_node(lang, child.kind()) {
-                    let child_name = extract_name(&child, source);
-                    symbols.push(RawSymbol::at(&child, child_name, child_sym));
-                }
-                // Also check inside implementation_definition
-                if child.kind() == "implementation_definition" {
-                    let mut inner = child.walk();
-                    for inner_child in child.children(&mut inner) {
-                        if let Some(inner_sym) = classify_node(lang, inner_child.kind()) {
-                            let inner_name = extract_name(&inner_child, source);
-                            symbols.push(RawSymbol::at(&inner_child, inner_name, inner_sym));
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
         // A container spans its body, so stopping here would swallow every
         // symbol declared inside it. Record the container under its own
         // `sym_type`, then keep walking so the items in its body become
@@ -376,73 +349,6 @@ fn collect_symbols(
             symbols.push(RawSymbol::at(&node, name, sym_type));
             let mut cursor = node.walk();
             collect_symbols_cursor(&mut cursor, source, lang, symbols, depth + 1);
-            return;
-        }
-
-        // For class-like declarations in languages where methods live inside
-        // class/interface/enum bodies, extract nested methods as separate symbols.
-        if (lang == Language::CSharp
-            || lang == Language::Php
-            || lang == Language::Dart
-            || lang == Language::TypeScript
-            || lang == Language::JavaScript
-            || lang == Language::Java)
-            && (kind == "class_declaration"
-                || kind == "class_definition"
-                || kind == "interface_declaration"
-                || kind == "enum_declaration")
-        {
-            extract_general_class_methods(node, source, lang, symbols, sym_type);
-            return;
-        }
-
-        // For Protobuf services, extract rpc methods:
-        if lang == Language::Protobuf && (kind == "service" || kind == "service_definition") {
-            let name = extract_name(&node, source);
-            symbols.push(RawSymbol::at(&node, name, sym_type));
-
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                // Sometime tree-sitter has a body node containing rpcs
-                if child.kind() == "service_body" || child.kind() == "block" {
-                    let mut inner_cursor = child.walk();
-                    for inner_child in child.children(&mut inner_cursor) {
-                        if (inner_child.kind() == "rpc"
-                            || inner_child.kind() == "rpc_definition"
-                            || inner_child.kind() == "rpc_declaration")
-                            && let Some(rpc_type) = classify_node(lang, inner_child.kind())
-                        {
-                            let end_byte = inner_child.end_byte();
-                            let end_row = inner_child.end_position().row;
-                            let rpc_name = extract_name(&inner_child, source);
-                            symbols.push(RawSymbol {
-                                name: rpc_name,
-                                symbol_type: rpc_type,
-                                start_byte: inner_child.start_byte(),
-                                end_byte,
-                                start_row: inner_child.start_position().row,
-                                end_row,
-                            });
-                        }
-                    }
-                } else if (child.kind() == "rpc"
-                    || child.kind() == "rpc_definition"
-                    || child.kind() == "rpc_declaration")
-                    && let Some(rpc_type) = classify_node(lang, child.kind())
-                {
-                    let end_byte = child.end_byte();
-                    let end_row = child.end_position().row;
-                    let rpc_name = extract_name(&child, source);
-                    symbols.push(RawSymbol {
-                        name: rpc_name,
-                        symbol_type: rpc_type,
-                        start_byte: child.start_byte(),
-                        end_byte,
-                        start_row: child.start_position().row,
-                        end_row,
-                    });
-                }
-            }
             return;
         }
 
