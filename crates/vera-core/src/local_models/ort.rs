@@ -750,7 +750,7 @@ async fn marker_matches(path: &Path, target: &Path, expected: &str) -> bool {
     .unwrap_or(false)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 async fn marker_library_matches(path: &Path, target: &Path) -> bool {
     let marker_path = path.to_path_buf();
     let target_path = target.to_path_buf();
