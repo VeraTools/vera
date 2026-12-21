@@ -29,7 +29,7 @@ use axum::{
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use vera_core::config::{InferenceBackend, VeraConfig};
-use vera_core::embedding::DynamicProvider;
+use vera_core::embedding::{DynamicProvider, EmbeddingProvider};
 use vera_core::retrieval::DynamicReranker;
 
 pub use provider_cache::CacheMode;
@@ -56,6 +56,10 @@ pub struct AppState {
     pub(crate) embedding_permits: Arc<Semaphore>,
     /// Concurrency limiter for rerank requests.
     pub(crate) reranker_permits: Arc<Semaphore>,
+    /// Known output dimension of the loaded embedding model, if fixed.
+    pub(crate) expected_dim: Option<usize>,
+    /// Server-wide shutdown token; child tokens cancel in-flight requests on shutdown.
+    pub(crate) shutdown_cancel: CancellationToken,
 }
 
 /// Format `host` and `port` into a valid TCP bind address, bracketing bare IPv6
@@ -115,15 +119,33 @@ pub(crate) fn is_self_referential_upstream(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    let is_loopback = |h: &str| matches!(h, "127.0.0.1" | "localhost" | "::1");
-    let is_wildcard = |h: &str| matches!(h, "0.0.0.0" | "::");
+    let is_v4_loopback = |h: &str| h == "127.0.0.1";
+    let is_v6_loopback = |h: &str| h == "::1";
+    let is_localhost = |h: &str| h == "localhost";
+    let is_v4_wildcard = |h: &str| h == "0.0.0.0";
+    let is_v6_wildcard = |h: &str| h == "::";
 
     up_host == norm_bind
-        || (is_loopback(&up_host) && (is_loopback(&norm_bind) || is_wildcard(&norm_bind)))
-        || (is_wildcard(&up_host) && is_wildcard(&norm_bind))
+        || (is_localhost(&up_host)
+            && (is_v4_loopback(&norm_bind)
+                || is_v6_loopback(&norm_bind)
+                || is_v4_wildcard(&norm_bind)
+                || is_v6_wildcard(&norm_bind)))
+        || (is_v4_loopback(&up_host)
+            && (is_localhost(&norm_bind)
+                || is_v4_wildcard(&norm_bind)
+                || is_v6_wildcard(&norm_bind)))
+        || (is_v6_loopback(&up_host) && (is_localhost(&norm_bind) || is_v6_wildcard(&norm_bind)))
+        || ((is_v4_wildcard(&up_host) || is_v6_wildcard(&up_host))
+            && (is_v4_wildcard(&norm_bind) || is_v6_wildcard(&norm_bind)))
 }
 
-fn validate_no_self_forwarding(backend: InferenceBackend, host: &str, port: u16) -> Result<()> {
+fn validate_no_self_forwarding(
+    config: &VeraConfig,
+    backend: InferenceBackend,
+    host: &str,
+    port: u16,
+) -> Result<()> {
     if backend == InferenceBackend::Api
         && let Ok(embed_url) = std::env::var("EMBEDDING_MODEL_BASE_URL")
         && is_self_referential_upstream(&embed_url, host, port)
@@ -135,7 +157,8 @@ fn validate_no_self_forwarding(backend: InferenceBackend, host: &str, port: u16)
             format_bind_addr(host, port)
         );
     }
-    if let Ok(rerank_url) = std::env::var("RERANKER_MODEL_BASE_URL")
+    if vera_core::retrieval::reranker_kind(config, backend) == Some("api")
+        && let Ok(rerank_url) = std::env::var("RERANKER_MODEL_BASE_URL")
         && !rerank_url.trim().is_empty()
         && is_self_referential_upstream(&rerank_url, host, port)
     {
@@ -163,9 +186,11 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn shutdown_signal(cancel: CancellationToken) {
+async fn wait_for_interrupt_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     };
     #[cfg(unix)]
     let terminate = async {
@@ -184,8 +209,17 @@ async fn shutdown_signal(cancel: CancellationToken) {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
-    eprintln!("vera serve: shutting down…");
+}
+
+async fn shutdown_signal(cancel: CancellationToken) {
+    wait_for_interrupt_signal().await;
+    eprintln!("vera serve: shutting down… (press Ctrl-C again to force exit)");
     cancel.cancel();
+    // Allow a second Ctrl-C / SIGTERM to force-exit if draining stalls.
+    tokio::spawn(async {
+        wait_for_interrupt_signal().await;
+        std::process::exit(130);
+    });
 }
 
 /// Start the Vera HTTP server.
@@ -215,7 +249,7 @@ pub async fn run_server(
         bail!("--api-key / VERA_SERVE_KEY must not be empty; omit it to disable authentication");
     }
 
-    validate_no_self_forwarding(backend, host, port)?;
+    validate_no_self_forwarding(&config, backend, host, port)?;
     config.adjust_for_backend(backend);
 
     eprintln!(
@@ -227,6 +261,7 @@ pub async fn run_server(
     let (probe, model_name) = vera_core::embedding::create_dynamic_provider(&config, backend)
         .await
         .map_err(|e| anyhow::anyhow!("failed to load embedding model: {e}"))?;
+    let expected_dim = probe.expected_dim();
 
     eprintln!("vera serve: embedding model ready ({})", model_name);
 
@@ -309,6 +344,8 @@ pub async fn run_server(
         reranker,
         embedding_permits: Arc::new(Semaphore::new(embed_concurrency)),
         reranker_permits: Arc::new(Semaphore::new(rerank_concurrency)),
+        expected_dim,
+        shutdown_cancel: shutdown_cancel.clone(),
     });
 
     let app = build_router(state);
@@ -380,6 +417,16 @@ mod tests {
             8080
         ));
         assert!(!is_self_referential_upstream(
+            "http://127.0.0.1:8080/v1",
+            "::1",
+            8080
+        ));
+        assert!(!is_self_referential_upstream(
+            "http://[::1]:8080/v1",
+            "127.0.0.1",
+            8080
+        ));
+        assert!(!is_self_referential_upstream(
             "https://api.openai.com/v1",
             "127.0.0.1",
             8080
@@ -413,6 +460,8 @@ mod tests {
             reranker: Arc::new(ModelSlot::new(CacheMode::Forever)),
             embedding_permits: Arc::new(Semaphore::new(1)),
             reranker_permits: Arc::new(Semaphore::new(1)),
+            expected_dim: Some(256),
+            shutdown_cancel: CancellationToken::new(),
         });
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -475,6 +524,43 @@ mod tests {
         )
         .await;
         assert!(capped.starts_with("HTTP/1.1 400"), "{capped}");
+
+        // dimensions: 0, oversized dimensions (> expected_dim 256), and non-float encoding_format return 400 before model load.
+        for bad_body in [
+            r#"{"input":"hello","dimensions":0}"#,
+            r#"{"input":"hello","dimensions":512}"#,
+            r#"{"input":"hello","encoding_format":"base64"}"#,
+        ] {
+            let resp = send_http(
+                addr,
+                &format!(
+                    "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    bad_body.len(),
+                    bad_body
+                ),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "body={bad_body} resp={resp}"
+            );
+        }
+
+        // encoding_format: "float" passes validation (fails only at downstream model acquisition, not 400).
+        let float_body = r#"{"input":"hello","encoding_format":"float","dimensions":128}"#;
+        let float_resp = send_http(
+            addr,
+            &format!(
+                "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                float_body.len(),
+                float_body
+            ),
+        )
+        .await;
+        assert!(
+            !float_resp.starts_with("HTTP/1.1 400"),
+            "valid float encoding_format must not be rejected with 400: {float_resp}"
+        );
 
         server.abort();
     }

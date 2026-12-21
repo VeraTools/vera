@@ -55,28 +55,37 @@ type LoadState<T, E> = Option<Result<Option<Arc<T>>, E>>;
 struct SlotState<T, E> {
     resident: Option<Resident<T>>,
     loading: Option<watch::Receiver<LoadState<T, E>>>,
+    evicting: Option<watch::Receiver<bool>>,
 }
 
 /// RAII lease tracking an in-flight request holding a cached model.
 ///
 /// While at least one lease is alive, `evict_if_idle` will refresh `last_used`
 /// instead of evicting the model, closing the `Arc::strong_count` disconnect race.
-pub(crate) struct ModelLease<T> {
-    model: Arc<T>,
+/// When the lease drops the final reference (e.g. `PerRequest` mode), teardown is
+/// offloaded to `spawn_blocking` so Tokio workers never block on ONNX/GPU drops.
+pub(crate) struct ModelLease<T: Send + Sync + 'static> {
+    model: Option<Arc<T>>,
     active_leases: Arc<AtomicUsize>,
 }
 
-impl<T> Deref for ModelLease<T> {
+impl<T: Send + Sync + 'static> Deref for ModelLease<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        &self.model
+        self.model.as_deref().expect("model present until Drop")
     }
 }
 
-impl<T> Drop for ModelLease<T> {
+impl<T: Send + Sync + 'static> Drop for ModelLease<T> {
     fn drop(&mut self) {
         self.active_leases.fetch_sub(1, Ordering::Release);
+        if let Some(model) = self.model.take()
+            && Arc::strong_count(&model) == 1
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn_blocking(move || drop(model));
+        }
     }
 }
 
@@ -93,16 +102,20 @@ impl<T, E> ModelSlot<T, E> {
             state: Arc::new(AsyncMutex::new(SlotState {
                 resident: None,
                 loading: None,
+                evicting: None,
             })),
             active_leases: Arc::new(AtomicUsize::new(0)),
             mode,
         }
     }
 
-    fn lease(&self, model: Arc<T>) -> ModelLease<T> {
+    fn lease(&self, model: Arc<T>) -> ModelLease<T>
+    where
+        T: Send + Sync + 'static,
+    {
         self.active_leases.fetch_add(1, Ordering::Acquire);
         ModelLease {
-            model,
+            model: Some(model),
             active_leases: Arc::clone(&self.active_leases),
         }
     }
@@ -135,27 +148,42 @@ impl<T, E> ModelSlot<T, E> {
             return load().await;
         }
 
-        let (receiver, sender) = {
-            let mut state = self.state.lock().await;
-            if let Some(resident) = state.resident.as_mut() {
-                resident.last_used = Instant::now();
-                return Ok(Some(Arc::clone(&resident.model)));
-            }
+        let (receiver, sender) = loop {
+            let evicting_rx = {
+                let mut state = self.state.lock().await;
+                if let Some(rx) = state.evicting.as_ref() {
+                    if !*rx.borrow() {
+                        Some(rx.clone())
+                    } else {
+                        state.evicting = None;
+                        None
+                    }
+                } else {
+                    if let Some(resident) = state.resident.as_mut() {
+                        resident.last_used = Instant::now();
+                        return Ok(Some(Arc::clone(&resident.model)));
+                    }
 
-            if state
-                .loading
-                .as_ref()
-                .is_some_and(|receiver| receiver.has_changed().is_err())
-            {
-                state.loading = None;
-            }
+                    if state
+                        .loading
+                        .as_ref()
+                        .is_some_and(|receiver| receiver.has_changed().is_err())
+                    {
+                        state.loading = None;
+                    }
 
-            if let Some(receiver) = state.loading.as_ref() {
-                (receiver.clone(), None)
-            } else {
-                let (sender, receiver) = watch::channel(None);
-                state.loading = Some(receiver.clone());
-                (receiver, Some(sender))
+                    let pair = if let Some(receiver) = state.loading.as_ref() {
+                        (receiver.clone(), None)
+                    } else {
+                        let (sender, receiver) = watch::channel(None);
+                        state.loading = Some(receiver.clone());
+                        (receiver, Some(sender))
+                    };
+                    break pair;
+                }
+            };
+            if let Some(mut rx) = evicting_rx {
+                while !*rx.borrow() && rx.changed().await.is_ok() {}
             }
         };
 
@@ -237,10 +265,15 @@ impl<T, E> ModelSlot<T, E> {
             if resident.last_used.elapsed() < timeout {
                 return false;
             }
-            state.resident.take()
+            let (tx, rx) = watch::channel(false);
+            state.evicting = Some(rx);
+            state.resident.take().map(|resident| (resident, tx))
         };
-        if let Some(evicted) = evicted {
+        if let Some((evicted, tx)) = evicted {
             let _ = tokio::task::spawn_blocking(move || drop(evicted)).await;
+            let mut state = self.state.lock().await;
+            state.evicting = None;
+            let _ = tx.send(true);
             return true;
         }
         false

@@ -10,9 +10,10 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use tokio_util::sync::CancellationToken;
 use tracing::error;
-use vera_core::embedding::{DynamicProvider, EmbeddingError, embed_texts_resilient};
+use vera_core::embedding::{
+    DynamicProvider, EmbeddingError, EmbeddingProvider, embed_texts_resilient,
+};
 use vera_core::retrieval::{DynamicReranker, Reranker, RerankerError};
 
 use crate::{
@@ -241,20 +242,36 @@ pub async fn embeddings(
         )
             .into_response();
     }
-    if req.dimensions == Some(0) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError::new(
-                "dimensions must be greater than 0",
-                "invalid_request_error",
-            )),
-        )
-            .into_response();
+    if let Some(target_dim) = req.dimensions {
+        if target_dim == 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError::new(
+                    "dimensions must be greater than 0",
+                    "invalid_request_error",
+                )),
+            )
+                .into_response();
+        }
+        if let Some(known_dim) = state.expected_dim
+            && target_dim > known_dim
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError::new(
+                    format!(
+                        "requested dimensions {target_dim} exceeds model output dimension ({known_dim})"
+                    ),
+                    "invalid_request_error",
+                )),
+            )
+                .into_response();
+        }
     }
 
     let total_chars: usize = req.input.iter().map(|s| s.len()).sum();
 
-    let cancel = CancellationToken::new();
+    let cancel = state.shutdown_cancel.child_token();
     let _guard = cancel.clone().drop_guard();
 
     let _permit = tokio::select! {
@@ -272,6 +289,22 @@ pub async fn embeddings(
         Ok(p) => p,
         Err((status, body)) => return (status, body).into_response(),
     };
+
+    if let Some(target_dim) = req.dimensions
+        && let Some(known_dim) = provider.expected_dim()
+        && target_dim > known_dim
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError::new(
+                format!(
+                    "requested dimensions {target_dim} exceeds model output dimension ({known_dim})"
+                ),
+                "invalid_request_error",
+            )),
+        )
+            .into_response();
+    }
 
     match embed_texts_resilient(&*provider, &req.input, &cancel).await {
         Ok(vecs) => {
@@ -376,7 +409,7 @@ pub async fn rerank(
         .into_response();
     }
 
-    let cancel = CancellationToken::new();
+    let cancel = state.shutdown_cancel.child_token();
     let _guard = cancel.clone().drop_guard();
 
     let _permit = tokio::select! {
