@@ -106,6 +106,24 @@ pub(crate) fn sort_files_by_scan_priority(
     });
 }
 
+pub(crate) fn live_content_matches_index(
+    store: &MetadataStore,
+    file_rel: &str,
+    language: Language,
+    live_content: &str,
+) -> bool {
+    if language == Language::Rst {
+        return true;
+    }
+    match store.get_file_hash(file_rel) {
+        Ok(Some(stored)) if !stored.is_empty() => {
+            crate::indexing::ingest::content_hash(live_content) == stored
+        }
+        // Synthetic fixtures without a file_hashes entry retain stored chunk metadata.
+        _ => true,
+    }
+}
+
 pub(crate) fn smallest_symbol_chunk_for_line(chunks: &[Chunk], line: u32) -> Option<&Chunk> {
     chunks
         .iter()

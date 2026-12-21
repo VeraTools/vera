@@ -8,9 +8,10 @@ use anyhow::Result;
 use crate::corpus::{ContentClass, classify_content};
 use crate::path_containment::canonical_project_root;
 use crate::retrieval::file_scan::{
-    IndexedLanguages, allows_class, line_context_snippet, symbol_for_line,
+    IndexedLanguages, allows_class, line_context_snippet, live_content_matches_index,
+    symbol_for_line,
 };
-use crate::types::{SearchFilters, SearchResult};
+use crate::types::{Chunk, SearchFilters, SearchResult};
 
 /// Search exact call sites of `symbol` using the persisted call graph.
 pub fn search_callers(
@@ -45,7 +46,11 @@ pub fn search_callers_through(
     let max_file_size_bytes = super::configured_max_file_size_bytes(&store);
     let callers = store.find_callers_through(symbol, receiver)?;
     let mut results = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<(String, u32)> = HashSet::new();
+    type CachedFileEntry = Option<(String, Vec<Chunk>, bool)>;
+    // 1-entry file cache avoids repeated disk reads and SQLite chunk fetches
+    // when consecutive call sites belong to the same file.
+    let mut cached_file: Option<(String, CachedFileEntry)> = None;
 
     for caller in callers {
         if results.len() >= limit {
@@ -57,33 +62,59 @@ pub fn search_callers_through(
             continue;
         }
 
-        let content = match crate::discovery::read_source_lossy_capped(
-            &root_dir,
-            Path::new(&caller.file_path),
-            max_file_size_bytes,
-        ) {
-            Ok(content) => content,
-            Err(_) => continue,
-        };
-        let class = classify_content(&caller.file_path, language, &content);
-        if !allows_class(filters, class) {
-            continue;
+        let cache_hit = cached_file
+            .as_ref()
+            .is_some_and(|(path, _)| path == &caller.file_path);
+        if !cache_hit {
+            let loaded = match crate::discovery::read_source_lossy_capped(
+                &root_dir,
+                Path::new(&caller.file_path),
+                max_file_size_bytes,
+            ) {
+                Ok(content) => {
+                    let class = classify_content(&caller.file_path, language, &content);
+                    let allowed = allows_class(filters, class)
+                        && !(matches!(filters.include_generated, Some(false))
+                            && matches!(class, ContentClass::Generated));
+                    if allowed {
+                        let fresh = live_content_matches_index(
+                            &store,
+                            &caller.file_path,
+                            language,
+                            &content,
+                        );
+                        let chunks = if fresh {
+                            store.get_chunks_by_file(&caller.file_path)?
+                        } else {
+                            Vec::new()
+                        };
+                        Some((content, chunks, fresh))
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+            cached_file = Some((caller.file_path.clone(), loaded));
         }
-        if matches!(filters.include_generated, Some(false))
-            && matches!(class, ContentClass::Generated)
-        {
+
+        let Some((_, Some((content, chunks, fresh)))) = cached_file.as_ref() else {
+            continue;
+        };
+        if !*fresh {
+            // Stored caller line numbers may no longer align with edited live source.
             continue;
         }
 
-        let chunks = store.get_chunks_by_file(&caller.file_path)?;
-        let (snippet, line_start, line_end) = line_context_snippet(&content, caller.line, 2);
-        let (symbol_name, symbol_type, part_index) = symbol_for_line(Some(&chunks), caller.line);
+        let (snippet, line_start, line_end) = line_context_snippet(content, caller.line, 2);
+        let (symbol_name, symbol_type, part_index) = symbol_for_line(Some(chunks), caller.line);
         if !filters.matches_symbol_type(symbol_type) {
             continue;
         }
 
-        let key = format!("{}:{}:{}", caller.file_path, line_start, line_end);
-        if !seen.insert(key) {
+        // Deduplicate by exact call-site `(file_path, caller.line)` rather than
+        // the expanded 2-line context window so nearby distinct callers remain visible.
+        if !seen.insert((caller.file_path.clone(), caller.line)) {
             continue;
         }
 

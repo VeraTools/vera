@@ -15,7 +15,9 @@ use tracing::debug;
 use crate::embedding::{EmbeddingError, EmbeddingProvider};
 use crate::storage::metadata::MetadataStore;
 use crate::storage::vector::VectorStore;
-use crate::types::SearchResult;
+use crate::types::{SearchFilters, SearchResult};
+
+const VECTOR_FALLBACK_HYDRATION_PAGE_SIZE: usize = 900;
 
 /// Errors specific to vector search.
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +154,153 @@ pub(crate) async fn search_vector_with_cached_stores_timed(
     })??;
 
     Ok((results, embed_elapsed))
+}
+
+/// Perform post-filtered vector search with paged SQLite hydration.
+///
+/// Used when filter-during-scan is disabled or cannot evaluate a filter (e.g.
+/// `symbol_type`), scanning up to `scan_limit` vector candidates and hydrating
+/// SQLite chunks in bounded pages until `result_limit` matching chunks are found.
+pub(crate) async fn search_vector_with_cached_stores_post_filtered_timed(
+    vector_store: Arc<Mutex<VectorStore>>,
+    metadata_store: Arc<Mutex<MetadataStore>>,
+    provider: &impl EmbeddingProvider,
+    query: &str,
+    scan_limit: usize,
+    result_limit: usize,
+    filters: SearchFilters,
+) -> Result<(Vec<SearchResult>, Duration), VectorSearchError> {
+    if scan_limit == 0 || result_limit == 0 {
+        return Ok((Vec::new(), Duration::ZERO));
+    }
+
+    let stored_dim = vector_store
+        .lock()
+        .map_err(|_| {
+            VectorSearchError::StorageError(anyhow::anyhow!("vector store lock poisoned"))
+        })?
+        .dim();
+    let embed_start = Instant::now();
+    let query_embedding = generate_query_embedding(provider, query, stored_dim).await?;
+    let embed_elapsed = embed_start.elapsed();
+
+    let query = query.to_owned();
+    let results = tokio::task::spawn_blocking(move || {
+        let vector_store = vector_store.lock().map_err(|_| {
+            VectorSearchError::StorageError(anyhow::anyhow!("vector store lock poisoned"))
+        })?;
+        let metadata_store = metadata_store.lock().map_err(|_| {
+            VectorSearchError::StorageError(anyhow::anyhow!("metadata store lock poisoned"))
+        })?;
+        search_vector_from_embedding_post_filtered(
+            &vector_store,
+            &metadata_store,
+            &query,
+            scan_limit,
+            result_limit,
+            &query_embedding,
+            &filters,
+        )
+    })
+    .await
+    .map_err(|e| {
+        VectorSearchError::StorageError(anyhow::anyhow!("vector search task panicked: {e}"))
+    })??;
+
+    Ok((results, embed_elapsed))
+}
+
+pub(crate) async fn search_vector_with_stores_post_filtered_timed(
+    vector_store: &VectorStore,
+    metadata_store: &MetadataStore,
+    provider: &impl EmbeddingProvider,
+    query: &str,
+    scan_limit: usize,
+    result_limit: usize,
+    filters: &SearchFilters,
+) -> Result<(Vec<SearchResult>, Duration), VectorSearchError> {
+    crate::indexing::freshness::ensure_index_chunking_compatible(
+        metadata_store,
+        std::path::Path::new("."),
+    )?;
+    if scan_limit == 0 || result_limit == 0 {
+        return Ok((Vec::new(), Duration::ZERO));
+    }
+
+    let embed_start = Instant::now();
+    let query_embedding = generate_query_embedding(provider, query, vector_store.dim()).await?;
+    let embed_elapsed = embed_start.elapsed();
+
+    let results = search_vector_from_embedding_post_filtered(
+        vector_store,
+        metadata_store,
+        query,
+        scan_limit,
+        result_limit,
+        &query_embedding,
+        filters,
+    )?;
+    Ok((results, embed_elapsed))
+}
+
+fn search_vector_from_embedding_post_filtered(
+    vector_store: &VectorStore,
+    metadata_store: &MetadataStore,
+    query: &str,
+    scan_limit: usize,
+    result_limit: usize,
+    query_embedding: &[f32],
+    filters: &SearchFilters,
+) -> Result<Vec<SearchResult>, VectorSearchError> {
+    let index_count = vector_store
+        .count()
+        .map_err(|e| VectorSearchError::StorageError(e.context("failed to read vector count")))?
+        as usize;
+    let candidates = candidate_pool(scan_limit, index_count);
+    let vector_results = vector_store
+        .search(query_embedding, candidates)
+        .map_err(|e| VectorSearchError::StorageError(e.context("vector search failed")))?;
+
+    debug!(
+        query = query,
+        raw_results = vector_results.len(),
+        "post-filtered vector search returned candidates"
+    );
+
+    let mut results = Vec::with_capacity(result_limit.min(vector_results.len()));
+    #[cfg(test)]
+    let mut total_hydrated = 0usize;
+
+    for page in vector_results.chunks(VECTOR_FALLBACK_HYDRATION_PAGE_SIZE) {
+        if results.len() >= result_limit {
+            break;
+        }
+        let ids: Vec<String> = page.iter().map(|vr| vr.chunk_id.clone()).collect();
+        #[cfg(test)]
+        {
+            total_hydrated += ids.len();
+        }
+        let mut chunk_by_id = metadata_store.get_chunks_by_ids(&ids).map_err(|e| {
+            VectorSearchError::StorageError(e.context("failed to batch-fetch chunk metadata"))
+        })?;
+        for vr in page {
+            let Some(chunk) = chunk_by_id.remove(&vr.chunk_id) else {
+                continue;
+            };
+            let candidate = chunk.into_search_result(distance_to_similarity(vr.distance));
+            if filters.matches(&candidate) {
+                results.push(candidate);
+                if results.len() >= result_limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    metadata_store.hydration_count.set(total_hydrated);
+
+    Ok(results)
 }
 
 fn search_vector_from_embedding(
@@ -386,7 +535,7 @@ async fn generate_query_embedding(
         vector.truncate(stored_dim);
     }
 
-    // Validate dimensionality matches.
+    // Validate dimensionality and finiteness.
     if vector.len() != stored_dim {
         return Err(EmbeddingError::ResponseError {
             message: format!(
@@ -394,6 +543,11 @@ async fn generate_query_embedding(
                 vector.len(),
                 stored_dim
             ),
+        });
+    }
+    if vector.iter().any(|v| !v.is_finite()) {
+        return Err(EmbeddingError::ResponseError {
+            message: "query embedding contained non-finite (NaN or Inf) values".to_string(),
         });
     }
 

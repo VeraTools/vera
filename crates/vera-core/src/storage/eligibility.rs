@@ -12,11 +12,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::{Connection, OpenFlags};
 
+use crate::corpus::ContentClass;
 use crate::types::{Language, SearchFilters};
 
 /// Typed eligibility doubt: any missing/stale/corrupted/inconsistent/IO
@@ -35,21 +34,40 @@ pub enum EligibilityError {
     Resolution(String),
 }
 
-#[cfg(test)]
-static BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) fn eligibility_build_count() -> usize {
-    BUILD_COUNT.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-pub(crate) fn reset_eligibility_build_count() {
-    BUILD_COUNT.store(0, Ordering::Relaxed);
-}
-
 const SENTINEL_PATH_ID: u32 = u32::MAX;
 const SENTINEL_LANGUAGE: u8 = u8::MAX;
+const SENTINEL_CONTENT_CLASS: u8 = u8::MAX;
+
+const ALL_CONTENT_CLASSES: [ContentClass; 10] = [
+    ContentClass::Source,
+    ContentClass::Test,
+    ContentClass::Docs,
+    ContentClass::Archive,
+    ContentClass::Example,
+    ContentClass::Bench,
+    ContentClass::Config,
+    ContentClass::Runtime,
+    ContentClass::Generated,
+    ContentClass::Unknown,
+];
+
+pub(crate) const ALL_CONTENT_CLASSES_MASK: u16 = (1u16 << ALL_CONTENT_CLASSES.len()) - 1;
+
+#[inline]
+pub(crate) const fn content_class_to_compact(class: ContentClass) -> u8 {
+    match class {
+        ContentClass::Source => 0,
+        ContentClass::Test => 1,
+        ContentClass::Docs => 2,
+        ContentClass::Archive => 3,
+        ContentClass::Example => 4,
+        ContentClass::Bench => 5,
+        ContentClass::Config => 6,
+        ContentClass::Runtime => 7,
+        ContentClass::Generated => 8,
+        ContentClass::Unknown => 9,
+    }
+}
 
 /// Compact language id derived directly from `#[repr(u8)] Language`.
 #[inline]
@@ -57,31 +75,26 @@ pub(crate) const fn language_to_compact(lang: Language) -> u8 {
     lang as u8
 }
 
-pub(crate) fn parse_language_compact(s: &str) -> Option<u8> {
-    // Language Display is lower-case; parsing is case-insensitive via eq_ignore_ascii_case in matches_file.
-    // Try FromStr after lowercasing; it expects lower-case wire names.
+fn parse_language(s: &str) -> Option<Language> {
     let lower = s.to_ascii_lowercase();
-    match lower.parse::<Language>() {
-        Ok(lang) => Some(language_to_compact(lang)),
-        Err(_) => None,
-    }
+    lower.parse::<Language>().ok()
 }
 
-/// Whether the full filter set is map-evaluable (path globs, exact paths, language only).
-/// Any other dimension (symbol_type, scope, include_generated) forces fallback.
+pub(crate) fn parse_language_compact(s: &str) -> Option<u8> {
+    parse_language(s).map(language_to_compact)
+}
+
+/// Whether the full filter set is map-evaluable (path globs, exact paths,
+/// language, scope, and `include_generated`). Only `symbol_type` forces
+/// post-hydration fallback.
 pub fn is_map_evaluable(filters: &SearchFilters) -> bool {
     if filters.is_empty() {
         return false;
     }
-    if filters.symbol_type.is_some()
-        || filters.scope.is_some()
-        || filters.include_generated.is_some()
-    {
+    if filters.symbol_type.is_some() {
         return false;
     }
-    // At least one of the supported dimensions must be present; otherwise an empty-but-not-empty
-    // state would be weird (should have been caught by is_empty). But be explicit.
-    !filters.path_glob.is_empty() || filters.exact_paths.is_some() || filters.language.is_some()
+    true
 }
 
 /// Eligibility map per store generation.
@@ -95,6 +108,8 @@ pub struct EligibilityMap {
     pub path_ids: Vec<u32>,
     /// Per-row language compact, length = max_rowid, index = rowid-1. SENTINEL for missing.
     pub languages: Vec<u8>,
+    /// Per-row `ContentClass` compact id, length = max_rowid, index = rowid-1. SENTINEL for missing.
+    pub content_classes: Vec<u8>,
     /// Maximum rowid used to size arrays.
     pub max_rowid: i64,
     /// Vector store generation captured atomically with this map.
@@ -109,8 +124,6 @@ impl EligibilityMap {
         metadata_path: &Path,
         vector_path: &Path,
     ) -> std::result::Result<Self, EligibilityError> {
-        #[cfg(test)]
-        BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
         // Open metadata read-only.
         let conn = Connection::open_with_flags(metadata_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| {
@@ -226,11 +239,12 @@ impl EligibilityMap {
         let size = if max_rowid < 0 { 0 } else { max_rowid as usize };
         let mut path_ids = vec![SENTINEL_PATH_ID; size];
         let mut languages = vec![SENTINEL_LANGUAGE; size];
+        let mut content_classes = vec![SENTINEL_CONTENT_CLASS; size];
 
         if size > 0 {
             let mut stmt = tx
                 .prepare(
-                    "SELECT vecdb.chunk_id_map.rowid, chunks.file_path, chunks.language \
+                    "SELECT vecdb.chunk_id_map.rowid, chunks.file_path, chunks.language, chunks.content \
                      FROM vecdb.chunk_id_map JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id",
                 )
                 .map_err(|e| {
@@ -271,13 +285,33 @@ impl EligibilityMap {
                         "eligibility: joined file_path '{file_path}' missing from distinct_paths"
                     ))
                 })?;
-                let lang_compact = parse_language_compact(&lang_str).ok_or_else(|| {
+                let lang = parse_language(&lang_str).ok_or_else(|| {
                     EligibilityError::Corrupted(format!(
                         "invalid stored language '{lang_str}' for chunk row {rowid}"
                     ))
                 })?;
+                let lang_compact = language_to_compact(lang);
+                let path_class = crate::corpus::classify_path(&file_path, lang);
+                let content_class = if matches!(
+                    path_class,
+                    ContentClass::Source | ContentClass::Unknown | ContentClass::Runtime
+                ) {
+                    let content = row.get_ref(3).and_then(|v| Ok(v.as_str()?)).map_err(|e| {
+                        EligibilityError::Corrupted(format!(
+                            "eligibility: failed to read content for chunk row {rowid}: {e}"
+                        ))
+                    })?;
+                    if crate::corpus::is_generated_like(&file_path, content) {
+                        ContentClass::Generated
+                    } else {
+                        path_class
+                    }
+                } else {
+                    path_class
+                };
                 path_ids[idx] = pid;
                 languages[idx] = lang_compact;
+                content_classes[idx] = content_class_to_compact(content_class);
             }
         }
 
@@ -289,6 +323,7 @@ impl EligibilityMap {
             path_to_id,
             path_ids,
             languages,
+            content_classes,
             max_rowid,
             generation,
             database_id,
@@ -305,23 +340,52 @@ pub enum PathEligibility {
 
 pub struct QueryEligibility {
     pub path: PathEligibility,
-    pub language: Option<u8>, // None => all, Some => specific compact; None + Path::All would be unfiltered but we never build for that.
+    pub language: Option<u8>,
+    /// Bitmask of allowed `ContentClass` compact IDs (`ALL_CONTENT_CLASSES_MASK` when unfiltered).
+    pub content_class_mask: u16,
     // For instrumentation: whether language was unknown -> empty
     pub language_empty: bool,
 }
 
 impl QueryEligibility {
     pub fn is_empty(&self) -> bool {
-        matches!(self.path, PathEligibility::Empty) || self.language_empty
+        matches!(self.path, PathEligibility::Empty)
+            || self.language_empty
+            || self.content_class_mask == 0
     }
 }
 
-/// Resolve a filter set against the map's distinct paths and language domain.
+fn resolve_content_class_mask(filters: &SearchFilters) -> u16 {
+    let mut mask = 0u16;
+    for class in ALL_CONTENT_CLASSES {
+        let scope_ok = filters.scope.is_none_or(|scope| {
+            crate::corpus::matches_scope(class, scope, filters.include_generated.unwrap_or(true))
+        });
+        let generated_ok =
+            !(filters.include_generated == Some(false) && matches!(class, ContentClass::Generated));
+        if scope_ok && generated_ok {
+            mask |= 1u16 << content_class_to_compact(class);
+        }
+    }
+    mask
+}
+
+/// Resolve a filter set against the map's distinct paths, language domain, and content classes.
 /// Returns Empty if nothing can match (honest empty without scan).
 pub fn resolve_query_eligibility(
     map: &EligibilityMap,
     filters: &SearchFilters,
 ) -> std::result::Result<QueryEligibility, EligibilityError> {
+    let content_class_mask = resolve_content_class_mask(filters);
+    if content_class_mask == 0 {
+        return Ok(QueryEligibility {
+            path: PathEligibility::Empty,
+            language: None,
+            content_class_mask: 0,
+            language_empty: false,
+        });
+    }
+
     // Path dimension.
     let path = if filters.path_glob.is_empty() && filters.exact_paths.is_none() {
         PathEligibility::All
@@ -335,6 +399,7 @@ pub fn resolve_query_eligibility(
                 return Ok(QueryEligibility {
                     path: PathEligibility::Empty,
                     language: None,
+                    content_class_mask,
                     language_empty: false,
                 });
             }
@@ -362,6 +427,7 @@ pub fn resolve_query_eligibility(
                 return Ok(QueryEligibility {
                     path: PathEligibility::Empty,
                     language: None,
+                    content_class_mask,
                     language_empty: false,
                 });
             }
@@ -414,6 +480,7 @@ pub fn resolve_query_eligibility(
                 return Ok(QueryEligibility {
                     path,
                     language: None,
+                    content_class_mask,
                     language_empty: true,
                 });
             }
@@ -427,6 +494,7 @@ pub fn resolve_query_eligibility(
         return Ok(QueryEligibility {
             path: PathEligibility::Empty,
             language,
+            content_class_mask,
             language_empty: true,
         });
     }
@@ -434,6 +502,7 @@ pub fn resolve_query_eligibility(
     Ok(QueryEligibility {
         path,
         language,
+        content_class_mask,
         language_empty,
     })
 }
@@ -442,8 +511,18 @@ pub fn resolve_query_eligibility(
 /// `row_idx` is 0-based index = rowid-1. Caller validates bounds.
 #[inline]
 pub fn is_row_eligible(map: &EligibilityMap, query: &QueryEligibility, row_idx: usize) -> bool {
-    if query.language_empty || matches!(query.path, PathEligibility::Empty) {
+    if query.is_empty() {
         return false;
+    }
+    if query.content_class_mask != ALL_CONTENT_CLASSES_MASK {
+        let class = map
+            .content_classes
+            .get(row_idx)
+            .copied()
+            .unwrap_or(SENTINEL_CONTENT_CLASS);
+        if class >= 16 || (query.content_class_mask & (1u16 << class)) == 0 {
+            return false;
+        }
     }
     // Path check.
     match &query.path {
@@ -507,11 +586,18 @@ mod tests {
             language_to_compact(Language::Rust),
             language_to_compact(Language::Rust),
         ];
+        let content_classes = vec![
+            content_class_to_compact(ContentClass::Source),
+            content_class_to_compact(ContentClass::Source),
+            content_class_to_compact(ContentClass::Source),
+            content_class_to_compact(ContentClass::Test),
+        ];
         EligibilityMap {
             distinct_paths: distinct,
             path_to_id,
             path_ids,
             languages,
+            content_classes,
             max_rowid: 4,
             generation: 0,
             database_id: String::new(),
@@ -519,15 +605,27 @@ mod tests {
     }
 
     #[test]
-    fn is_map_evaluable_rejects_unsupported() {
+    fn is_map_evaluable_supports_scope_and_generated_and_rejects_symbol_type() {
         assert!(!is_map_evaluable(&SearchFilters::default()));
+        // Inactive combinations normalize as empty and bypass map build.
+        assert!(!is_map_evaluable(&SearchFilters {
+            include_generated: Some(true),
+            ..Default::default()
+        }));
+        assert!(!is_map_evaluable(&SearchFilters {
+            scope: Some(crate::types::SearchScope::All),
+            include_generated: Some(true),
+            ..Default::default()
+        }));
+
         let mut f = SearchFilters {
             language: Some("rust".to_string()),
             ..Default::default()
         };
         assert!(is_map_evaluable(&f));
         f.scope = Some(crate::types::SearchScope::Source);
-        assert!(!is_map_evaluable(&f));
+        assert!(is_map_evaluable(&f));
+
         let mut f2 = SearchFilters {
             path_glob: vec!["src/**".to_string()],
             ..Default::default()
@@ -535,13 +633,13 @@ mod tests {
         assert!(is_map_evaluable(&f2));
         f2.symbol_type = Some("function".to_string());
         assert!(!is_map_evaluable(&f2));
-        let mut f3 = SearchFilters {
-            path_glob: vec!["src/**".to_string()],
+
+        let f3 = SearchFilters {
+            include_generated: Some(false),
             ..Default::default()
         };
-        f3.include_generated = Some(false);
-        assert!(!is_map_evaluable(&f3));
-        // Only path/language/exact are allowed, even if language missing but path present it's evaluable
+        assert!(is_map_evaluable(&f3));
+
         let f4 = SearchFilters {
             exact_paths: Some(Arc::new(HashSet::from(["src/a.rs".to_string()]))),
             ..Default::default()

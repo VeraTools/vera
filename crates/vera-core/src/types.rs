@@ -68,14 +68,36 @@ pub struct SearchFilters {
 }
 
 impl SearchFilters {
-    /// Returns true if no filters are set.
+    /// Returns true if no effective filters are active.
+    ///
+    /// `(scope: None | Some(All), include_generated: None | Some(true))` allows
+    /// every `ContentClass` and is therefore a no-op filter.
     pub fn is_empty(&self) -> bool {
+        let scope_active = matches!(
+            self.scope,
+            Some(SearchScope::Source | SearchScope::Docs | SearchScope::Runtime)
+        );
+        let generated_excluded = self.include_generated == Some(false);
         self.language.is_none()
             && self.path_glob.is_empty()
             && self.exact_paths.is_none()
             && self.symbol_type.is_none()
-            && self.scope.is_none()
-            && self.include_generated.is_none()
+            && !scope_active
+            && !generated_excluded
+    }
+
+    /// Returns true when the only active filter is `include_generated == Some(false)`.
+    pub(crate) fn only_excludes_generated(&self) -> bool {
+        let scope_active = matches!(
+            self.scope,
+            Some(SearchScope::Source | SearchScope::Docs | SearchScope::Runtime)
+        );
+        self.include_generated == Some(false)
+            && !scope_active
+            && self.language.is_none()
+            && self.path_glob.is_empty()
+            && self.exact_paths.is_none()
+            && self.symbol_type.is_none()
     }
 
     /// Check whether a file-level candidate matches active language/path filters.

@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use crate::config::VeraConfig;
 use crate::types::{SearchFilters, SearchResult};
 
-use super::rag_fusion::{execute_prepared_deep_search, prepare_deep_search};
+use super::rag_fusion::{execute_prepared_deep_search, prepare_deep_search_with_filters};
 use super::search_service::{SearchContext, SearchTimings};
 
 pub const MAX_SEARCH_INDEXES: usize = 8;
@@ -171,7 +171,9 @@ pub async fn search_indexes(
     let mut plans = Vec::new();
     if deep {
         for query in queries {
-            plans.push(prepare_deep_search(primary.index_dir, query).await?);
+            plans.push(
+                prepare_deep_search_with_filters(primary.index_dir, query, primary.filters).await?,
+            );
         }
     }
     Ok(futures::future::join_all(indexes.iter().map(|index| async {
@@ -214,15 +216,17 @@ pub async fn search_indexes(
         let results = if lists.len() == 1 {
             lists.remove(0)
         } else {
-            super::fuse_and_augment_multi_query(
+            super::fuse_and_augment_multi_query_with_context(
+                index.context,
                 index.index_dir,
                 queries,
                 &lists,
                 index.filters,
-                config.retrieval.rrf_k,
+                config,
                 super::multi_query_candidate_limit(result_limit),
                 result_limit,
-            )?
+            )
+            .await?
         };
         timings.total = Some(start.elapsed());
         Ok((results, timings))

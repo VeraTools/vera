@@ -549,7 +549,7 @@ fn resolve_compacted_vector<'a>(
 }
 
 #[derive(Clone, Copy)]
-enum ActiveFilter<'a> {
+enum PathLangFilter<'a> {
     All,
     PathOnly {
         path_ids: &'a [u32],
@@ -567,7 +567,7 @@ enum ActiveFilter<'a> {
     },
 }
 
-impl ActiveFilter<'_> {
+impl PathLangFilter<'_> {
     #[inline]
     fn matches(&self, row_idx: usize) -> bool {
         match *self {
@@ -590,6 +590,30 @@ impl ActiveFilter<'_> {
                 pid != u32::MAX && allowed.get(pid as usize).copied().unwrap_or(false)
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveFilter<'a> {
+    path_lang: PathLangFilter<'a>,
+    content_classes: Option<(&'a [u8], u16)>,
+}
+
+impl ActiveFilter<'_> {
+    const ALL: Self = Self {
+        path_lang: PathLangFilter::All,
+        content_classes: None,
+    };
+
+    #[inline]
+    fn matches(&self, row_idx: usize) -> bool {
+        if let Some((classes, mask)) = self.content_classes {
+            let class = classes[row_idx];
+            if class >= 16 || (mask & (1u16 << class)) == 0 {
+                return false;
+            }
+        }
+        self.path_lang.matches(row_idx)
     }
 }
 
@@ -765,7 +789,7 @@ fn scan_snapshot(
         available,
         query,
         max_k,
-        ActiveFilter::All,
+        ActiveFilter::ALL,
     )
 }
 
@@ -805,12 +829,16 @@ fn scan_snapshot_filtered(
     let values = snapshot.data.as_slice();
     let available = values.len() / dim;
     let map_len = map.path_ids.len();
-    if map_len != available || map.languages.len() != available {
+    if map_len != available
+        || map.languages.len() != available
+        || map.content_classes.len() != available
+    {
         return Err(
             crate::storage::eligibility::EligibilityError::Inconsistent(format!(
-                "eligibility map length ({}/{}) does not match vector count {available}",
+                "eligibility map length ({}/{}/{}) does not match vector count {available}",
                 map_len,
-                map.languages.len()
+                map.languages.len(),
+                map.content_classes.len()
             ))
             .into(),
         );
@@ -828,27 +856,42 @@ fn scan_snapshot_filtered(
     if max_k == 0 {
         return Ok(Vec::new());
     }
-    let filter = match (&query_elig.path, query_elig.language) {
+    let path_lang = match (&query_elig.path, query_elig.language) {
         (crate::storage::eligibility::PathEligibility::Empty, _) => return Ok(Vec::new()),
-        (crate::storage::eligibility::PathEligibility::All, None) => ActiveFilter::All,
-        (crate::storage::eligibility::PathEligibility::All, Some(lang)) => ActiveFilter::LangOnly {
-            languages: &map.languages,
-            lang,
-        },
+        (crate::storage::eligibility::PathEligibility::All, None) => PathLangFilter::All,
+        (crate::storage::eligibility::PathEligibility::All, Some(lang)) => {
+            PathLangFilter::LangOnly {
+                languages: &map.languages,
+                lang,
+            }
+        }
         (crate::storage::eligibility::PathEligibility::Set(allowed), None) => {
-            ActiveFilter::PathOnly {
+            PathLangFilter::PathOnly {
                 path_ids: &map.path_ids,
                 allowed,
             }
         }
         (crate::storage::eligibility::PathEligibility::Set(allowed), Some(lang)) => {
-            ActiveFilter::PathAndLang {
+            PathLangFilter::PathAndLang {
                 path_ids: &map.path_ids,
                 allowed,
                 languages: &map.languages,
                 lang,
             }
         }
+    };
+    let content_classes =
+        if query_elig.content_class_mask == crate::storage::eligibility::ALL_CONTENT_CLASSES_MASK {
+            None
+        } else {
+            Some((
+                map.content_classes.as_slice(),
+                query_elig.content_class_mask,
+            ))
+        };
+    let filter = ActiveFilter {
+        path_lang,
+        content_classes,
     };
     scan_with_filter(
         values,
@@ -2943,6 +2986,7 @@ mod tests {
                 path_to_id: HashMap::new(),
                 path_ids: vec![0; 3],
                 languages: vec![0; 3],
+                content_classes: vec![0; 3],
                 max_rowid: 3,
                 generation: current_generation(&writer.conn).unwrap(),
                 database_id: current_database_id(&writer.conn).unwrap(),
@@ -2950,6 +2994,7 @@ mod tests {
             let eligibility = QueryEligibility {
                 path: PathEligibility::All,
                 language: Some(0),
+                content_class_mask: crate::storage::eligibility::ALL_CONTENT_CLASSES_MASK,
                 language_empty: false,
             };
             if filtered {

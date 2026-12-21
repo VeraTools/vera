@@ -53,11 +53,12 @@ use crate::config::{DEFAULT_MAX_FILE_SIZE_BYTES, IndexingConfig};
 use crate::storage::metadata::MetadataStore;
 use crate::types::{SearchFilters, SearchResult};
 
-/// Open existing search metadata and validate the stored format and chunking contract.
+/// Open existing search metadata and validate completeness, format, and chunking contract.
 pub(crate) fn open_search_metadata(index_dir: &std::path::Path) -> anyhow::Result<MetadataStore> {
     use anyhow::Context;
     let store = MetadataStore::open_existing(&index_dir.join("metadata.db"))
         .context("failed to open metadata store for search")?;
+    crate::indexing::freshness::ensure_index_complete_with_store(index_dir, &store)?;
     if !crate::indexing::freshness::index_format_is_current(&store) {
         anyhow::bail!(
             "Index format version mismatch. Run `vera index {}` to rebuild the index.",
@@ -243,4 +244,33 @@ pub fn fuse_and_augment_multi_query(
         filters,
         result_limit,
     )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Retain explicit search context, config, and multi-query limits for cross-index fusion."
+)]
+pub(crate) async fn fuse_and_augment_multi_query_with_context(
+    context: &search_service::SearchContext,
+    index_dir: &std::path::Path,
+    queries: &[String],
+    result_sets: &[Vec<SearchResult>],
+    filters: &SearchFilters,
+    config: &crate::config::VeraConfig,
+    fuse_limit: usize,
+    result_limit: usize,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let slices: Vec<&[SearchResult]> = result_sets.iter().map(Vec::as_slice).collect();
+    let weights = vec![1.0; result_sets.len()];
+    let fused = fuse_rrf_multi_weighted(&slices, &weights, config.retrieval.rrf_k, fuse_limit);
+    exact_matches::augment_multi_query_exact_matches_with_context(
+        context,
+        index_dir,
+        queries,
+        fused,
+        filters,
+        config,
+        result_limit,
+    )
+    .await
 }
