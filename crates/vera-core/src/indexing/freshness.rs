@@ -238,13 +238,18 @@ pub fn detect_staleness(
     }
     Ok(IndexFreshness {
         files_added: classified.added.len(),
-        files_modified: classified.modified.len() + classified.unreadable.len(),
+        files_modified: classified.modified.len()
+            + classified.unreadable.len()
+            + classified.error_deferred.len().max(discovery.error_skipped),
         files_deleted: classified.deleted.len(),
     })
 }
 
 fn path_covered_by_error_prefix(path: &str, prefixes: &[String]) -> bool {
+    #[cfg(windows)]
     let normalized = path.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = path;
     prefixes.iter().any(|prefix| {
         prefix.is_empty()
             || normalized == *prefix
@@ -260,6 +265,7 @@ pub(crate) struct FileClassification {
     pub deleted: Vec<String>,
     pub unchanged: Vec<String>,
     pub unreadable: Vec<String>,
+    pub error_deferred: Vec<String>,
     pub backfills: Vec<StampedFileHash>,
 }
 
@@ -342,15 +348,17 @@ pub(crate) fn classify_files(
         .iter()
         .map(|file| file.relative_path.as_str())
         .collect();
-    classified.deleted = stored
-        .keys()
-        .filter(|path| {
-            !current.contains(path.as_str())
-                && !path_covered_by_error_prefix(path, &discovery.error_prefixes)
-        })
-        .cloned()
-        .collect();
+    for path in stored.keys() {
+        if !current.contains(path.as_str()) {
+            if path_covered_by_error_prefix(path, &discovery.error_prefixes) {
+                classified.error_deferred.push(path.clone());
+            } else {
+                classified.deleted.push(path.clone());
+            }
+        }
+    }
     classified.deleted.sort();
+    classified.error_deferred.sort();
     for (path, status) in results {
         match status {
             Status::Added => classified.added.push(path),

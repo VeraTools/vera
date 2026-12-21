@@ -197,7 +197,7 @@ pub fn collect_overview_filtered(
                 } else {
                     std::borrow::Cow::Borrowed(path.as_str())
                 };
-                exact_paths.contains(normalized.as_ref())
+                exact_paths.contains(path) || exact_paths.contains(normalized.as_ref())
             });
             if files.is_empty() {
                 return Ok((HashMap::new(), Vec::new()));
@@ -229,7 +229,8 @@ pub fn collect_overview_filtered(
     let mut language_files: BTreeMap<String, u64> = BTreeMap::new();
     let mut language_chunks: BTreeMap<String, u64> = BTreeMap::new();
     let mut top_directories: HashMap<String, u64> = HashMap::new();
-    let mut hotspots: Vec<(String, u64)> = Vec::with_capacity(included_files.len());
+    const HOTSPOT_LIMIT: usize = 10;
+    let mut hotspots: Vec<(String, u64)> = Vec::with_capacity(HOTSPOT_LIMIT + 1);
     let mut entry_points = Vec::new();
     let mut total_lines = 0u64;
     let mut chunk_count = 0u64;
@@ -240,7 +241,16 @@ pub fn collect_overview_filtered(
         };
 
         chunk_count += summary.chunk_count;
-        hotspots.push((file.clone(), summary.chunk_count));
+        let qualifies = hotspots.len() < HOTSPOT_LIMIT
+            || hotspots.last().is_some_and(|(last_path, last_count)| {
+                summary.chunk_count > *last_count
+                    || (summary.chunk_count == *last_count && file < last_path)
+            });
+        if qualifies {
+            hotspots.push((file.clone(), summary.chunk_count));
+            hotspots.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+            hotspots.truncate(HOTSPOT_LIMIT);
+        }
 
         if is_entry_point_path(file) {
             entry_points.push(file.clone());
@@ -464,18 +474,23 @@ pub fn find_dead_symbols(repo_path: &Path) -> Result<Vec<DeadSymbol>> {
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-/// Recursively compute the total size of files in a directory without following symlinks.
+/// Recursively compute the total size of files in a directory without following symlinks
+/// inside the directory (the root path itself may be a symlink to a relocated index dir).
 fn compute_dir_size(dir: &Path) -> Result<u64> {
-    let meta = match std::fs::symlink_metadata(dir) {
+    let meta = match std::fs::metadata(dir) {
         Ok(meta) => meta,
-        Err(_) => return Ok(0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect path: {}", dir.display()));
+        }
     };
-    if meta.file_type().is_symlink() {
-        return Ok(0);
-    }
     if meta.is_file() {
         return Ok(meta.len());
     }
+    compute_dir_size_entries(dir)
+}
+
+fn compute_dir_size_entries(dir: &Path) -> Result<u64> {
     let mut total = 0u64;
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("failed to read directory: {}", dir.display()))?;
@@ -489,7 +504,7 @@ fn compute_dir_size(dir: &Path) -> Result<u64> {
             continue;
         }
         if file_type.is_dir() {
-            total += compute_dir_size(&entry.path())?;
+            total += compute_dir_size_entries(&entry.path())?;
         } else if file_type.is_file() {
             total += entry.metadata().map(|m| m.len()).unwrap_or(0);
         }

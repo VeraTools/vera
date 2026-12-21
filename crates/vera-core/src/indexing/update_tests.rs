@@ -305,25 +305,21 @@ fn parallel_results_keep_parse_error_files_in_input_order() {
         error: "parse failed".to_string(),
     };
     let outcomes = vec![
-        super::ParsedFileOutcome::Parsed {
+        crate::indexing::ingest::ParsedFileOutcome::Parsed {
             file: Box::new(prepared("ok.rs", FileIndexStatus::Indexed)),
             parse_error: None,
         },
-        super::ParsedFileOutcome::Parsed {
+        crate::indexing::ingest::ParsedFileOutcome::Parsed {
             file: Box::new(prepared("broken.rs", FileIndexStatus::ParseError)),
             parse_error: Some(error),
         },
     ];
-    let mut prepared_files = Vec::new();
-    let mut parse_errors = Vec::new();
-    for outcome in outcomes {
-        if let super::ParsedFileOutcome::Parsed { file, parse_error } = outcome {
-            if let Some(err) = parse_error {
-                parse_errors.push(err);
-            }
-            prepared_files.push(*file);
-        }
-    }
+    let (collected, parse_errors, unreadable) = crate::indexing::ingest::collect_parsed_outcomes(
+        outcomes.into_iter().map(|outcome| (outcome, ())),
+        |file, meta| crate::indexing::ingest::PreparedFileWithMeta { file, meta },
+    );
+    let prepared_files: Vec<_> = collected.into_iter().map(|item| item.file).collect();
+    assert_eq!(unreadable, 0);
 
     assert_eq!(
         prepared_files

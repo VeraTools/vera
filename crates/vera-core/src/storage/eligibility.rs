@@ -1,7 +1,7 @@
 //! Filter-during-scan eligibility map (issue #197).
 //!
 //! Lazily built per store + generation: chunk row (1-based sqlite rowid) ->
-//! (path-id u32, language compact u16). Distinct path table (10-20k) is tested
+//! (path-id u32, language compact u8). Distinct path table (10-20k) is tested
 //! against glob filters via `GlobMatcher` (memoized failing states) per query;
 //! exact paths resolve directly via hash map; language resolves to compact id.
 //! The map is validated against the existing `MetadataDbStamp` and
@@ -148,7 +148,9 @@ impl EligibilityMap {
                 EligibilityError::Io(format!("eligibility: failed to attach vector db: {e}"))
             })?;
 
-        // Pin both attached databases to a single consistent read snapshot.
+        // Hold one read transaction across both attached databases. SQLite pins
+        // each attached database on its first read, so we also re-verify the
+        // vector generation after reading `chunks` to detect cross-database skew.
         let tx = conn.unchecked_transaction().map_err(|e| {
             EligibilityError::Io(format!(
                 "eligibility: failed to begin read snapshot transaction: {e}"
@@ -316,7 +318,32 @@ impl EligibilityMap {
         }
 
         drop(tx);
+        // Re-check vector generation/database_id after reading `chunks` to catch
+        // any concurrent write that committed between vecdb and main snapshot pins.
+        let post_generation: Option<u64> = conn
+            .query_row(
+                "SELECT value FROM vecdb.vector_store_meta WHERE key = 'generation'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let post_db_id: Option<String> = conn
+            .query_row(
+                "SELECT value FROM vecdb.vector_store_meta WHERE key = 'database_id'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
         let _ = conn.execute_batch("DETACH DATABASE vecdb");
+        if post_generation != Some(generation)
+            || post_db_id.as_deref() != Some(database_id.as_str())
+        {
+            return Err(EligibilityError::Stale(
+                "eligibility: vector store generation changed concurrently during build"
+                    .to_string(),
+            ));
+        }
 
         Ok(Self {
             distinct_paths,

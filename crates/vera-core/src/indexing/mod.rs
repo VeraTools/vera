@@ -83,10 +83,10 @@ fn usable_index_exists_inner(repo_root: &std::path::Path, lock_held: bool) -> bo
         && freshness::ensure_index_chunking_compatible(&store, repo_root).is_ok()
 }
 
-/// Refuse to overwrite a usable index unless `replace_existing` is set, and
-/// refuse to create or replace an index that overlaps `VERA_HOME` or an
-/// existing Vera home directory containing config/credentials/models.
-pub fn ensure_not_vera_home(idx_dir: &std::path::Path) -> anyhow::Result<()> {
+/// Refuse to create or replace an index that overlaps `VERA_HOME`, the legacy
+/// `~/.vera` home directory, or a directory containing Vera home payloads
+/// (such as `config.json`, `credentials.json`, or `models/`).
+pub(crate) fn ensure_not_vera_home(idx_dir: &std::path::Path) -> anyhow::Result<()> {
     let canonical_idx = canonicalize_allowing_missing(idx_dir);
 
     if let Ok(vera_home) = crate::local_models::vera_home_dir() {
@@ -126,26 +126,65 @@ pub fn ensure_not_vera_home(idx_dir: &std::path::Path) -> anyhow::Result<()> {
             );
         }
     }
+
+    // When indexing a relocated/former Vera home directory itself, `idx_dir` is
+    // `<old_home>/.vera` while Vera payloads live in `<old_home>`. Require
+    // Vera-specific home markers on the parent so ordinary project repos with a
+    // `lib/` or `models/` directory are never rejected.
+    if let Some(repo_root) = idx_dir.parent()
+        && repo_root.is_dir()
+        && !repo_root.join("metadata.db").is_file()
+    {
+        let has_vera_home_markers = repo_root.join("credentials.json").is_file()
+            || (repo_root.join("config.json").is_file()
+                && (repo_root.join("models").is_dir()
+                    || repo_root.join("install.json").is_file()
+                    || repo_root.join("update-check.json").is_file()));
+        if has_vera_home_markers {
+            anyhow::bail!(
+                "refusing to index {} because it appears to be a Vera home directory rather than a repository",
+                repo_root.display()
+            );
+        }
+    }
     Ok(())
 }
 
 fn canonicalize_allowing_missing(path: &std::path::Path) -> std::path::PathBuf {
-    if let Ok(canon) = path.canonicalize() {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(canon) = abs.canonicalize() {
         return canon;
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let resolved_parent = if parent.as_os_str().is_empty() {
-            std::path::Path::new(".")
-                .canonicalize()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        } else {
-            parent
-                .canonicalize()
-                .unwrap_or_else(|_| parent.to_path_buf())
+    // Walk up to the nearest existing ancestor, canonicalize it, then re-append
+    // the non-existent tail components so relative and missing paths compare cleanly.
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
         };
-        return resolved_parent.join(name);
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        existing = parent;
     }
-    path.to_path_buf()
+    let mut resolved = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for component in tail.into_iter().rev() {
+        resolved.push(component);
+    }
+    resolved
 }
 
 fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
