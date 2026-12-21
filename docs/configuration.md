@@ -109,7 +109,6 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | `VERA_RANKING_DEFINITION_BOOST` | `true` | Enables definition-content boosting. |
 | `VERA_RANKING_RECALL_POOL_EXPANSION` | `true` | Enables recall-pool expansion. |
 | `VERA_VECTOR_FILTER_DURING_SCAN` | `true` | Enables filtering during flat vector scans. |
-| `VERA_VECTOR_SCAN` | flat | Selects the flat SIMD scan or `vec0` fallback. |
 
 ## Indexing
 

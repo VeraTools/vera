@@ -1352,12 +1352,10 @@ mod resume_tests {
         }
     }
 
-    /// Read actual stored bytes, not search distances, to compare builds exactly.
-    fn vectors(idx_dir: &Path) -> Vec<(String, Vec<u8>)> {
-        let connection = rusqlite::Connection::open(idx_dir.join(VECTOR_DB)).unwrap();
-        connection.prepare(
-            "SELECT m.chunk_id, v.embedding FROM chunk_id_map m JOIN vec_chunks v ON m.rowid = v.rowid ORDER BY m.chunk_id"
-        ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    /// Read actual stored vectors, not search distances, to compare builds exactly.
+    fn vectors(idx_dir: &Path) -> Vec<(String, Vec<f32>)> {
+        let store = VectorStore::open_existing_readonly(&idx_dir.join(VECTOR_DB), 2).unwrap();
+        store.read_all_vectors().unwrap()
     }
 
     async fn windowed(
@@ -1650,9 +1648,11 @@ mod resume_tests {
                 .iter()
                 .any(|text| saved_texts.contains(text))
         );
-        assert!(vectors(&index_dir(root.path())).iter().all(|(_, bytes)| {
-            *bytes == [0.25_f32.to_le_bytes(), (-0.5_f32).to_le_bytes()].concat()
-        }));
+        assert!(
+            vectors(&index_dir(root.path()))
+                .iter()
+                .all(|(_, values)| *values == [0.25_f32, -0.5_f32])
+        );
         assert!(!root.path().join(".vera.resume").exists());
         server.abort();
     }

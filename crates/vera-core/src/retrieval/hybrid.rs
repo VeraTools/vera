@@ -29,78 +29,8 @@ use crate::retrieval::vector::{
 use crate::storage::bm25::Bm25Index;
 use crate::storage::eligibility::{EligibilityMap, is_map_evaluable, resolve_query_eligibility};
 use crate::storage::metadata::MetadataStore;
-use crate::storage::vector::{MAX_KNN_K, VectorStore};
+use crate::storage::vector::VectorStore;
 use crate::types::{SearchFilters, SearchResult};
-
-fn emit_vec0_truncation_warning(
-    is_flat: bool,
-    index_count: usize,
-    clamped_requested: usize,
-    fetched: usize,
-    filters_empty: bool,
-    filter_has_matches: bool,
-) {
-    if !should_emit_vec0_truncation_warning(
-        is_flat,
-        index_count,
-        clamped_requested,
-        fetched,
-        filters_empty,
-        filter_has_matches,
-    ) {
-        return;
-    }
-    if filters_empty {
-        warn!(
-            backend = "vec0",
-            index_count = index_count,
-            requested = clamped_requested,
-            cap = MAX_KNN_K,
-            "vec0 vector search truncated at sqlite-vec KNN cap (4096); results may be incomplete. Use the default flat vector scan (unset VERA_VECTOR_SCAN) for complete results"
-        );
-    } else {
-        warn!(
-            backend = "vec0",
-            index_count = index_count,
-            requested = clamped_requested,
-            cap = MAX_KNN_K,
-            "vec0 vector search truncated at sqlite-vec KNN cap (4096) with active filters; results may be incomplete. Use the default flat vector scan (unset VERA_VECTOR_SCAN) for complete results"
-        );
-    }
-}
-
-/// Whether a vec0 truncation warning should be emitted.
-///
-/// Pinned decision matrix (VAL-FILTER-008):
-/// - Only vec0 (flat never warns)
-/// - Only when index > cap and the request was actually clamped at the cap
-/// - For filtered queries, only when the filter matches at least one chunk index-wide
-///   (true negatives stay quiet, including scope/include_generated filtered negatives)
-/// - For unfiltered queries, the truncated case indicates plausible loss (deep limit)
-/// - Below-cap indexes never warn (pool clamped to index size first)
-pub(crate) fn should_emit_vec0_truncation_warning(
-    is_flat: bool,
-    index_count: usize,
-    clamped_requested: usize,
-    fetched: usize,
-    filters_empty: bool,
-    filter_has_matches: bool,
-) -> bool {
-    if is_flat {
-        return false;
-    }
-    if index_count <= MAX_KNN_K {
-        return false;
-    }
-    let truncated = clamped_requested > MAX_KNN_K && fetched == MAX_KNN_K;
-    if !truncated {
-        return false;
-    }
-    if filters_empty {
-        return true;
-    }
-    filter_has_matches
-}
 
 /// Open search stores reused for the active index directory.
 pub(crate) struct SearchStores {
@@ -618,26 +548,15 @@ async fn search_hybrid_inner(
     });
 
     // Run vector search concurrently on the async runtime.
-    // Flat vs vec0 handling: flat honors the requested depth up to the real index size,
-    // vec0 is bounded by MAX_KNN_K. For filtered queries on the flat path we fetch the
-    // entire index so a low-ranking island is reachable independent of rank position.
-    // The pool sizing never requests more candidates than the index holds, keeping
-    // below-cap indexes quiet and preventing spurious truncation warnings.
-    // Regression bisect (issue #197 correction comment 5485896644): re-measured
-    // 072c725 mean p50 7.879 ms / p95 60.880 ms (same-host, 3 runs) vs fc20352
-    // 11.694 / 124.825 (+48%/+105%, nDCG parity). LRU thrashing hypothesis
-    // rejected by deterministic task-order simulation (1251 tasks, 63 repos,
-    // 62 switches, hit rate 95% at capacities 4/63 — grouped order, not
-    // round-robin). Dominant warm regression is per-query vector-store
-    // reopen: this function previously opened the vector store twice per
-    // query (once for is_flat/index_count sizing, once for the search), each
-    // doing a manifest JSON read + stamp check. Deduplicate to a single
-    // open per query to save the ~0.02–0.05 ms manifest stall and halve lock
-    // contention on large indexes.
+    // The flat SIMD store honors the requested depth up to the real index size.
+    // For filtered queries that cannot use filter-during-scan we fetch the
+    // entire index so a low-ranking island is reachable independent of rank
+    // position. The pool sizing never requests more candidates than the index
+    // holds.
     let vector_start = Instant::now();
 
-    // Deduplicate vector-store open: single successful open supplies both
-    // backend detection (is_flat, index_count) and the later vector search.
+    // Deduplicate vector-store open: a single successful open supplies both
+    // `index_count` sizing and the later vector search.
     // This halves manifest reads + Mutex contention per warm query while
     // preserving stamp-guarded staleness (the single open already checked).
     // Retain the original error as context so failures remain debuggable
@@ -667,14 +586,10 @@ async fn search_hybrid_inner(
     };
     // `None` when no store could be read: the search runs unclamped and
     // reports the store error itself. A failed count clamps to zero.
-    let (is_flat, vector_count) = match (&vector_store_cached, &vector_store_direct) {
-        (Some(vs), _) => vs
-            .lock()
-            .ok()
-            .map(|g| (g.is_flat(), Some(g.count())))
-            .unwrap_or((true, None)),
-        (None, Some(vs)) => (vs.is_flat(), Some(vs.count())),
-        _ => (true, None),
+    let vector_count = match (&vector_store_cached, &vector_store_direct) {
+        (Some(vs), _) => vs.lock().ok().map(|g| g.count()),
+        (None, Some(vs)) => Some(vs.count()),
+        _ => None,
     };
     let index_count = match &vector_count {
         Some(Ok(count)) => *count as usize,
@@ -690,15 +605,15 @@ async fn search_hybrid_inner(
     // When eligible, this builds (or reuses) the per-store EligibilityMap,
     // resolves the query's path/language eligibility via the DISTINCT table,
     // and scans only eligible rows, hydrating only top-K.
-    // Any doubt (stale map, resolution error, generation mismatch, vec0)
-    // falls back to the legacy whole-index fetch below.
+    // Any doubt (stale map, resolution error, generation mismatch)
+    // falls back to the whole-index fetch below.
     let mut optimized_outcome: Option<Result<(Vec<SearchResult>, Duration), VectorSearchError>> =
         None;
     #[allow(
         clippy::collapsible_if,
         reason = "Keep cached-store availability separate from filter eligibility so fallback cases remain explicit."
     )]
-    if filter_during_scan_enabled && !filters.is_empty() && is_flat && is_map_evaluable(filters) {
+    if filter_during_scan_enabled && !filters.is_empty() && is_map_evaluable(filters) {
         if let Some(stores_arc) = &stores {
             // Eligibility map is per-store+generation, lazily built on first
             // supported filtered query and invalidated via MetadataDbStamp and
@@ -756,29 +671,11 @@ async fn search_hybrid_inner(
     } else {
         let vector_fetch = if filters.is_empty() {
             // Unfiltered: use the query-type-aware candidate count, clamped to the index.
-            let base = vector_candidates.min(index_count);
-            if is_flat { base } else { base.min(MAX_KNN_K) }
-        } else if is_flat {
-            // Flat filtered: fetch the whole index so post-filtering can reach any chunk.
-            index_count
+            vector_candidates.min(index_count)
         } else {
-            // vec0 filtered: fetch as many as the backend allows (cap) to maximize recall.
-            index_count.min(MAX_KNN_K)
+            // Filtered fallback: fetch the whole index so post-filtering can reach any chunk.
+            index_count
         };
-
-        // Use the shared candidate_pool helper so the diagnostic cap arithmetic cannot drift from the
-        // vector layer's actual fetching logic.
-        let (clamped_requested, fetched_for_diag) =
-            crate::retrieval::vector::candidate_pool(vector_fetch, index_count, is_flat);
-        let needs_filter_matches = !filters.is_empty()
-            && should_emit_vec0_truncation_warning(
-                is_flat,
-                index_count,
-                clamped_requested,
-                fetched_for_diag,
-                false,
-                true,
-            );
 
         match (stores, vector_store_cached, vector_store_direct) {
             (Some(stores), Some(vector_store), _) => {
@@ -795,24 +692,6 @@ async fn search_hybrid_inner(
                         if !filters.is_empty() {
                             results.retain(|result| filters.matches(result));
                         }
-                        let has_matches = if needs_filter_matches {
-                            stores
-                                .vector_metadata
-                                .lock()
-                                .ok()
-                                .and_then(|m| m.has_filter_matches(filters).ok())
-                                .unwrap_or(false)
-                        } else {
-                            false
-                        };
-                        emit_vec0_truncation_warning(
-                            is_flat,
-                            index_count,
-                            clamped_requested,
-                            fetched_for_diag,
-                            filters.is_empty(),
-                            has_matches,
-                        );
                         Ok((results, embed_elapsed))
                     }
                     Err(err) => Err(err),
@@ -842,19 +721,6 @@ async fn search_hybrid_inner(
                                 if !filters.is_empty() {
                                     results.retain(|result| filters.matches(result));
                                 }
-                                let has_matches = if needs_filter_matches {
-                                    vector_metadata.has_filter_matches(filters).unwrap_or(false)
-                                } else {
-                                    false
-                                };
-                                emit_vec0_truncation_warning(
-                                    is_flat,
-                                    index_count,
-                                    clamped_requested,
-                                    fetched_for_diag,
-                                    filters.is_empty(),
-                                    has_matches,
-                                );
                                 Ok((results, embed_elapsed))
                             }
                             Err(err) => Err(err),

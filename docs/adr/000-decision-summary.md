@@ -5,7 +5,7 @@ These are the main technical choices behind Vera's current architecture. Earlier
 | Area | Choice | Details |
 |------|--------|---------|
 | Language | Rust | [001](001-implementation-language.md) |
-| Storage | SQLite + sqlite-vec + Tantivy | [002](002-storage-backend.md) |
+| Storage | SQLite + flat SIMD vectors + Tantivy | [002](002-storage-backend.md) |
 | Embedding | Blink Code local default (Potion Code still supported); API and Jina ONNX opt in | [003](003-embedding-model.md) |
 | Chunking | Symbol-aware via tree-sitter AST | [004](004-chunking-strategy.md) |
 | Retrieval | BM25 + Vector + RRF + Query-aware ranking + optional reranking | [005](005-query-aware-retrieval.md) |

@@ -1407,20 +1407,13 @@ mod regression_tests {
             .unwrap();
         assert_eq!((summary.files_modified, summary.files_unchanged), (0, 2));
 
-        // Vectors without a chunk, mapped or not, are deleted and the
+        // Vectors without a matching metadata chunk are deleted and the
         // indexed chunks keep theirs.
         let store = VectorStore::open(&vector_path, 8).unwrap();
         store.insert("gone.rs:1:1", &[0.5; 8]).unwrap();
-        rusqlite::Connection::open(&vector_path)
-            .unwrap()
-            .execute(
-                "INSERT INTO vec_chunks (rowid, embedding) VALUES (9999, ?1)",
-                [vec![0u8; 8 * 4]],
-            )
-            .unwrap();
         assert_eq!(
             VectorStore::stored_chunk_count(&vector_path).unwrap(),
-            chunk_count + 2
+            chunk_count + 1
         );
         update_repository(dir.path(), &provider, &config, "mock-model")
             .await

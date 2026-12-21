@@ -1,6 +1,6 @@
 //! Vector similarity search over indexed chunks.
 //!
-//! Provides semantic search using the embedding pipeline and sqlite-vec
+//! Provides semantic search using the embedding pipeline and flat SIMD
 //! vector store. Generates a query embedding via the configured API provider,
 //! then performs nearest-neighbor lookup, and hydrates results from the
 //! metadata store. Finds semantically related code even when query terms
@@ -14,7 +14,7 @@ use tracing::debug;
 
 use crate::embedding::{EmbeddingError, EmbeddingProvider};
 use crate::storage::metadata::MetadataStore;
-use crate::storage::vector::{MAX_KNN_K, VectorStore};
+use crate::storage::vector::VectorStore;
 use crate::types::SearchResult;
 
 /// Errors specific to vector search.
@@ -101,7 +101,7 @@ pub async fn search_vector_with_stores_timed(
 /// Perform vector search with stores cached behind short-lived mutex guards.
 ///
 /// The embedding call happens before either lock is acquired. The locks are
-/// held only across the synchronous sqlite-vec search and metadata hydration,
+/// held only across the synchronous flat vector search and metadata hydration,
 /// never across the provider await.
 pub(crate) async fn search_vector_with_cached_stores_timed(
     vector_store: Arc<Mutex<VectorStore>>,
@@ -162,19 +162,10 @@ fn search_vector_from_embedding(
     query_embedding: &[f32],
 ) -> Result<Vec<SearchResult>, VectorSearchError> {
     // 1. Search the vector store for nearest neighbors.
-    // Clamp the requested pool to the real index size before deciding whether
-    // to warn. This keeps below-cap indexes quiet even when the over-fetch
-    // arithmetic would otherwise exceed 4,096, and ensures the flat path can
-    // request the whole index.
+    // Clamp the requested pool to the real index size so the flat scanner
+    // honors the caller's full requested depth up to the index size.
     let index_count = vector_store.count().unwrap_or(usize::MAX as u64) as usize;
-    let is_flat = vector_store.is_flat();
-    let (requested, candidates) = candidate_pool(limit, index_count, is_flat);
-
-    // The storage layer now owns the vec0 truncation diagnostic (honest, pinned,
-    // actionable, and quiet on below-cap/true-negatives). No generic warning
-    // is emitted here; callers that need filter-aware diagnostics (hybrid) do
-    // so with the full filter context.
-    let _ = requested; // used only for debugging if needed
+    let candidates = candidate_pool(limit, index_count);
 
     let vector_results = vector_store
         .search(query_embedding, candidates)
@@ -230,30 +221,15 @@ fn search_vector_from_embedding(
     Ok(results)
 }
 
-/// Size the KNN request for a caller-selected pool, bounded by the backend cap
-/// and the real index size.
+/// Size the candidate pool for a caller-selected limit, bounded by the real index size.
 ///
-/// Returns `(requested, fetched)`. Extra candidates are fetched to absorb chunks
-/// whose metadata has gone missing, without doubling an already-large pool.
-/// The requested pool is first clamped to the actual index size so below-cap
-/// indexes never appear to exceed the cap. The fetched pool is bounded by
-/// `MAX_KNN_K` only on the vec0 path; flat honors the full requested depth.
-///
-/// The two values differ once the compounded over-fetch runs past the backend
-/// cap. Callers stack several multipliers before reaching here (query type, then
-/// a filter over-fetch, then this one), so a natural-language query with an
-/// active filter can ask for more than sqlite-vec will serve on the vec0 path.
-pub(crate) fn candidate_pool(limit: usize, index_count: usize, is_flat: bool) -> (usize, usize) {
+/// Extra candidates are fetched to absorb chunks whose metadata has gone missing,
+/// without doubling an already-large pool, then clamped to `index_count`.
+pub(crate) fn candidate_pool(limit: usize, index_count: usize) -> usize {
     let requested = limit
         .saturating_add(limit / 2)
         .max(limit.saturating_add(10));
-    let clamped_requested = requested.min(index_count);
-    let fetched = if is_flat {
-        clamped_requested
-    } else {
-        clamped_requested.min(MAX_KNN_K)
-    };
-    (clamped_requested, fetched)
+    requested.min(index_count)
 }
 
 pub(crate) async fn search_vector_with_cached_stores_filtered_timed(
@@ -330,9 +306,8 @@ pub(crate) fn search_vector_from_embedding_filtered(
         return Ok(Vec::new());
     }
     let index_count = vector_store.count().unwrap_or(usize::MAX as u64) as usize;
-    let is_flat = vector_store.is_flat();
     // Use candidate_pool to absorb missing-metadata overfetch, same as unfiltered path.
-    let (_requested, candidates) = candidate_pool(limit, index_count, is_flat);
+    let candidates = candidate_pool(limit, index_count);
     let vector_results = vector_store
         .search_filtered(query_embedding, candidates, map, query_elig)
         .map_err(|e| {
@@ -426,7 +401,7 @@ async fn generate_query_embedding(
 }
 /// Convert a distance score to a similarity score.
 ///
-/// sqlite-vec returns L2 (Euclidean) distances where lower is better.
+/// The flat SIMD vector search returns L2 (Euclidean) distances where lower is better.
 /// We convert to a similarity score in (0, 1] where higher is better:
 ///   similarity = 1.0 / (1.0 + distance)
 ///
@@ -445,36 +420,19 @@ mod tests {
     use crate::types::{Chunk, Language, SymbolType};
     use std::collections::HashMap;
 
-    /// The pool must never ask sqlite-vec for more than it will serve, and must
-    /// report the shortfall so a degraded pool is diagnosable rather than silent.
-    /// The pool is also clamped to the real index size, so below-cap indexes stay quiet.
+    /// The candidate pool over-fetches to absorb missing metadata while staying
+    /// clamped to the real index size.
     #[test]
-    fn candidate_pool_is_bounded_by_the_knn_cap() {
+    fn candidate_pool_overfetches_and_clamps_to_index_size() {
         let large = 20_000;
-        // Below the cap the metadata over-fetch is untouched (vec0 path).
-        assert_eq!(candidate_pool(10, large, false), (20, 20));
-        assert_eq!(candidate_pool(100, large, false), (150, 150));
+        assert_eq!(candidate_pool(10, large), 20);
+        assert_eq!(candidate_pool(100, large), 150);
+        assert_eq!(candidate_pool(4_096, large), 6_144);
+        assert_eq!(candidate_pool(usize::MAX, large), large);
 
-        // At and above it, the request is reported but not made on vec0.
-        let (requested, fetched) = candidate_pool(MAX_KNN_K, large, false);
-        assert!(
-            requested > MAX_KNN_K,
-            "over-fetch should exceed the cap here"
-        );
-        assert_eq!(fetched, MAX_KNN_K);
-
-        // No caller can push the fetch past the cap on vec0, and none can overflow it.
-        assert_eq!(candidate_pool(usize::MAX, large, false).1, MAX_KNN_K);
-
-        // Flat path is not bounded by the cap, only by the index size.
-        let (req_flat, fetch_flat) = candidate_pool(MAX_KNN_K, large, true);
-        assert_eq!(req_flat, 6_144);
-        assert_eq!(fetch_flat, 6_144);
-
-        // Pool never exceeds the real index size, regardless of backend.
-        assert_eq!(candidate_pool(100, 50, false), (50, 50));
-        assert_eq!(candidate_pool(100, 50, true), (50, 50));
-        assert_eq!(candidate_pool(10, 10, false), (10, 10));
+        // Pool never exceeds the real index size.
+        assert_eq!(candidate_pool(100, 50), 50);
+        assert_eq!(candidate_pool(10, 10), 10);
     }
 
     /// Create sample chunks with semantic variety for testing.

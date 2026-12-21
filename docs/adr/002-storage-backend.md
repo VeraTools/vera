@@ -46,3 +46,7 @@ LanceDB is 5× faster at vector queries and 32× faster at writes, but SQLite's 
 - 5× slower vector queries (10ms vs 2ms). irrelevant at Vera's scale
 - sqlite-vec is young (v0.1.x). small API surface makes it easy to replace later
 - No ANN index. brute-force is fine for <100K chunks
+
+## Update: flat SIMD vector storage supersedes sqlite-vec
+
+Once the memory-mapped flat SIMD vector format (`vectors.<gen>.f32` + `vectors.<gen>.tombs` + `vectors.manifest`) became the default search path with filter-during-scan and immutable generation-named publication, keeping `sqlite-vec` (`vec_chunks`) duplicated every embedding on disk and doubled write cost with no search benefit. `sqlite-vec` has been retired: SQLite (`vectors.db`) retains the compact `chunk_id_map` and `vector_store_meta` tables while the immutable flat files are the single authoritative embedding store.

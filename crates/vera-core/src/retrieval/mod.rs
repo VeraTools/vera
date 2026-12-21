@@ -2,7 +2,7 @@
 //!
 //! This module is responsible for:
 //! - BM25 keyword search via Tantivy
-//! - Vector similarity search via sqlite-vec
+//! - Vector similarity search over flat memory-mapped SIMD vectors
 //! - Reciprocal Rank Fusion (RRF) for merging results
 //! - Cross-encoder reranking via external API
 //! - Post-retrieval filtering by language, path glob, and symbol type

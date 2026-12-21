@@ -51,16 +51,16 @@ Structural search:
 
 - `metadata.rs`: SQLite with chunk metadata, file paths, content hashes, and per-file index state used for health reporting
 - `bm25.rs`: the Tantivy full-text BM25 index
-- `vector.rs`: dual sqlite-vec and flat SIMD embedding storage. The default
-  exact scan reads `.vera/vectors.f32` through `memmap2` and uses SimSIMD L2;
-  `VERA_VECTOR_SCAN=vec0` selects sqlite-vec for rollback and ablation. The
-  sidecar uses `.vera/vectors.tombs` for deleted rowids and
-  `.vera/vectors.manifest` as its generation and size commit marker. A missing
-  or inconsistent sidecar is rebuilt by streaming `vec_chunks`. Flat updates
-  preserve SQLite rowids. Watch-mode batches write changed vector rows at their
-  rowid-derived offsets, update the bitmap, fsync the data, and publish the
-  manifest last; initial builds and recovery use atomic full-file publication.
-  True compaction is deferred until a remapping protocol is available.
+- `vector.rs`: flat memory-mapped SIMD embedding storage backed by a lightweight
+  SQLite rowid mapping (`vectors.db`: `chunk_id_map` and `vector_store_meta`).
+  Each committed generation publishes immutable generation-named files
+  (`.vera/vectors.<gen>.f32` and `.vera/vectors.<gen>.tombs`), committed via
+  `.vera/vectors.manifest` so active readers holding `memmap2` mappings are
+  never mutated or truncated in place. Full builds stream vectors sequentially
+  into a single flat publication; incremental updates and dead-slot compaction
+  write a new generation file before committing the SQLite rowid map and
+  swapping the manifest. Scans use SimSIMD squared L2 distance with optional
+  Rayon block parallelism and filter-during-scan eligibility maps.
 
 Everything is stored in `.vera/` at the project root.
 

@@ -3,7 +3,7 @@
 //! This module is responsible for:
 //! - Orchestrating the indexing pipeline (discover → parse → chunk → embed → store)
 //! - Building BM25 full-text indexes via Tantivy
-//! - Building vector indexes via sqlite-vec
+//! - Building flat SIMD vector indexes with SQLite rowid mappings
 //! - Incremental update logic (detect changed files, re-index only those)
 
 pub(crate) mod checkpoint;

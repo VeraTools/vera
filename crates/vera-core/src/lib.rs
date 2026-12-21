@@ -9,7 +9,7 @@
 //! - [`parsing`] — Tree-sitter based source code parsing and AST extraction.
 //! - [`indexing`] — Building and maintaining the search index (BM25, vectors).
 //! - [`retrieval`] — Hybrid search, fusion, and reranking pipeline.
-//! - [`storage`] — Persistent storage backends (SQLite + sqlite-vec, Tantivy).
+//! - [`storage`] — Persistent storage backends (SQLite, flat SIMD vectors, Tantivy).
 //! - [`embedding`] — Embedding generation via external API providers.
 
 mod cancellation;

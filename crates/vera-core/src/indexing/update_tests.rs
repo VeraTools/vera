@@ -1252,30 +1252,36 @@ async fn update_repairs_missing_and_orphan_vectors_with_equal_counts() {
 }
 
 #[tokio::test]
-async fn update_compaction_cleans_mapping_only_orphans() {
+async fn update_compaction_cleans_orphaned_vectors() {
     let (dir, provider, config, _) = indexed_repo(&[("main.rs", "fn main() {}")]).await;
     let idx = index_dir(&dir.path().canonicalize().unwrap());
-    let conn = rusqlite::Connection::open(idx.join("vectors.db")).unwrap();
-    // Enough mapping-only rows to make historical slots appear mostly live
-    // unless cleanup happens before the compaction threshold is evaluated.
-    conn.execute(
-        "WITH RECURSIVE stale(n) AS (
-             SELECT 0 UNION ALL SELECT n + 1 FROM stale WHERE n < 5999
-         ) INSERT INTO chunk_id_map (chunk_id) SELECT 'dangling.rs:' || n FROM stale",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE sqlite_sequence SET seq = 10000 WHERE name = 'chunk_id_map'",
-        [],
-    )
-    .unwrap();
+    let dim = MetadataStore::open(&idx.join("metadata.db"))
+        .unwrap()
+        .get_index_meta("embedding_dim")
+        .unwrap()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    // Insert enough orphaned vectors (present in the vector store with no
+    // matching metadata chunk) to exceed the compaction dead-slot floor once
+    // orphan cleanup deletes them.
+    {
+        let vectors = VectorStore::open(&idx.join("vectors.db"), dim).unwrap();
+        let ids: Vec<String> = (0..6000).map(|n| format!("dangling.rs:{n}")).collect();
+        let vec_data = vec![0.0f32; dim];
+        let items: Vec<(&str, &[f32])> = ids
+            .iter()
+            .map(|id| (id.as_str(), vec_data.as_slice()))
+            .collect();
+        vectors.insert_batch(&items).unwrap();
+    }
     fs::write(dir.path().join("main.rs"), "fn changed() {}\n").unwrap();
 
     let summary = update_repository(dir.path(), &provider, &config, "mock-model")
         .await
         .unwrap();
     assert_eq!(summary.files_modified, 1);
+    let conn = rusqlite::Connection::open(idx.join("vectors.db")).unwrap();
     let dangling: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM chunk_id_map WHERE chunk_id LIKE 'dangling.rs:%')",

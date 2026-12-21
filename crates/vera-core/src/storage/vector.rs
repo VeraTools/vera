@@ -1,9 +1,10 @@
 //! Vector storage and exact similarity search.
 //!
-//! SQLite vec0 remains the durable vector store and rollback path. The default
-//! search mode also maintains a flat, little-endian `f32` sidecar in the index
-//! directory and scans it with SimSIMD. Set `VERA_VECTOR_SCAN=vec0` to select
-//! the SQLite KNN path for comparison or rollback.
+//! Embeddings are stored in immutable, generation-named flat little-endian `f32`
+//! files (`vectors.<gen>.f32`) paired with tombstone bitmaps (`vectors.<gen>.tombs`)
+//! and an atomic manifest (`vectors.manifest`), scanned directly with SimSIMD.
+//! SQLite (`vectors.db`) stores the compact `chunk_id_map` and generation metadata
+//! and provides transactional serialization across concurrent readers and writers.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -16,10 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use memmap2::Mmap;
 use rayon::prelude::*;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, ffi::sqlite3_auto_extension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use simsimd::SpatialSimilarity;
-use sqlite_vec::sqlite3_vec_init;
 use zerocopy::{FromBytes, IntoBytes};
 
 const PREFIX_RANGE_SQL: &str =
@@ -29,7 +29,6 @@ const FLAT_FILE_NAME: &str = "vectors.f32";
 const TOMBSTONE_FILE_NAME: &str = "vectors.tombs";
 const MANIFEST_FILE_NAME: &str = "vectors.manifest";
 const FLAT_MANIFEST_VERSION: u32 = 2;
-const VECTOR_SCAN_ENV: &str = "VERA_VECTOR_SCAN";
 const DATABASE_ID_KEY: &str = "database_id";
 const COMPACTION_DEAD_SLOT_FLOOR: i64 = 4096;
 /// Minimum total float count (rows * dim) before flat scan fans out across Rayon threads.
@@ -58,32 +57,6 @@ fn generation_tombstone_file_name(generation: u64) -> String {
 fn is_safe_sidecar_name(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VectorScanMode {
-    Flat,
-    Vec0,
-}
-
-impl VectorScanMode {
-    fn from_env() -> Self {
-        match std::env::var(VECTOR_SCAN_ENV) {
-            Ok(value) if value.eq_ignore_ascii_case("vec0") => Self::Vec0,
-            Ok(value) if value.eq_ignore_ascii_case("flat") || value.trim().is_empty() => {
-                Self::Flat
-            }
-            Ok(value) => {
-                tracing::warn!(
-                    value = %value,
-                    default = "flat",
-                    "unknown vector scan mode; using flat scan"
-                );
-                Self::Flat
-            }
-            Err(_) => Self::Flat,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,10 +219,10 @@ impl FlatStorage {
         let Self::Disk(storage) = self else {
             return Ok(());
         };
-        // Drop any active Mmap handle before rebuilding or replacing sidecars so
-        // Windows never encounters ERROR_ACCESS_DENIED on the caller's own mapping.
+        // Drop any active Mmap handle before replacing sidecars so Windows
+        // never encounters ERROR_ACCESS_DENIED on the caller's own mapping.
         storage.snapshot = FlatSnapshot::empty(storage.dim, 0);
-        let snapshot = load_or_rebuild_disk_snapshot(
+        let snapshot = load_or_adopt_disk_snapshot(
             conn,
             storage.dim,
             &storage.sidecar_dir,
@@ -260,47 +233,145 @@ impl FlatStorage {
         Ok(())
     }
 
-    fn reload_compacted(&mut self, conn: &Connection) -> Result<()> {
-        let Self::Memory(storage) = self else {
-            return self.reload_disk(conn);
-        };
-        let mut stmt = conn.prepare("SELECT rowid, embedding FROM vec_chunks ORDER BY rowid")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?;
-        let mut vectors = Vec::new();
-        for row in rows {
-            let (rowid, bytes) = row?;
-            vectors.push((rowid, decode_f32_vector(&bytes, storage.dim)?));
-        }
-        let inserts: Vec<_> = vectors
-            .iter()
-            .map(|(rowid, vector)| (*rowid, vector.as_slice()))
-            .collect();
-        storage.snapshot = FlatSnapshot::empty(storage.dim, 0);
-        storage.apply_update(&inserts, &[], current_generation(conn)?)
-    }
-
-    fn apply_update(
-        &mut self,
-        conn: &Connection,
+    fn stage_update(
+        &self,
         inserts: &[(i64, &[f32])],
         tombstone_rowids: &[i64],
         generation: u64,
         max_rowid: i64,
         database_id: &str,
+    ) -> Result<Option<StagedDiskGeneration>> {
+        match self {
+            Self::Memory(_) => Ok(None),
+            Self::Disk(storage) => Ok(Some(stage_disk_update(
+                storage,
+                inserts,
+                tombstone_rowids,
+                generation,
+                max_rowid,
+                database_id,
+            )?)),
+        }
+    }
+
+    fn stage_compacted(
+        &self,
+        live_old_rowids: &[i64],
+        overrides: &HashMap<i64, &[f32]>,
+        generation: u64,
+        database_id: &str,
+    ) -> Result<Option<StagedDiskGeneration>> {
+        match self {
+            Self::Memory(_) => Ok(None),
+            Self::Disk(storage) => Ok(Some(stage_disk_compacted(
+                storage,
+                live_old_rowids,
+                overrides,
+                generation,
+                database_id,
+            )?)),
+        }
+    }
+
+    fn stage_empty(
+        &self,
+        generation: u64,
+        database_id: &str,
+    ) -> Result<Option<StagedDiskGeneration>> {
+        match self {
+            Self::Memory(_) => Ok(None),
+            Self::Disk(storage) => Ok(Some(stage_disk_empty(storage, generation, database_id)?)),
+        }
+    }
+
+    fn commit_update(
+        &mut self,
+        tx: rusqlite::Transaction<'_>,
+        conn: &Connection,
+        staged: Option<StagedDiskGeneration>,
+        inserts: &[(i64, &[f32])],
+        tombstone_rowids: &[i64],
+        generation: u64,
     ) -> Result<()> {
+        if let Err(error) = tx.commit() {
+            if let Some(staged) = staged {
+                staged.cleanup_on_abort();
+            }
+            return Err(error).context("failed to commit vector transaction");
+        }
         match self {
             Self::Memory(storage) => storage.apply_update(inserts, tombstone_rowids, generation),
             Self::Disk(storage) => {
-                apply_disk_update(
-                    storage,
-                    inserts,
-                    tombstone_rowids,
-                    generation,
-                    max_rowid,
-                    database_id,
-                )?;
+                if let Some(staged) = staged {
+                    publish_manifest(
+                        &storage.sidecar_dir,
+                        &storage.manifest_path,
+                        &staged.manifest,
+                    )?;
+                }
+                self.reload_disk(conn)
+            }
+        }
+    }
+
+    fn commit_compacted(
+        &mut self,
+        tx: rusqlite::Transaction<'_>,
+        conn: &Connection,
+        staged: Option<StagedDiskGeneration>,
+        live_old_rowids: &[i64],
+        overrides: &HashMap<i64, &[f32]>,
+        generation: u64,
+    ) -> Result<()> {
+        if let Err(error) = tx.commit() {
+            if let Some(staged) = staged {
+                staged.cleanup_on_abort();
+            }
+            return Err(error).context("failed to commit vector compaction");
+        }
+        match self {
+            Self::Memory(storage) => {
+                storage.apply_compacted(live_old_rowids, overrides, generation)
+            }
+            Self::Disk(storage) => {
+                if let Some(staged) = staged {
+                    publish_manifest(
+                        &storage.sidecar_dir,
+                        &storage.manifest_path,
+                        &staged.manifest,
+                    )?;
+                }
+                self.reload_disk(conn)
+            }
+        }
+    }
+
+    fn commit_empty(
+        &mut self,
+        tx: rusqlite::Transaction<'_>,
+        conn: &Connection,
+        staged: Option<StagedDiskGeneration>,
+        generation: u64,
+    ) -> Result<()> {
+        if let Err(error) = tx.commit() {
+            if let Some(staged) = staged {
+                staged.cleanup_on_abort();
+            }
+            return Err(error).context("failed to commit vector clear");
+        }
+        match self {
+            Self::Memory(storage) => {
+                storage.snapshot = FlatSnapshot::empty(storage.dim, generation);
+                Ok(())
+            }
+            Self::Disk(storage) => {
+                if let Some(staged) = staged {
+                    publish_manifest(
+                        &storage.sidecar_dir,
+                        &storage.manifest_path,
+                        &staged.manifest,
+                    )?;
+                }
                 self.reload_disk(conn)
             }
         }
@@ -413,6 +484,68 @@ impl MemoryFlatStorage {
         };
         Ok(())
     }
+
+    fn apply_compacted(
+        &mut self,
+        live_old_rowids: &[i64],
+        overrides: &HashMap<i64, &[f32]>,
+        generation: u64,
+    ) -> Result<()> {
+        let old_values = self.snapshot.data.as_slice();
+        let new_max = live_old_rowids.len();
+        let values_len = new_max
+            .checked_mul(self.dim)
+            .context("flat vector storage size overflow")?;
+        let mut values = Vec::with_capacity(values_len);
+        for &old_rowid in live_old_rowids {
+            let vector = resolve_compacted_vector(old_values, self.dim, old_rowid, overrides)?;
+            values.extend_from_slice(vector);
+        }
+        let tombstones = vec![0u8; bitmap_len(new_max as i64)];
+        self.snapshot = FlatSnapshot {
+            manifest: FlatManifest {
+                version: FLAT_MANIFEST_VERSION,
+                database_id: String::new(),
+                dim: self.dim,
+                max_rowid: new_max as i64,
+                generation,
+                tombstone_count: 0,
+                flat_bytes: (values_len * std::mem::size_of::<f32>()) as u64,
+                flat_file: default_flat_file_name(),
+                tombstone_file: default_tombstone_file_name(),
+            },
+            data: if values.is_empty() {
+                FlatData::Empty
+            } else {
+                FlatData::Memory(values)
+            },
+            tombstones,
+            manifest_mtime: None,
+        };
+        Ok(())
+    }
+}
+
+fn resolve_compacted_vector<'a>(
+    old_values: &'a [f32],
+    dim: usize,
+    old_rowid: i64,
+    overrides: &HashMap<i64, &'a [f32]>,
+) -> Result<&'a [f32]> {
+    if let Some(vector) = overrides.get(&old_rowid) {
+        return Ok(*vector);
+    }
+    let rowid = usize::try_from(old_rowid).context("vector rowid out of range")?;
+    anyhow::ensure!(rowid > 0, "vector rowid must be positive");
+    let start = (rowid - 1)
+        .checked_mul(dim)
+        .context("flat vector storage offset overflow")?;
+    let end = start
+        .checked_add(dim)
+        .context("flat vector storage offset overflow")?;
+    old_values.get(start..end).with_context(|| {
+        format!("flat vector snapshot is missing live rowid {old_rowid} during compaction")
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -619,7 +752,6 @@ fn scan_snapshot(
             query.len()
         );
     }
-    // Flat scan is bounded by the actual vector count, not the sqlite-vec KNN cap.
     let values = snapshot.data.as_slice();
     let available = values.len() / dim;
     let max_k = limit.min(available);
@@ -903,49 +1035,59 @@ fn current_max_rowid(conn: &Connection) -> Result<i64> {
     .context("failed to read maximum vector rowid")
 }
 
-/// Dense IDs retain the old row order, including distance tie-breaking. The
-/// durable database is rewritten atomically; sidecars are published only after
-/// commit. A crash in between leaves an old generation, rebuilt on next open.
-fn compact_rowids_if_needed(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
-    // Old interrupted writes can leave mappings with no vector or metadata.
-    // Remove them before counting live slots so they cannot suppress compaction.
-    tx.execute(
-        "DELETE FROM chunk_id_map WHERE NOT EXISTS (
-             SELECT 1 FROM vec_chunks v WHERE v.rowid = chunk_id_map.rowid
-         )",
-        [],
-    )
-    .context("failed to remove vectorless mappings before compaction")?;
+/// Dense IDs retain the old row order, including distance tie-breaking.
+/// Returns `Some(live_old_rowids)` in ascending old-rowid order when compaction
+/// ran inside `tx`, or `None` when dead slots are below threshold.
+fn compact_rowids_if_needed(tx: &rusqlite::Transaction<'_>) -> Result<Option<Vec<i64>>> {
     let live: i64 = tx.query_row("SELECT COUNT(*) FROM chunk_id_map", [], |row| row.get(0))?;
     if current_max_rowid(tx)? - live <= live.max(COMPACTION_DEAD_SLOT_FLOOR) {
-        return Ok(false);
+        return Ok(None);
     }
-    let inconsistent: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM vec_chunks v WHERE NOT EXISTS (
-             SELECT 1 FROM chunk_id_map m WHERE m.rowid = v.rowid
-         ))",
-        [],
-        |row| row.get(0),
-    )?;
-    if inconsistent {
-        anyhow::bail!("cannot compact vectors with inconsistent ID mappings");
+    let live_rows: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT rowid, chunk_id FROM chunk_id_map ORDER BY rowid")
+            .context("failed to query live chunk ids for compaction")?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("failed to read live chunk ids for compaction")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to collect live chunk ids for compaction")?
+    };
+    tx.execute("DELETE FROM chunk_id_map", [])
+        .context("failed to clear chunk_id_map for compaction")?;
+    if live_rows.is_empty() {
+        tx.execute(
+            "DELETE FROM sqlite_sequence WHERE name = 'chunk_id_map'",
+            [],
+        )
+        .context("failed to reset chunk_id_map sequence during compaction")?;
+    } else {
+        {
+            let mut insert = tx
+                .prepare("INSERT INTO chunk_id_map (rowid, chunk_id) VALUES (?1, ?2)")
+                .context("failed to prepare compacted chunk id insert")?;
+            for (index, (_, chunk_id)) in live_rows.iter().enumerate() {
+                insert
+                    .execute(params![(index + 1) as i64, chunk_id])
+                    .context("failed to write compacted chunk id mapping")?;
+            }
+        }
+        let updated = tx
+            .execute(
+                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'chunk_id_map'",
+                params![live_rows.len() as i64],
+            )
+            .context("failed to update chunk_id_map sequence during compaction")?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('chunk_id_map', ?1)",
+                params![live_rows.len() as i64],
+            )
+            .context("failed to insert chunk_id_map sequence during compaction")?;
+        }
     }
-    tx.execute_batch(
-        "CREATE TEMP TABLE compact_vectors AS
-             SELECT ROW_NUMBER() OVER (ORDER BY m.rowid) AS rowid, m.chunk_id, v.embedding
-             FROM chunk_id_map m JOIN vec_chunks v ON v.rowid = m.rowid;
-         DELETE FROM vec_chunks;
-         DELETE FROM chunk_id_map;
-         INSERT INTO chunk_id_map (rowid, chunk_id)
-             SELECT rowid, chunk_id FROM compact_vectors ORDER BY rowid;
-         INSERT INTO vec_chunks (rowid, embedding)
-             SELECT rowid, embedding FROM compact_vectors ORDER BY rowid;
-         UPDATE sqlite_sequence SET seq = (SELECT COUNT(*) FROM compact_vectors)
-             WHERE name = 'chunk_id_map';
-         DROP TABLE compact_vectors;",
-    )
-    .context("failed to compact vector rowids")?;
-    Ok(true)
+    Ok(Some(
+        live_rows.into_iter().map(|(rowid, _)| rowid).collect(),
+    ))
 }
 
 fn expected_flat_bytes(dim: usize, max_rowid: i64) -> Result<u64> {
@@ -958,16 +1100,10 @@ fn expected_flat_bytes(dim: usize, max_rowid: i64) -> Result<u64> {
 }
 
 fn delete_rows(tx: &rusqlite::Transaction<'_>, rowids: &[i64]) -> Result<()> {
-    let mut delete_vector = tx
-        .prepare_cached("DELETE FROM vec_chunks WHERE rowid = ?1")
-        .context("failed to prepare vector delete")?;
     let mut delete_mapping = tx
         .prepare_cached("DELETE FROM chunk_id_map WHERE rowid = ?1")
         .context("failed to prepare chunk id delete")?;
     for rowid in rowids {
-        delete_vector
-            .execute(params![rowid])
-            .context("failed to delete vector")?;
         delete_mapping
             .execute(params![rowid])
             .context("failed to delete chunk id mapping")?;
@@ -975,9 +1111,8 @@ fn delete_rows(tx: &rusqlite::Transaction<'_>, rowids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// Read the vector tables without opening the store, so a missing database is
-/// not created and the flat sidecar is not loaded. A missing database or table
-/// holds no vectors.
+/// Read the chunk ID mapping without opening the full store, so a missing
+/// database is not created and the flat sidecar is not mapped.
 fn read_stored_chunk_map<T: Default>(
     db_path: &Path,
     read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
@@ -985,35 +1120,48 @@ fn read_stored_chunk_map<T: Default>(
     if !db_path.exists() {
         return Ok(T::default());
     }
-    register_sqlite_vec();
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("failed to open vector db: {}", db_path.display()))?;
     let tables: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('chunk_id_map', 'vec_chunks')",
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'chunk_id_map'",
             [],
             |row| row.get(0),
         )
         .context("failed to inspect vector db schema")?;
-    if tables < 2 {
+    if tables < 1 {
         return Ok(T::default());
     }
     read(&conn).context("failed to read stored vector ids")
 }
 
-fn load_or_rebuild_disk_snapshot(
+fn load_or_adopt_disk_snapshot(
     conn: &Connection,
     dim: usize,
     sidecar_dir: &Path,
     manifest_path: &Path,
     read_only: bool,
 ) -> Result<FlatSnapshot> {
-    let tx = conn
-        .unchecked_transaction()
-        .context("failed to begin flat vector snapshot read")?;
-    let generation = current_generation(&tx)?;
-    let database_id = current_database_id(&tx)?;
-    let max_rowid = current_max_rowid(&tx)?;
+    if conn.is_autocommit() {
+        let tx = conn
+            .unchecked_transaction()
+            .context("failed to begin flat vector snapshot read")?;
+        load_or_adopt_disk_snapshot_inner(&tx, dim, sidecar_dir, manifest_path, read_only)
+    } else {
+        load_or_adopt_disk_snapshot_inner(conn, dim, sidecar_dir, manifest_path, read_only)
+    }
+}
+
+fn load_or_adopt_disk_snapshot_inner(
+    conn: &Connection,
+    dim: usize,
+    sidecar_dir: &Path,
+    manifest_path: &Path,
+    read_only: bool,
+) -> Result<FlatSnapshot> {
+    let generation = current_generation(conn)?;
+    let database_id = current_database_id(conn)?;
+    let max_rowid = current_max_rowid(conn)?;
     if let Some(snapshot) = load_valid_disk_snapshot(
         dim,
         &database_id,
@@ -1025,27 +1173,80 @@ fn load_or_rebuild_disk_snapshot(
         return Ok(snapshot);
     }
 
-    if read_only {
-        tracing::debug!(
-            manifest = %manifest_path.display(),
-            "flat vector sidecar missing or stale on read-only open; loading in-memory snapshot"
-        );
-        return load_memory_snapshot_from_db(&tx, dim, &database_id, max_rowid, generation);
+    if max_rowid == 0 {
+        return Ok(FlatSnapshot {
+            manifest: FlatManifest {
+                version: FLAT_MANIFEST_VERSION,
+                database_id,
+                dim,
+                max_rowid: 0,
+                generation,
+                tombstone_count: 0,
+                flat_bytes: 0,
+                flat_file: generation_flat_file_name(generation),
+                tombstone_file: generation_tombstone_file_name(generation),
+            },
+            data: FlatData::Empty,
+            tombstones: Vec::new(),
+            manifest_mtime: None,
+        });
     }
 
-    tracing::debug!(
-        manifest = %manifest_path.display(),
-        "flat vector sidecar missing or inconsistent; rebuilding from vec0"
-    );
-    rebuild_disk_snapshot(
-        &tx,
+    let live_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunk_id_map", [], |row| row.get(0))
+        .context("failed to count stored chunk ids")?;
+    let live_count = u64::try_from(live_count).unwrap_or(0);
+    if let Some(snapshot) = try_adopt_generation_files(
         dim,
         &database_id,
-        max_rowid,
         generation,
+        max_rowid,
+        live_count,
         sidecar_dir,
-        manifest_path,
+        read_only,
+    )? {
+        return Ok(snapshot);
+    }
+
+    anyhow::bail!(
+        "flat vector sidecar is missing or out of sync for generation {generation} in {}; run `vera index --force` to rebuild",
+        sidecar_dir.display()
     )
+}
+
+fn map_flat_file(flat_path: &Path, expected_bytes: u64) -> Result<Option<FlatData>> {
+    if expected_bytes == 0 {
+        return Ok(Some(FlatData::Empty));
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let file = File::open(flat_path).context("failed to open flat vector file")?;
+        // SAFETY: published generation-named flat files are immutable for
+        // their lifetime; writers always publish new generations under new
+        // filenames and never mutate or truncate a live flat file in place.
+        let mmap = unsafe { Mmap::map(&file) }.context("failed to mmap flat vector file")?;
+        if mmap.len() as u64 != expected_bytes || <[f32]>::ref_from_bytes(&mmap).is_err() {
+            tracing::debug!(
+                expected = expected_bytes,
+                actual = mmap.len(),
+                "flat vector mmap size or alignment mismatch"
+            );
+            return Ok(None);
+        }
+        Ok(Some(FlatData::Mmap(mmap)))
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let raw = fs::read(flat_path).context("failed to read flat vector file")?;
+        if raw.len() as u64 != expected_bytes {
+            return Ok(None);
+        }
+        let values: Vec<f32> = raw
+            .chunks_exact(std::mem::size_of::<f32>())
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        Ok(Some(FlatData::Memory(values)))
+    }
 }
 
 fn load_valid_disk_snapshot(
@@ -1110,38 +1311,8 @@ fn load_valid_disk_snapshot(
         return Ok(None);
     }
 
-    let data = if expected_bytes == 0 {
-        FlatData::Empty
-    } else {
-        #[cfg(target_endian = "little")]
-        {
-            let file = File::open(&flat_path).context("failed to open flat vector file")?;
-            // SAFETY: published generation-named flat files are immutable for
-            // their lifetime; writers always publish new generations under new
-            // filenames and never mutate or truncate a live flat file in place.
-            let mmap = unsafe { Mmap::map(&file) }.context("failed to mmap flat vector file")?;
-            if mmap.len() as u64 != expected_bytes || <[f32]>::ref_from_bytes(&mmap).is_err() {
-                tracing::debug!(
-                    expected = expected_bytes,
-                    actual = mmap.len(),
-                    "flat vector mmap size or alignment mismatch"
-                );
-                return Ok(None);
-            }
-            FlatData::Mmap(mmap)
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let raw = fs::read(&flat_path).context("failed to read flat vector file")?;
-            if raw.len() as u64 != expected_bytes {
-                return Ok(None);
-            }
-            let values: Vec<f32> = raw
-                .chunks_exact(std::mem::size_of::<f32>())
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect();
-            FlatData::Memory(values)
-        }
+    let Some(data) = map_flat_file(&flat_path, expected_bytes)? else {
+        return Ok(None);
     };
     Ok(Some(FlatSnapshot {
         manifest,
@@ -1151,236 +1322,144 @@ fn load_valid_disk_snapshot(
     }))
 }
 
-fn load_memory_snapshot_from_db(
-    conn: &Connection,
+fn try_adopt_generation_files(
     dim: usize,
     database_id: &str,
-    max_rowid: i64,
     generation: u64,
-) -> Result<FlatSnapshot> {
-    let vec_max: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(rowid), 0) FROM vec_chunks",
-            [],
-            |row| row.get(0),
-        )
-        .context("failed to read maximum stored vector rowid")?;
-    let effective_max = max_rowid.max(vec_max);
-    let max_rowid_usize =
-        usize::try_from(effective_max).context("maximum vector rowid out of range")?;
-    let values_len = max_rowid_usize
-        .checked_mul(dim)
-        .context("flat vector storage size overflow")?;
-    let mut values = vec![0.0f32; values_len];
-    let mut tombstones = vec![u8::MAX; bitmap_len(effective_max)];
-    clear_tombstone_tail(&mut tombstones, effective_max);
-    let mut stmt = conn
-        .prepare("SELECT rowid, embedding FROM vec_chunks ORDER BY rowid")
-        .context("failed to prepare read-only vector load")?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .context("failed to query vectors for read-only load")?;
-    for row in rows {
-        let (rowid, bytes) = row.context("failed to read vector for read-only load")?;
-        let rowid_usize = usize::try_from(rowid).context("vector rowid out of range")?;
-        if rowid_usize == 0 || rowid_usize > max_rowid_usize {
+    max_rowid: i64,
+    live_count: u64,
+    sidecar_dir: &Path,
+    read_only: bool,
+) -> Result<Option<FlatSnapshot>> {
+    let manifest_path = sidecar_dir.join(MANIFEST_FILE_NAME);
+    let expected_bytes = expected_flat_bytes(dim, max_rowid)?;
+    let expected_tombstones = bitmap_len(max_rowid);
+    let candidates = [
+        (
+            generation_flat_file_name(generation),
+            generation_tombstone_file_name(generation),
+        ),
+        (FLAT_FILE_NAME.to_string(), TOMBSTONE_FILE_NAME.to_string()),
+    ];
+    for (flat_name, tombstone_name) in candidates {
+        let flat_path = sidecar_dir.join(&flat_name);
+        let tombstone_path = sidecar_dir.join(&tombstone_name);
+        let Ok(flat_meta) = fs::metadata(&flat_path) else {
+            continue;
+        };
+        if flat_meta.len() != expected_bytes {
             continue;
         }
-        let vector = decode_f32_vector(&bytes, dim)
-            .with_context(|| format!("failed to decode vector rowid {rowid}"))?;
-        let start = (rowid_usize - 1)
-            .checked_mul(dim)
-            .context("flat vector storage offset overflow")?;
-        values[start..start + dim].copy_from_slice(&vector);
-        set_tombstone(&mut tombstones, rowid, false)?;
-    }
-    let flat_bytes = expected_flat_bytes(dim, effective_max)?;
-    Ok(FlatSnapshot {
-        manifest: FlatManifest {
+        let Ok(tombstone_bytes) = fs::read(&tombstone_path) else {
+            continue;
+        };
+        if tombstone_bytes.len() != expected_tombstones
+            || !tombstones_are_consistent(&tombstone_bytes, max_rowid)
+        {
+            continue;
+        }
+        let tombstone_count = count_tombstones(&tombstone_bytes, max_rowid);
+        if (max_rowid as u64).saturating_sub(tombstone_count) != live_count {
+            continue;
+        }
+        let Some(data) = map_flat_file(&flat_path, expected_bytes)? else {
+            continue;
+        };
+        let manifest = FlatManifest {
             version: FLAT_MANIFEST_VERSION,
             database_id: database_id.to_string(),
             dim,
-            max_rowid: effective_max,
+            max_rowid,
             generation,
-            tombstone_count: count_tombstones(&tombstones, effective_max),
-            flat_bytes,
-            flat_file: default_flat_file_name(),
-            tombstone_file: default_tombstone_file_name(),
-        },
-        data: if values.is_empty() {
-            FlatData::Empty
+            tombstone_count,
+            flat_bytes: expected_bytes,
+            flat_file: flat_name,
+            tombstone_file: tombstone_name,
+        };
+        let mtime = if !read_only {
+            publish_manifest(sidecar_dir, &manifest_path, &manifest)?;
+            manifest_mtime(&manifest_path)
         } else {
-            FlatData::Memory(values)
-        },
-        tombstones,
-        manifest_mtime: None,
+            None
+        };
+        return Ok(Some(FlatSnapshot {
+            manifest,
+            data,
+            tombstones: tombstone_bytes,
+            manifest_mtime: mtime,
+        }));
+    }
+    Ok(None)
+}
+
+struct StagedDiskGeneration {
+    flat_dest: PathBuf,
+    tombstone_dest: PathBuf,
+    manifest: FlatManifest,
+}
+
+impl StagedDiskGeneration {
+    fn cleanup_on_abort(self) {
+        let _ = fs::remove_file(&self.flat_dest);
+        let _ = fs::remove_file(&self.tombstone_dest);
+    }
+}
+
+fn stage_disk_data_files(
+    sidecar_dir: &Path,
+    flat_tmp: PathBuf,
+    tombstone_tmp: PathBuf,
+    manifest: FlatManifest,
+) -> Result<StagedDiskGeneration> {
+    let flat_dest = sidecar_dir.join(&manifest.flat_file);
+    let tombstone_dest = sidecar_dir.join(&manifest.tombstone_file);
+    if let Err(error) = fs::rename(&flat_tmp, &flat_dest) {
+        let _ = fs::remove_file(&flat_tmp);
+        let _ = fs::remove_file(&tombstone_tmp);
+        return Err(error).context("failed to stage flat vector file");
+    }
+    if let Err(error) = fs::rename(&tombstone_tmp, &tombstone_dest) {
+        let _ = fs::remove_file(&flat_dest);
+        let _ = fs::remove_file(&tombstone_tmp);
+        return Err(error).context("failed to stage vector tombstones");
+    }
+    sync_dir(sidecar_dir);
+    Ok(StagedDiskGeneration {
+        flat_dest,
+        tombstone_dest,
+        manifest,
     })
 }
 
-fn rebuild_disk_snapshot(
-    conn: &Connection,
-    dim: usize,
-    database_id: &str,
-    max_rowid: i64,
-    generation: u64,
+fn publish_manifest(
     sidecar_dir: &Path,
     manifest_path: &Path,
-) -> Result<FlatSnapshot> {
-    let vec_max: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(rowid), 0) FROM vec_chunks",
-            [],
-            |row| row.get(0),
-        )
-        .context("failed to read maximum stored vector rowid")?;
-    let effective_max_rowid = max_rowid.max(vec_max);
-    let max_rowid_usize =
-        usize::try_from(effective_max_rowid).context("maximum vector rowid out of range")?;
-    let row_bytes = dim
-        .checked_mul(std::mem::size_of::<f32>())
-        .context("vector row byte size overflow")?;
-    let expected_bytes = expected_flat_bytes(dim, effective_max_rowid)?;
-
-    let flat_name = generation_flat_file_name(generation);
-    let tombstone_name = generation_tombstone_file_name(generation);
-    let (flat_tmp, flat_file) = create_unique_temp_file(sidecar_dir, &flat_name)?;
-    let mut tombstones = vec![u8::MAX; bitmap_len(effective_max_rowid)];
-    clear_tombstone_tail(&mut tombstones, effective_max_rowid);
-
-    let stream_result: Result<()> = (|| {
-        let mut writer = BufWriter::with_capacity(64 * 1024, flat_file);
-        let zero_row = vec![0u8; row_bytes];
-        let mut next_rowid: i64 = 1;
-
-        let mut stmt = conn
-            .prepare("SELECT rowid, embedding FROM vec_chunks ORDER BY rowid")
-            .context("failed to prepare flat vector rebuild")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .context("failed to query vectors for flat rebuild")?;
-
-        for row in rows {
-            let (rowid, bytes) = row.context("failed to read vector for flat rebuild")?;
-            let rowid_usize = usize::try_from(rowid).context("vector rowid out of range")?;
-            if rowid_usize == 0 || rowid_usize > max_rowid_usize {
-                anyhow::bail!("vector rowid {rowid} exceeds the SQLite rowid space");
-            }
-            if bytes.len() != row_bytes {
-                anyhow::bail!(
-                    "vector byte length mismatch for rowid {rowid}: expected {}, got {}",
-                    row_bytes,
-                    bytes.len()
-                );
-            }
-            while next_rowid < rowid {
-                writer
-                    .write_all(&zero_row)
-                    .context("failed to write zero gap during flat rebuild")?;
-                next_rowid += 1;
-            }
-            #[cfg(target_endian = "little")]
-            writer
-                .write_all(&bytes)
-                .context("failed to write vector row during flat rebuild")?;
-            #[cfg(not(target_endian = "little"))]
-            {
-                let decoded = decode_f32_vector(&bytes, dim)?;
-                let le = little_endian_bytes(&decoded);
-                writer
-                    .write_all(le.as_ref())
-                    .context("failed to write vector row during flat rebuild")?;
-            }
-            set_tombstone(&mut tombstones, rowid, false)?;
-            next_rowid = rowid + 1;
-        }
-        while next_rowid <= effective_max_rowid {
-            writer
-                .write_all(&zero_row)
-                .context("failed to write trailing zero gap during flat rebuild")?;
-            next_rowid += 1;
-        }
-        let file = writer
-            .into_inner()
-            .map_err(|e| anyhow::anyhow!("failed to flush flat vector rebuild: {}", e.error()))?;
-        file.sync_all()
-            .context("failed to sync rebuilt flat vector file")?;
-        Ok(())
-    })();
-
-    if let Err(error) = stream_result {
-        let _ = fs::remove_file(&flat_tmp);
-        return Err(error);
+    manifest: &FlatManifest,
+) -> Result<()> {
+    let manifest_bytes = serde_json::to_vec(manifest).context("failed to encode flat manifest")?;
+    let manifest_tmp = write_temp_file_in(sidecar_dir, MANIFEST_FILE_NAME, &manifest_bytes)?;
+    if let Err(error) = fs::rename(&manifest_tmp, manifest_path) {
+        let _ = fs::remove_file(&manifest_tmp);
+        return Err(error).with_context(|| {
+            format!(
+                "failed to publish vector manifest: {}",
+                manifest_path.display()
+            )
+        });
     }
-
-    let manifest = FlatManifest {
-        version: FLAT_MANIFEST_VERSION,
-        database_id: database_id.to_string(),
-        dim,
-        max_rowid: effective_max_rowid,
-        generation,
-        tombstone_count: count_tombstones(&tombstones, effective_max_rowid),
-        flat_bytes: expected_bytes,
-        flat_file: flat_name.clone(),
-        tombstone_file: tombstone_name.clone(),
-    };
-    let tombstone_tmp = match write_temp_file_in(sidecar_dir, &tombstone_name, &tombstones) {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = fs::remove_file(&flat_tmp);
-            return Err(error);
-        }
-    };
-    publish_sidecar_files(
-        sidecar_dir,
-        manifest_path,
-        flat_tmp,
-        &flat_name,
-        tombstone_tmp,
-        &tombstone_name,
-        &manifest,
-    )?;
-    load_valid_disk_snapshot(
-        dim,
-        database_id,
-        generation,
-        effective_max_rowid,
-        sidecar_dir,
-        manifest_path,
-    )?
-    .context("flat vector rebuild did not produce a valid snapshot")
+    sync_dir(sidecar_dir);
+    cleanup_superseded_sidecars(sidecar_dir, &manifest.flat_file, &manifest.tombstone_file);
+    Ok(())
 }
 
-fn decode_f32_vector(bytes: &[u8], dim: usize) -> Result<Vec<f32>> {
-    let expected = dim
-        .checked_mul(std::mem::size_of::<f32>())
-        .context("vector byte size overflow")?;
-    if bytes.len() != expected {
-        anyhow::bail!(
-            "vector byte length mismatch: expected {}, got {}",
-            expected,
-            bytes.len()
-        );
-    }
-    Ok(bytes
-        .as_chunks::<{ std::mem::size_of::<f32>() }>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect())
-}
-
-fn apply_disk_update(
+fn stage_disk_update(
     storage: &DiskFlatStorage,
     inserts: &[(i64, &[f32])],
     tombstone_rowids: &[i64],
     generation: u64,
     max_rowid: i64,
     database_id: &str,
-) -> Result<()> {
+) -> Result<StagedDiskGeneration> {
     let max_rowid_usize =
         usize::try_from(max_rowid).context("maximum vector rowid out of range")?;
     let previous_max_rowid = storage.snapshot.manifest.max_rowid;
@@ -1396,20 +1475,22 @@ fn apply_disk_update(
     let prev_flat_path = storage
         .sidecar_dir
         .join(&storage.snapshot.manifest.flat_file);
-    let actual_bytes = fs::metadata(&prev_flat_path)
-        .with_context(|| {
-            format!(
-                "failed to stat flat vector file: {}",
-                prev_flat_path.display()
-            )
-        })?
-        .len();
-    if actual_bytes != previous_bytes {
-        anyhow::bail!(
-            "flat vector file size mismatch before incremental update: expected {}, got {}",
-            previous_bytes,
-            actual_bytes
-        );
+    if previous_bytes > 0 {
+        let actual_bytes = fs::metadata(&prev_flat_path)
+            .with_context(|| {
+                format!(
+                    "failed to stat flat vector file: {}",
+                    prev_flat_path.display()
+                )
+            })?
+            .len();
+        if actual_bytes != previous_bytes {
+            anyhow::bail!(
+                "flat vector file size mismatch before incremental update: expected {}, got {}",
+                previous_bytes,
+                actual_bytes
+            );
+        }
     }
 
     let mut writes = Vec::with_capacity(inserts.len());
@@ -1487,7 +1568,7 @@ fn apply_disk_update(
         generation,
         tombstone_count: count_tombstones(&tombstones, max_rowid),
         flat_bytes: expected_bytes,
-        flat_file: new_flat_name.clone(),
+        flat_file: new_flat_name,
         tombstone_file: new_tombstone_name.clone(),
     };
     let tombstone_tmp =
@@ -1498,15 +1579,92 @@ fn apply_disk_update(
                 return Err(error);
             }
         };
-    publish_sidecar_files(
-        &storage.sidecar_dir,
-        &storage.manifest_path,
-        flat_tmp,
-        &new_flat_name,
-        tombstone_tmp,
-        &new_tombstone_name,
-        &manifest,
-    )
+    stage_disk_data_files(&storage.sidecar_dir, flat_tmp, tombstone_tmp, manifest)
+}
+
+fn stage_disk_compacted(
+    storage: &DiskFlatStorage,
+    live_old_rowids: &[i64],
+    overrides: &HashMap<i64, &[f32]>,
+    generation: u64,
+    database_id: &str,
+) -> Result<StagedDiskGeneration> {
+    let max_rowid = live_old_rowids.len() as i64;
+    let expected_bytes = expected_flat_bytes(storage.dim, max_rowid)?;
+    let new_flat_name = generation_flat_file_name(generation);
+    let new_tombstone_name = generation_tombstone_file_name(generation);
+    let (flat_tmp, flat_file) = create_unique_temp_file(&storage.sidecar_dir, &new_flat_name)?;
+    let old_values = storage.snapshot.data.as_slice();
+    let stream_result: Result<()> = (|| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, flat_file);
+        for &old_rowid in live_old_rowids {
+            let vector = resolve_compacted_vector(old_values, storage.dim, old_rowid, overrides)?;
+            let bytes = little_endian_bytes(vector);
+            writer
+                .write_all(bytes.as_ref())
+                .context("failed to write compacted vector row")?;
+        }
+        let file = writer
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("failed to flush compacted vector file: {}", e.error()))?;
+        file.sync_all()
+            .context("failed to sync compacted flat vector file")?;
+        Ok(())
+    })();
+    if let Err(error) = stream_result {
+        let _ = fs::remove_file(&flat_tmp);
+        return Err(error);
+    }
+    let tombstones = vec![0u8; bitmap_len(max_rowid)];
+    let manifest = FlatManifest {
+        version: FLAT_MANIFEST_VERSION,
+        database_id: database_id.to_string(),
+        dim: storage.dim,
+        max_rowid,
+        generation,
+        tombstone_count: 0,
+        flat_bytes: expected_bytes,
+        flat_file: new_flat_name,
+        tombstone_file: new_tombstone_name.clone(),
+    };
+    let tombstone_tmp =
+        match write_temp_file_in(&storage.sidecar_dir, &new_tombstone_name, &tombstones) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = fs::remove_file(&flat_tmp);
+                return Err(error);
+            }
+        };
+    stage_disk_data_files(&storage.sidecar_dir, flat_tmp, tombstone_tmp, manifest)
+}
+
+fn stage_disk_empty(
+    storage: &DiskFlatStorage,
+    generation: u64,
+    database_id: &str,
+) -> Result<StagedDiskGeneration> {
+    let new_flat_name = generation_flat_file_name(generation);
+    let new_tombstone_name = generation_tombstone_file_name(generation);
+    let flat_tmp = write_temp_file_in(&storage.sidecar_dir, &new_flat_name, &[])?;
+    let tombstone_tmp = match write_temp_file_in(&storage.sidecar_dir, &new_tombstone_name, &[]) {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = fs::remove_file(&flat_tmp);
+            return Err(error);
+        }
+    };
+    let manifest = FlatManifest {
+        version: FLAT_MANIFEST_VERSION,
+        database_id: database_id.to_string(),
+        dim: storage.dim,
+        max_rowid: 0,
+        generation,
+        tombstone_count: 0,
+        flat_bytes: 0,
+        flat_file: new_flat_name,
+        tombstone_file: new_tombstone_name,
+    };
+    stage_disk_data_files(&storage.sidecar_dir, flat_tmp, tombstone_tmp, manifest)
 }
 
 fn vector_byte_offset(rowid: i64, dim: usize) -> Result<u64> {
@@ -1551,55 +1709,6 @@ fn sync_dir(dir: &Path) {
     }
     #[cfg(not(unix))]
     let _ = dir;
-}
-
-fn publish_sidecar_files(
-    sidecar_dir: &Path,
-    manifest_path: &Path,
-    flat_tmp: PathBuf,
-    flat_name: &str,
-    tombstone_tmp: PathBuf,
-    tombstone_name: &str,
-    manifest: &FlatManifest,
-) -> Result<()> {
-    let manifest_bytes = serde_json::to_vec(manifest).context("failed to encode flat manifest")?;
-    let manifest_tmp = match write_temp_file_in(sidecar_dir, MANIFEST_FILE_NAME, &manifest_bytes) {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = fs::remove_file(&flat_tmp);
-            let _ = fs::remove_file(&tombstone_tmp);
-            return Err(error);
-        }
-    };
-
-    let flat_dest = sidecar_dir.join(flat_name);
-    let tombstone_dest = sidecar_dir.join(tombstone_name);
-
-    if let Err(error) = fs::rename(&flat_tmp, &flat_dest) {
-        let _ = fs::remove_file(&flat_tmp);
-        let _ = fs::remove_file(&tombstone_tmp);
-        let _ = fs::remove_file(&manifest_tmp);
-        return Err(error).context("failed to publish flat vector file");
-    }
-    if let Err(error) = fs::rename(&tombstone_tmp, &tombstone_dest) {
-        let _ = fs::remove_file(&tombstone_tmp);
-        let _ = fs::remove_file(&manifest_tmp);
-        return Err(error).context("failed to publish vector tombstones");
-    }
-    sync_dir(sidecar_dir);
-
-    if let Err(error) = fs::rename(&manifest_tmp, manifest_path) {
-        let _ = fs::remove_file(&manifest_tmp);
-        return Err(error).with_context(|| {
-            format!(
-                "failed to publish vector manifest: {}",
-                manifest_path.display()
-            )
-        });
-    }
-    sync_dir(sidecar_dir);
-    cleanup_superseded_sidecars(sidecar_dir, flat_name, tombstone_name);
-    Ok(())
 }
 
 fn cleanup_superseded_sidecars(sidecar_dir: &Path, active_flat: &str, active_tombstone: &str) {
@@ -1684,31 +1793,21 @@ fn validate_finite_vector(vector: &[f32], expected_dim: usize, label: &str) -> R
     Ok(())
 }
 
-/// Dual-backed vector store for embedding search.
+/// Flat SIMD vector store for exact embedding search.
 ///
-/// SQLite vec0 remains the durable source used for writes and sidecar
-/// recovery. The default search path scans the exact flat SIMD sidecar; set
-/// `VERA_VECTOR_SCAN=vec0` to select sqlite-vec at open time.
+/// Embeddings live in immutable, generation-named little-endian `f32` files
+/// paired with tombstone bitmaps and an atomic manifest. SQLite holds the
+/// compact `chunk_id_map` and generation metadata.
 pub struct VectorStore {
     conn: Connection,
     dim: usize,
-    scan_mode: VectorScanMode,
     flat: Mutex<FlatStorage>,
 }
-
-/// Maximum `k` sqlite-vec (vec0) accepts in a KNN query. Requesting more is a hard
-/// error from the extension, not a soft limit. The flat scanner is not bounded
-/// by this cap and honors the caller's requested depth up to the actual vector
-/// count (see `scan_snapshot`).
-///
-/// Public so callers can size their candidate pools against the real vec0 ceiling
-/// instead of scaling past it and relying on [`VectorStore::search`] to clamp.
-pub const MAX_KNN_K: usize = 4096;
 
 /// A single vector search result: chunk ID and distance score.
 #[derive(Debug, Clone)]
 pub struct VectorSearchResult {
-    /// The chunk ID (rowid in the vec table, mapped to chunk string ID).
+    /// The chunk ID (rowid in `chunk_id_map`, mapped to chunk string ID).
     pub chunk_id: String,
     /// Distance from the query vector (lower is closer).
     pub distance: f64,
@@ -1719,51 +1818,38 @@ impl VectorStore {
     ///
     /// The `dim` parameter specifies the vector dimensionality.
     pub fn open(db_path: &Path, dim: usize) -> Result<Self> {
-        Self::open_at_mode(db_path, dim, VectorScanMode::from_env())
-    }
-
-    /// Open an existing vector store read-only without running DDL or creating/rewriting sidecars.
-    ///
-    /// Search paths use this so concurrent readers never race writers over sidecar
-    /// publication or mutate the index directory. If a sidecar is missing or stale,
-    /// the reader loads an in-memory snapshot directly from SQLite instead.
-    pub fn open_existing_readonly(db_path: &Path, dim: usize) -> Result<Self> {
-        Self::open_readonly_at_mode(db_path, dim, VectorScanMode::from_env())
-    }
-
-    fn open_at_mode(db_path: &Path, dim: usize, scan_mode: VectorScanMode) -> Result<Self> {
-        register_sqlite_vec();
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open vector db: {}", db_path.display()))?;
-        let sidecar_dir = db_path.parent().filter(|path| !path.as_os_str().is_empty());
-        let sidecar_dir = sidecar_dir.unwrap_or_else(|| Path::new("."));
-        Self::from_connection(conn, dim, scan_mode, Some(sidecar_dir))
+        let sidecar_dir = db_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Self::from_connection(conn, dim, Some(sidecar_dir))
     }
 
-    fn open_readonly_at_mode(
-        db_path: &Path,
-        dim: usize,
-        scan_mode: VectorScanMode,
-    ) -> Result<Self> {
+    /// Open an existing vector store read-only without running DDL or mutating sidecars.
+    ///
+    /// Search paths use this so concurrent readers never race writers over sidecar
+    /// publication or mutate the index directory.
+    pub fn open_existing_readonly(db_path: &Path, dim: usize) -> Result<Self> {
         if !db_path.is_file() {
             anyhow::bail!(
                 "the vector database is missing or empty at: {}; run `vera update .` to restore vector search",
                 db_path.display()
             );
         }
-        register_sqlite_vec();
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("failed to open vector db: {}", db_path.display()))?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         let required: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('chunk_id_map', 'vec_chunks', 'vector_store_meta')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('chunk_id_map', 'vector_store_meta')",
                 [],
                 |row| row.get(0),
             )
             .context("failed to inspect vector db schema")?;
         anyhow::ensure!(
-            required >= 3,
+            required >= 2,
             "vector db at {} is missing required tables",
             db_path.display()
         );
@@ -1775,7 +1861,6 @@ impl VectorStore {
         Ok(Self {
             conn,
             dim,
-            scan_mode,
             flat: Mutex::new(flat),
         })
     }
@@ -1783,11 +1868,10 @@ impl VectorStore {
     /// Open a streaming bulk writer for a fresh staging build.
     ///
     /// Amortizes flat sidecar publication across all windows: each window writes
-    /// its SQLite batch and streams little-endian vector bytes sequentially into a
-    /// buffered flat file, then [`VectorBulkWriter::finish`] syncs and publishes
-    /// the immutable sidecar and manifest once.
+    /// its `chunk_id_map` batch and streams little-endian vector bytes sequentially
+    /// into a buffered flat file, then [`VectorBulkWriter::finish`] syncs and
+    /// publishes the immutable sidecar and manifest once.
     pub fn begin_bulk_build(db_path: &Path, dim: usize) -> Result<VectorBulkWriter> {
-        register_sqlite_vec();
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open staging vector db: {}", db_path.display()))?;
         let sidecar_dir = db_path
@@ -1798,7 +1882,6 @@ impl VectorStore {
         let store = Self {
             conn,
             dim,
-            scan_mode: VectorScanMode::Flat,
             flat: Mutex::new(FlatStorage::Memory(MemoryFlatStorage {
                 dim,
                 snapshot: FlatSnapshot::empty(dim, 0),
@@ -1820,23 +1903,19 @@ impl VectorStore {
     /// Number of vectors stored in the vector database at `db_path`.
     pub fn stored_chunk_count(db_path: &Path) -> Result<u64> {
         read_stored_chunk_map(db_path, |conn| {
-            conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |row| {
+            conn.query_row("SELECT COUNT(*) FROM chunk_id_map", [], |row| {
                 row.get::<_, i64>(0)
             })
             .map(|count| count as u64)
         })
     }
 
-    /// Every stored vector's rowid with its chunk id, or `None` for a vector
-    /// row that lost its id mapping.
+    /// Every stored vector's rowid with its chunk id.
     pub fn stored_vectors(db_path: &Path) -> Result<Vec<(i64, Option<String>)>> {
         read_stored_chunk_map(db_path, |conn| {
-            conn.prepare(
-                "SELECT v.rowid, m.chunk_id FROM vec_chunks v
-                 LEFT JOIN chunk_id_map m ON m.rowid = v.rowid",
-            )?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect()
+            conn.prepare("SELECT rowid, chunk_id FROM chunk_id_map")?
+                .query_map([], |row| Ok((row.get(0)?, Some(row.get(1)?))))?
+                .collect()
         })
     }
 
@@ -1861,21 +1940,15 @@ impl VectorStore {
                 .prepare(
                     "SELECT DISTINCT c.file_path FROM metadata.chunks c
                  WHERE NOT EXISTS (
-                     SELECT 1 FROM chunk_id_map m
-                     WHERE m.chunk_id = c.id AND EXISTS (
-                         SELECT 1 FROM vec_chunks v WHERE v.rowid = m.rowid
-                     )
+                     SELECT 1 FROM chunk_id_map m WHERE m.chunk_id = c.id
                  )",
                 )?
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let orphans = conn
                 .prepare(
-                    "SELECT v.rowid FROM vec_chunks v WHERE NOT EXISTS (
-                     SELECT 1 FROM chunk_id_map m
-                     WHERE m.rowid = v.rowid AND EXISTS (
-                         SELECT 1 FROM metadata.chunks c WHERE c.id = m.chunk_id
-                     )
+                    "SELECT m.rowid FROM chunk_id_map m WHERE NOT EXISTS (
+                     SELECT 1 FROM metadata.chunks c WHERE c.id = m.chunk_id
                  )",
                 )?
                 .query_map([], |row| row.get(0))?
@@ -1886,44 +1959,39 @@ impl VectorStore {
 
     /// Delete vectors and their id mappings by rowid in one transaction.
     pub fn delete_rowids(&self, rowids: &[i64]) -> Result<()> {
-        self.refresh_flat()?;
+        let mut flat = self
+            .flat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )
         .context("failed to begin vector delete transaction")?;
+        flat.refresh(&tx)?;
         delete_rows(&tx, rowids)?;
         let generation = bump_generation(&tx)?;
-        // The flat sidecar spans rowids up to the id map's sequence; a vector
-        // row above it was never mirrored there.
         let max_rowid = current_max_rowid(&tx)?;
         let database_id = current_database_id(&tx)?;
-        tx.commit().context("failed to commit vector delete")?;
         let mirrored: Vec<i64> = rowids
             .iter()
             .copied()
             .filter(|&r| r > 0 && r <= max_rowid)
             .collect();
-        self.update_flat(&[], &mirrored, generation, max_rowid, &database_id)
+        let staged = flat.stage_update(&[], &mirrored, generation, max_rowid, &database_id)?;
+        flat.commit_update(tx, &self.conn, staged, &[], &mirrored, generation)
     }
 
     /// Create an in-memory vector store (useful for testing).
     pub fn open_in_memory(dim: usize) -> Result<Self> {
-        register_sqlite_vec();
         let conn = Connection::open_in_memory().context("failed to open in-memory vector db")?;
-        Self::from_connection(conn, dim, VectorScanMode::from_env(), None)
+        Self::from_connection(conn, dim, None)
     }
 
-    fn from_connection(
-        conn: Connection,
-        dim: usize,
-        scan_mode: VectorScanMode,
-        sidecar_dir: Option<&Path>,
-    ) -> Result<Self> {
+    fn from_connection(conn: Connection, dim: usize, sidecar_dir: Option<&Path>) -> Result<Self> {
         let store = Self {
             conn,
             dim,
-            scan_mode,
             flat: Mutex::new(FlatStorage::Memory(MemoryFlatStorage {
                 dim,
                 snapshot: FlatSnapshot::empty(dim, 0),
@@ -1941,15 +2009,35 @@ impl VectorStore {
     }
 
     #[cfg(test)]
-    fn open_in_memory_with_mode(dim: usize, scan_mode: VectorScanMode) -> Result<Self> {
-        register_sqlite_vec();
-        let conn = Connection::open_in_memory().context("failed to open in-memory vector db")?;
-        Self::from_connection(conn, dim, scan_mode, None)
-    }
-
-    #[cfg(test)]
-    fn open_disk_with_mode(db_path: &Path, dim: usize, scan_mode: VectorScanMode) -> Result<Self> {
-        Self::open_at_mode(db_path, dim, scan_mode)
+    pub(crate) fn read_all_vectors(&self) -> Result<Vec<(String, Vec<f32>)>> {
+        let mut flat = self
+            .flat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
+        flat.refresh(&self.conn)?;
+        let snapshot = match &*flat {
+            FlatStorage::Disk(storage) => &storage.snapshot,
+            FlatStorage::Memory(storage) => &storage.snapshot,
+        };
+        let values = snapshot.data.as_slice();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rowid, chunk_id FROM chunk_id_map ORDER BY rowid")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rowid, chunk_id) = row?;
+            let idx = usize::try_from(rowid - 1).context("rowid out of range")?;
+            let start = idx * self.dim;
+            let vec = values
+                .get(start..start + self.dim)
+                .with_context(|| format!("missing vector data for rowid {rowid}"))?
+                .to_vec();
+            out.push((chunk_id, vec));
+        }
+        Ok(out)
     }
 
     #[cfg(test)]
@@ -1967,7 +2055,7 @@ impl VectorStore {
             .collect()
     }
 
-    /// Initialize the vector table schema.
+    /// Initialize the vector metadata schema.
     fn init_schema(&self) -> Result<()> {
         self.conn
             .execute_batch(
@@ -1984,12 +2072,6 @@ impl VectorStore {
                     rowid INTEGER PRIMARY KEY AUTOINCREMENT,
                     chunk_id TEXT NOT NULL UNIQUE
                 );
-                -- `chunk_id` is UNIQUE, which already builds
-                -- `sqlite_autoindex_chunk_id_map_1` over the same column. The
-                -- explicit index duplicated it exactly and only added a second
-                -- B-tree to maintain on every vector insert. Dropped here so
-                -- existing databases shed it on next open; the autoindex
-                -- serves both the equality lookup and the prefix range scan.
                 DROP INDEX IF EXISTS idx_chunk_id_map;",
             )
             .context("failed to create chunk_id_map table")?;
@@ -2006,36 +2088,25 @@ impl VectorStore {
             .context("failed to create vector store metadata")?;
         ensure_database_id(&self.conn)?;
 
-        // sqlite-vec virtual table for vector storage.
-        self.conn
-            .execute_batch(&format!(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks
-                 USING vec0(embedding float[{}])",
-                self.dim
-            ))
-            .context("failed to create vec_chunks virtual table")?;
-
         Ok(())
     }
 
-    /// Insert a single vector for a chunk.
+    /// Insert or update a single vector for a chunk.
     ///
-    /// Uses INSERT OR IGNORE + SELECT to get a stable rowid, avoiding the
-    /// AUTOINCREMENT orphan problem where INSERT OR REPLACE allocates a
-    /// new rowid and orphans old vectors in the vec_chunks virtual table.
-    /// For re-inserts (same chunk_id), deletes the old vector first since
-    /// the vec0 virtual table does not support INSERT OR REPLACE.
+    /// Uses INSERT OR IGNORE + SELECT to preserve a stable rowid for updates.
     pub fn insert(&self, chunk_id: &str, vector: &[f32]) -> Result<()> {
         validate_finite_vector(vector, self.dim, "vector")?;
 
-        self.refresh_flat()?;
-
+        let mut flat = self
+            .flat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )
         .context("failed to begin vector insert transaction")?;
-        // Use INSERT OR IGNORE to preserve existing rowid if already present.
+        flat.refresh(&tx)?;
         tx.execute(
             "INSERT OR IGNORE INTO chunk_id_map (chunk_id) VALUES (?1)",
             params![chunk_id],
@@ -2050,33 +2121,15 @@ impl VectorStore {
             )
             .context("failed to get rowid for chunk")?;
 
-        // Delete any existing vector for this rowid before inserting.
-        // vec0 virtual tables do not support INSERT OR REPLACE. Deleting an
-        // absent rowid is Ok with 0 rows, so only genuine failures (I/O,
-        // virtual-table malfunction) reach this error path; swallowing them
-        // would persist a mapping row the count and KNN cannot agree on.
-        tx.execute("DELETE FROM vec_chunks WHERE rowid = ?1", params![rowid])
-            .context("failed to delete stale vector")?;
-
-        tx.execute(
-            "INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, ?2)",
-            params![rowid, vector.as_bytes()],
-        )
-        .context("failed to insert vector")?;
-
         let generation = bump_generation(&tx)?;
         let max_rowid = current_max_rowid(&tx)?;
         let database_id = current_database_id(&tx)?;
-        tx.commit().context("failed to commit vector insert")?;
-        self.update_flat(&[(rowid, vector)], &[], generation, max_rowid, &database_id)?;
-        Ok(())
+        let inserts = [(rowid, vector)];
+        let staged = flat.stage_update(&inserts, &[], generation, max_rowid, &database_id)?;
+        flat.commit_update(tx, &self.conn, staged, &inserts, &[], generation)
     }
 
     /// Insert a batch of vectors.
-    ///
-    /// Uses INSERT OR IGNORE to preserve stable rowids, avoiding the
-    /// AUTOINCREMENT orphan problem. For re-inserts, deletes old vectors
-    /// first since the vec0 virtual table doesn't support upsert.
     pub fn insert_batch(&self, items: &[(&str, &[f32])]) -> Result<()> {
         self.replace_batch(&[], items)
     }
@@ -2095,12 +2148,16 @@ impl VectorStore {
         for (chunk_id, vector) in items {
             validate_finite_vector(vector, self.dim, &format!("vector for {chunk_id}"))?;
         }
-        self.refresh_flat()?;
+        let mut flat = self
+            .flat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )
         .context("failed to begin vector insert transaction")?;
+        flat.refresh(&tx)?;
         let mut tombstones = Vec::new();
         for prefix in prefixes {
             tombstones.extend(rowids_with_prefix(&tx, prefix)?);
@@ -2108,77 +2165,65 @@ impl VectorStore {
         delete_rows(&tx, &tombstones)?;
         let mut flat_inserts = Vec::with_capacity(items.len());
         {
-            let mut id_stmt = self
-                .conn
+            let mut id_stmt = tx
                 .prepare_cached("INSERT OR IGNORE INTO chunk_id_map (chunk_id) VALUES (?1)")
                 .context("failed to prepare id insert")?;
-
-            let mut rowid_stmt = self
-                .conn
+            let mut rowid_stmt = tx
                 .prepare_cached("SELECT rowid FROM chunk_id_map WHERE chunk_id = ?1")
                 .context("failed to prepare rowid query")?;
-
-            let mut del_vec_stmt = self
-                .conn
-                .prepare_cached("DELETE FROM vec_chunks WHERE rowid = ?1")
-                .context("failed to prepare vector delete")?;
-
-            let mut vec_stmt = self
-                .conn
-                .prepare_cached("INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, ?2)")
-                .context("failed to prepare vector insert")?;
 
             for (chunk_id, vector) in items {
                 id_stmt
                     .execute(params![chunk_id])
                     .context("failed to insert chunk id")?;
-
                 let rowid: i64 = rowid_stmt
                     .query_row(params![chunk_id], |row| row.get(0))
                     .context("failed to get rowid")?;
-
-                // Same as in insert(): deleting an absent rowid is Ok with 0
-                // rows, so only genuine failures reach the error path.
-                del_vec_stmt
-                    .execute(params![rowid])
-                    .context("failed to delete stale vector")?;
-
-                vec_stmt
-                    .execute(params![rowid, vector.as_bytes()])
-                    .context("failed to insert vector")?;
                 flat_inserts.push((rowid, *vector));
             }
         }
         let compacted = compact_rowids_if_needed(&tx)?;
         let generation = bump_generation(&tx)?;
-        let max_rowid = current_max_rowid(&tx)?;
         let database_id = current_database_id(&tx)?;
-        tx.commit().context("failed to commit vector batch")?;
-        if compacted {
-            self.flat
-                .lock()
-                .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?
-                .reload_compacted(&self.conn)?;
+        if let Some(live_old_rowids) = compacted {
+            let mut overrides = HashMap::with_capacity(flat_inserts.len());
+            for &(rowid, vector) in &flat_inserts {
+                overrides.insert(rowid, vector);
+            }
+            let staged =
+                flat.stage_compacted(&live_old_rowids, &overrides, generation, &database_id)?;
+            flat.commit_compacted(
+                tx,
+                &self.conn,
+                staged,
+                &live_old_rowids,
+                &overrides,
+                generation,
+            )
         } else {
-            self.update_flat(
+            let max_rowid = current_max_rowid(&tx)?;
+            let staged = flat.stage_update(
                 &flat_inserts,
                 &tombstones,
                 generation,
                 max_rowid,
                 &database_id,
             )?;
+            flat.commit_update(
+                tx,
+                &self.conn,
+                staged,
+                &flat_inserts,
+                &tombstones,
+                generation,
+            )
         }
-        Ok(())
     }
 
     /// Insert a batch of vectors whose chunk ids are all new to this store.
     ///
-    /// Full builds write into a freshly created staging store, where the
-    /// per-row `INSERT OR IGNORE` + rowid lookup + stale-vector delete that
-    /// [`VectorStore::insert_batch`] performs can never match anything. This
-    /// path halves the per-row statement count for that case. A pre-existing
-    /// chunk id violates the PRIMARY KEY and fails loudly, so callers cannot
-    /// silently corrupt an existing mapping.
+    /// A pre-existing chunk id violates the UNIQUE constraint and fails loudly,
+    /// so callers cannot silently corrupt an existing mapping.
     pub fn insert_batch_fresh(&self, items: &[(&str, &[f32])]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -2186,41 +2231,35 @@ impl VectorStore {
         for (chunk_id, vector) in items {
             validate_finite_vector(vector, self.dim, &format!("vector for {chunk_id}"))?;
         }
-        self.refresh_flat()?;
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin vector insert transaction")?;
+        let mut flat = self
+            .flat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .context("failed to begin vector insert transaction")?;
+        flat.refresh(&tx)?;
         let mut flat_inserts = Vec::with_capacity(items.len());
         {
-            let mut id_stmt = self
-                .conn
+            let mut id_stmt = tx
                 .prepare_cached("INSERT INTO chunk_id_map (chunk_id) VALUES (?1)")
                 .context("failed to prepare id insert")?;
-
-            let mut vec_stmt = self
-                .conn
-                .prepare_cached("INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, ?2)")
-                .context("failed to prepare vector insert")?;
 
             for (chunk_id, vector) in items {
                 id_stmt
                     .execute(params![chunk_id])
                     .context("failed to insert chunk id")?;
-                let rowid = self.conn.last_insert_rowid();
-
-                vec_stmt
-                    .execute(params![rowid, vector.as_bytes()])
-                    .context("failed to insert vector")?;
+                let rowid = tx.last_insert_rowid();
                 flat_inserts.push((rowid, *vector));
             }
         }
         let generation = bump_generation(&tx)?;
         let max_rowid = current_max_rowid(&tx)?;
         let database_id = current_database_id(&tx)?;
-        tx.commit().context("failed to commit vector batch")?;
-        self.update_flat(&flat_inserts, &[], generation, max_rowid, &database_id)?;
-        Ok(())
+        let staged = flat.stage_update(&flat_inserts, &[], generation, max_rowid, &database_id)?;
+        flat.commit_update(tx, &self.conn, staged, &flat_inserts, &[], generation)
     }
 
     /// Find the nearest neighbors to a query vector.
@@ -2234,77 +2273,14 @@ impl VectorStore {
         &self,
         query: &[f32],
         limit: usize,
-        mut after_scan: impl FnMut(),
+        after_scan: impl FnMut(),
     ) -> Result<Vec<VectorSearchResult>> {
         validate_finite_vector(query, self.dim, "query vector")?;
-
-        if self.scan_mode == VectorScanMode::Flat {
-            return self.search_flat_with_after_scan(
-                |flat| flat.search(&self.conn, query, limit),
-                after_scan,
-            );
-        }
-
-        // KNN and every batched ID lookup must see the same SQLite snapshot:
-        // compaction can reuse a scanned rowid for an entirely different chunk.
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("failed to begin vector search read")?;
-
-        // sqlite-vec reads this LIMIT as the KNN `k` and rejects anything above
-        // MAX_KNN_K with "k value in knn query too large". Callers scale the
-        // candidate pool from the query type and result limit, which can exceed
-        // it on natural-language queries, and the whole vector arm would then be
-        // dropped in favour of BM25-only results. Ask for as many as the backend
-        // allows instead.
-        //
-        // Truncation diagnostics are intentionally not emitted here: this storage
-        // layer has no filter context, so a generic `limit > cap` warn would fire
-        // on filtered true negatives (e.g. `--path src/does-not-exist` on a
-        // 4427-chunk index) while the hybrid layer correctly stays quiet via
-        // `has_filter_matches` (which now includes `scope`/`include_generated`).
-        // Filter-aware, actionable diagnostics live in `retrieval::hybrid`.
-        let limit = limit.min(MAX_KNN_K);
-
-        // `prepare`, not `prepare_cached`: `limit` is interpolated into the
-        // text, so every distinct limit is a distinct cache key. Caching these
-        // never hits and evicts the statements that do have stable text, since
-        // rusqlite's cache is a 16-entry LRU shared by the whole connection.
-        let mut stmt = self
-            .conn
-            .prepare(&format!(
-                "SELECT v.rowid, v.distance
-                 FROM vec_chunks v
-                 WHERE v.embedding MATCH ?1
-                 ORDER BY v.distance
-                 LIMIT {limit}"
-            ))
-            .context("failed to prepare vector search")?;
-
-        let hits: Vec<DistanceCandidate> = stmt
-            .query_map([query.as_bytes()], |row| {
-                Ok(DistanceCandidate {
-                    rowid: row.get(0)?,
-                    distance: row.get(1)?,
-                })
-            })
-            .context("failed to execute vector search")?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("failed to read vector result")?;
-
-        // Resolve the rowids in one query instead of one per hit. The KNN
-        // query above is deliberately left alone: joining `chunk_id_map` into
-        // it would risk losing the vec0 KNN optimization.
-        after_scan();
-        let results = self.resolve_hits(&hits)?;
-        tx.commit().context("failed to finish vector search read")?;
-        Ok(results)
+        self.search_flat_with_after_scan(|flat| flat.search(&self.conn, query, limit), after_scan)
     }
 
     /// Filtered flat search using the eligibility map (filter-during-scan).
-    /// Returns up to `limit` eligible results sorted by distance. Callers must
-    /// have already verified `is_flat` and that the filter set is map-evaluable.
+    /// Returns up to `limit` eligible results sorted by distance.
     /// An empty eligibility (no match) returns empty without scanning.
     pub fn search_filtered(
         &self,
@@ -2316,9 +2292,6 @@ impl VectorStore {
         validate_finite_vector(query, self.dim, "query vector")?;
         if query_elig.is_empty() {
             return Ok(Vec::new());
-        }
-        if self.scan_mode != VectorScanMode::Flat {
-            anyhow::bail!("filtered scan is only available on the flat backend");
         }
         self.search_flat_with_after_scan(
             |flat| flat.search_filtered(&self.conn, query, limit, map, query_elig),
@@ -2404,40 +2377,27 @@ impl VectorStore {
         Ok(mapped)
     }
 
-    /// Count vectors actually stored, and therefore searchable.
-    ///
-    /// `chunk_id_map` historically backed this number, but a mapping row can
-    /// exist without a backing vector in databases written before single
-    /// inserts became transactional. KNN resolves every hit through
-    /// `vec_chunks`, so that is what an honest count reports; orphan mappings
-    /// neither inflate it nor surface in searches, and they disappear when
-    /// their file is next re-indexed.
+    /// Count live vectors stored in this store.
     pub fn count(&self) -> Result<u64> {
         let count: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM vec_chunks", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM chunk_id_map", [], |row| row.get(0))
             .context("failed to count vectors")?;
         Ok(count as u64)
     }
 
-    /// Whether this store is using the flat (SIMD) scan path.
-    pub fn is_flat(&self) -> bool {
-        self.scan_mode == VectorScanMode::Flat
-    }
-
-    /// Whether this store is using the vec0 (sqlite-vec) path.
-    pub fn is_vec0(&self) -> bool {
-        self.scan_mode == VectorScanMode::Vec0
-    }
-
     /// Delete a vector by chunk ID atomically.
     pub fn delete(&self, chunk_id: &str) -> Result<bool> {
-        self.refresh_flat()?;
+        let mut flat = self
+            .flat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )
         .context("failed to begin vector delete transaction")?;
+        flat.refresh(&tx)?;
         let rowid: Option<i64> = tx
             .query_row(
                 "SELECT rowid FROM chunk_id_map WHERE chunk_id = ?1",
@@ -2448,15 +2408,13 @@ impl VectorStore {
             .context("failed to look up chunk for deletion")?;
 
         if let Some(rowid) = rowid {
-            tx.execute("DELETE FROM vec_chunks WHERE rowid = ?1", params![rowid])
-                .context("failed to delete vector")?;
             tx.execute("DELETE FROM chunk_id_map WHERE rowid = ?1", params![rowid])
                 .context("failed to delete chunk id mapping")?;
             let generation = bump_generation(&tx)?;
             let max_rowid = current_max_rowid(&tx)?;
             let database_id = current_database_id(&tx)?;
-            tx.commit().context("failed to commit vector delete")?;
-            self.update_flat(&[], &[rowid], generation, max_rowid, &database_id)?;
+            let staged = flat.stage_update(&[], &[rowid], generation, max_rowid, &database_id)?;
+            flat.commit_update(tx, &self.conn, staged, &[], &[rowid], generation)?;
             Ok(true)
         } else {
             Ok(false)
@@ -2475,27 +2433,19 @@ impl VectorStore {
     where
         F: FnOnce(),
     {
-        self.refresh_flat()?;
-
-        // A half-open range rather than `LIKE ?1 ESCAPE '\'`. The ESCAPE
-        // clause disqualifies SQLite's LIKE-prefix optimization, so the LIKE
-        // form scans `chunk_id_map` in full where a range seeks the index. It
-        // also removes the need to escape `%` and `_`, since a range has no
-        // wildcards to confuse.
-        // One transaction for the whole file instead of two commits per row,
-        // opened *before* the scan so a concurrent writer on the same database
-        // cannot insert a matching row between finding the rowids and deleting
-        // them — that row would survive while this reported success.
-        //
-        // IMMEDIATE rather than the default DEFERRED because this transaction
-        // reads and then writes: a deferred transaction starts as a reader and
-        // can fail the upgrade with SQLITE_BUSY_SNAPSHOT, which `busy_timeout`
-        // does not retry.
+        let mut flat = self
+            .flat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
+        // A half-open range seeks the `chunk_id` index directly and avoids
+        // wildcard escaping issues. IMMEDIATE acquires the write reservation
+        // before scanning so a concurrent writer cannot slip in a matching row.
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )
         .context("failed to begin prefix delete transaction")?;
+        flat.refresh(&tx)?;
 
         let rows = rowids_with_prefix(&tx, prefix)?;
         after_scan();
@@ -2508,84 +2458,38 @@ impl VectorStore {
         let generation = bump_generation(&tx)?;
         let max_rowid = current_max_rowid(&tx)?;
         let database_id = current_database_id(&tx)?;
-        tx.commit().context("failed to commit prefix delete")?;
-        self.update_flat(&[], &rows, generation, max_rowid, &database_id)?;
+        let staged = flat.stage_update(&[], &rows, generation, max_rowid, &database_id)?;
+        flat.commit_update(tx, &self.conn, staged, &[], &rows, generation)?;
 
         Ok(count)
     }
 
     /// Clear all vectors from the store and compact the sidecar back to zero bytes.
     pub fn clear(&self) -> Result<()> {
-        self.refresh_flat()?;
+        let mut flat = self
+            .flat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )
         .context("failed to begin vector clear transaction")?;
+        flat.refresh(&tx)?;
         tx.execute_batch(
-            "DELETE FROM vec_chunks;
-             DELETE FROM chunk_id_map;
+            "DELETE FROM chunk_id_map;
              DELETE FROM sqlite_sequence WHERE name = 'chunk_id_map';",
         )
         .context("failed to clear vector store")?;
-        let _generation = bump_generation(&tx)?;
-        tx.commit().context("failed to commit vector clear")?;
-        self.flat
-            .lock()
-            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?
-            .reload_compacted(&self.conn)?;
-        Ok(())
+        let generation = bump_generation(&tx)?;
+        let database_id = current_database_id(&tx)?;
+        let staged = flat.stage_empty(generation, &database_id)?;
+        flat.commit_empty(tx, &self.conn, staged, generation)
     }
 
     /// Get the configured vector dimensionality.
     pub fn dim(&self) -> usize {
         self.dim
-    }
-
-    fn update_flat(
-        &self,
-        inserts: &[(i64, &[f32])],
-        tombstone_rowids: &[i64],
-        generation: u64,
-        max_rowid: i64,
-        database_id: &str,
-    ) -> Result<()> {
-        let mut flat = self
-            .flat
-            .lock()
-            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
-        if let FlatStorage::Disk(storage) = &*flat {
-            let current_generation = current_generation(&self.conn)?;
-            let current_database_id = current_database_id(&self.conn)?;
-            let generation_changed = current_generation != generation;
-            let database_changed = storage.snapshot.manifest.database_id != current_database_id;
-            let snapshot_is_stale =
-                generation.checked_sub(1) != Some(storage.snapshot.manifest.generation);
-            if generation_changed || database_changed || snapshot_is_stale {
-                tracing::debug!(
-                    expected_generation = generation,
-                    "vector store changed while publishing flat sidecar; reloading"
-                );
-                flat.reload_disk(&self.conn)?;
-                return Ok(());
-            }
-        }
-        flat.apply_update(
-            &self.conn,
-            inserts,
-            tombstone_rowids,
-            generation,
-            max_rowid,
-            database_id,
-        )
-    }
-
-    fn refresh_flat(&self) -> Result<()> {
-        let mut flat = self
-            .flat
-            .lock()
-            .map_err(|_| anyhow::anyhow!("flat vector storage lock poisoned"))?;
-        flat.refresh(&self.conn)
     }
 }
 
@@ -2601,8 +2505,8 @@ pub struct VectorBulkWriter {
 }
 
 impl VectorBulkWriter {
-    /// Insert one window of new vectors into SQLite and stream them into the
-    /// staging flat file without publishing intermediate manifests or mmaps.
+    /// Insert one window of new vectors into `chunk_id_map` and stream them into
+    /// the staging flat file without publishing intermediate manifests or mmaps.
     pub fn insert_batch_fresh(&mut self, items: &[(&str, &[f32])]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -2619,17 +2523,11 @@ impl VectorBulkWriter {
             let mut id_stmt = tx
                 .prepare_cached("INSERT INTO chunk_id_map (chunk_id) VALUES (?1)")
                 .context("failed to prepare bulk id insert")?;
-            let mut vec_stmt = tx
-                .prepare_cached("INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, ?2)")
-                .context("failed to prepare bulk vector insert")?;
             for (chunk_id, vector) in items {
                 id_stmt
                     .execute(params![chunk_id])
                     .context("failed to insert chunk id")?;
                 let rowid = tx.last_insert_rowid();
-                vec_stmt
-                    .execute(params![rowid, vector.as_bytes()])
-                    .context("failed to insert vector")?;
                 rowids.push((rowid, *vector));
             }
         }
@@ -2676,7 +2574,6 @@ impl VectorBulkWriter {
         let generation = bump_generation(&tx)?;
         let max_rowid = current_max_rowid(&tx)?;
         let database_id = current_database_id(&tx)?;
-        tx.commit().context("failed to commit bulk vector finish")?;
 
         let mut writer = self
             .writer
@@ -2714,7 +2611,7 @@ impl VectorBulkWriter {
             generation,
             tombstone_count: count_tombstones(&self.tombstones, max_rowid),
             flat_bytes: expected_bytes,
-            flat_file: flat_name.clone(),
+            flat_file: flat_name,
             tombstone_file: tombstone_name.clone(),
         };
         let tombstone_tmp =
@@ -2725,16 +2622,13 @@ impl VectorBulkWriter {
                     return Err(error);
                 }
             };
+        let staged = stage_disk_data_files(&self.sidecar_dir, flat_tmp, tombstone_tmp, manifest)?;
+        if let Err(error) = tx.commit() {
+            staged.cleanup_on_abort();
+            return Err(error).context("failed to commit bulk vector finish");
+        }
         let manifest_path = self.sidecar_dir.join(MANIFEST_FILE_NAME);
-        publish_sidecar_files(
-            &self.sidecar_dir,
-            &manifest_path,
-            flat_tmp,
-            &flat_name,
-            tombstone_tmp,
-            &tombstone_name,
-            &manifest,
-        )
+        publish_manifest(&self.sidecar_dir, &manifest_path, &staged.manifest)
     }
 }
 
@@ -2810,40 +2704,20 @@ fn next_char(c: char) -> Option<char> {
     None
 }
 
-/// Register the sqlite-vec extension globally (idempotent).
-fn register_sqlite_vec() {
-    use std::sync::Once;
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        type ExtensionEntry = unsafe extern "C" fn(
-            *mut rusqlite::ffi::sqlite3,
-            *mut *mut std::ffi::c_char,
-            *const rusqlite::ffi::sqlite3_api_routines,
-        ) -> std::ffi::c_int;
-        // SAFETY: the linked C sqlite3_vec_init has SQLite's three-argument
-        // extension ABI, though sqlite-vec declares it without arguments.
-        // Its code lives for the process lifetime, and Once registers it once.
-        unsafe {
-            let func =
-                std::mem::transmute::<*const (), ExtensionEntry>(sqlite3_vec_init as *const ());
-            sqlite3_auto_extension(Some(func));
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn inflate_dead_slots(store: &VectorStore) {
-        store
-            .conn
-            .execute(
-                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'chunk_id_map'",
-                [COMPACTION_DEAD_SLOT_FLOOR + 10],
-            )
-            .unwrap();
-        store.flat.lock().unwrap().reload_disk(&store.conn).unwrap();
+        let count = (COMPACTION_DEAD_SLOT_FLOOR + 10) as usize;
+        let ids: Vec<String> = (0..count).map(|i| format!("__dead__:{i}")).collect();
+        let vec_data = vec![0.0f32; store.dim];
+        let items: Vec<(&str, &[f32])> = ids
+            .iter()
+            .map(|id| (id.as_str(), vec_data.as_slice()))
+            .collect();
+        store.insert_batch(&items).unwrap();
+        store.delete_by_file_prefix("__dead__:").unwrap();
     }
 
     fn active_flat_path(dir: &Path) -> PathBuf {
@@ -2856,7 +2730,7 @@ mod tests {
     fn replacement_compacts_dead_slots_and_preserves_results() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let store = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open(&path, 4).unwrap();
         store
             .insert_batch(&[("keep:0", &[1.0; 4]), ("change:0", &[0.5; 4])])
             .unwrap();
@@ -2883,7 +2757,7 @@ mod tests {
             vec!["change:0", "keep:0"]
         );
         drop(store);
-        let reopened = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let reopened = VectorStore::open(&path, 4).unwrap();
         assert_eq!(reopened.count().unwrap(), 2);
         assert_eq!(
             reopened.search(&[0.25; 4], 10).unwrap()[0].chunk_id,
@@ -2894,27 +2768,36 @@ mod tests {
     }
 
     #[test]
-    fn compaction_rolls_back_or_recovers_before_sidecar_publication() {
+    fn compaction_rolls_back_or_recovers_before_manifest_publication() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let store = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open(&path, 4).unwrap();
         store.insert("one:0", &[1.0; 4]).unwrap();
         inflate_dead_slots(&store);
         let old_max = current_max_rowid(&store.conn).unwrap();
         {
             let tx = store.conn.unchecked_transaction().unwrap();
-            assert!(compact_rowids_if_needed(&tx).unwrap());
+            assert!(compact_rowids_if_needed(&tx).unwrap().is_some());
             assert_eq!(current_max_rowid(&tx).unwrap(), 1);
             // Dropping an uncommitted compaction leaves the old IDs intact.
         }
         assert_eq!(current_max_rowid(&store.conn).unwrap(), old_max);
-        let tx = store.conn.unchecked_transaction().unwrap();
-        assert!(compact_rowids_if_needed(&tx).unwrap());
-        bump_generation(&tx).unwrap();
-        tx.commit().unwrap();
-        // Simulate interruption after SQLite commit but before sidecar publish.
+
+        // Simulate a crash after staged generation files + SQLite commit,
+        // before `vectors.manifest` is renamed into place.
+        {
+            let flat = store.flat.lock().unwrap();
+            let tx = store.conn.unchecked_transaction().unwrap();
+            let live_old = compact_rowids_if_needed(&tx).unwrap().unwrap();
+            let generation = bump_generation(&tx).unwrap();
+            let database_id = current_database_id(&tx).unwrap();
+            let _staged = flat
+                .stage_compacted(&live_old, &HashMap::new(), generation, &database_id)
+                .unwrap();
+            tx.commit().unwrap();
+        }
         drop(store);
-        let reopened = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let reopened = VectorStore::open(&path, 4).unwrap();
         assert_eq!(
             fs::metadata(active_flat_path(dir.path())).unwrap().len(),
             16
@@ -2924,7 +2807,7 @@ mod tests {
 
     #[test]
     fn replacement_rolls_back_deletes_when_insert_fails() {
-        let store = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open_in_memory(4).unwrap();
         store.insert("old:0", &[1.0; 4]).unwrap();
         assert!(
             store
@@ -2939,14 +2822,10 @@ mod tests {
     fn searches_do_not_resolve_scanned_rowids_from_another_generation() {
         use crate::storage::eligibility::{EligibilityMap, PathEligibility, QueryEligibility};
 
-        for (mode, filtered) in [
-            (VectorScanMode::Flat, false),
-            (VectorScanMode::Flat, true),
-            (VectorScanMode::Vec0, false),
-        ] {
+        for filtered in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("vectors.db");
-            let writer = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+            let writer = VectorStore::open(&path, 4).unwrap();
             writer
                 .insert_batch(&[
                     ("gone:0", &[5.0; 4]),
@@ -2954,20 +2833,14 @@ mod tests {
                     ("far:0", &[3.0; 4]),
                 ])
                 .unwrap();
-            let reader = VectorStore::open_disk_with_mode(&path, 4, mode).unwrap();
+            let reader = VectorStore::open(&path, 4).unwrap();
             let mut scans = 0;
             let mut compact_after_scan = || {
                 scans += 1;
                 if scans == 1 {
                     // At scan time near:0 is row 2. After this commit row 2
                     // belongs to far:0, so an unchecked lookup mislabels it.
-                    writer
-                        .conn
-                        .execute(
-                            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'chunk_id_map'",
-                            [COMPACTION_DEAD_SLOT_FLOOR + 10],
-                        )
-                        .unwrap();
+                    inflate_dead_slots(&writer);
                     writer
                         .replace_batch(&["gone:".into()], &[("new:0", &[7.0; 4])])
                         .unwrap();
@@ -3014,9 +2887,9 @@ mod tests {
                 let hits = reader
                     .search_with_after_scan(&[0.0; 4], 1, &mut compact_after_scan)
                     .unwrap();
-                assert_eq!(hits[0].chunk_id, "near:0", "{mode:?}, filtered={filtered}");
+                assert_eq!(hits[0].chunk_id, "near:0", "filtered={filtered}");
                 assert!((hits[0].distance - 0.2).abs() < 1e-6);
-                assert_eq!(scans, if mode == VectorScanMode::Flat { 2 } else { 1 });
+                assert_eq!(scans, 2);
             }
         }
     }
@@ -3025,9 +2898,9 @@ mod tests {
     fn flat_search_stops_after_three_generation_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let writer = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let writer = VectorStore::open(&path, 4).unwrap();
         writer.insert("near:0", &[0.1; 4]).unwrap();
-        let reader = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let reader = VectorStore::open(&path, 4).unwrap();
         let mut scans = 0;
         let error = reader
             .search_with_after_scan(&[0.0; 4], 1, || {
@@ -3041,7 +2914,7 @@ mod tests {
 
     #[test]
     fn compaction_preserves_tie_order_and_can_empty_memory_store() {
-        let store = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open_in_memory(4).unwrap();
         store
             .insert_batch(&[
                 ("first:0", &[1.0; 4]),
@@ -3224,18 +3097,16 @@ mod tests {
     }
 
     #[test]
-    fn search_clamps_limit_above_sqlite_vec_knn_cap() {
+    fn search_handles_limit_above_store_size() {
         let store = VectorStore::open_in_memory(4).unwrap();
         for i in 0..10 {
             let v = vec![i as f32, 0.0, 0.0, 0.0];
             store.insert(&format!("c{i}"), &v).unwrap();
         }
 
-        // Without clamping, sqlite-vec fails the query outright with
-        // "k value in knn query too large".
         let results = store
-            .search(&[5.0, 0.0, 0.0, 0.0], MAX_KNN_K + 1)
-            .expect("oversized k must be clamped, not rejected");
+            .search(&[5.0, 0.0, 0.0, 0.0], 4097)
+            .expect("oversized k must return all available vectors");
         assert_eq!(results.len(), 10);
     }
 
@@ -3391,31 +3262,6 @@ mod tests {
         let results = store.search(&[0.0, 0.0, 1.0, 0.0], 1).unwrap();
         assert_eq!(results[0].chunk_id, "c1");
         assert!(results[0].distance < 0.001);
-    }
-
-    #[test]
-    fn orphan_mapping_row_does_not_inflate_count() {
-        let store = VectorStore::open_in_memory(4).unwrap();
-        store.insert("real", &[1.0, 0.0, 0.0, 0.0]).unwrap();
-
-        // Simulate a database written before single inserts became
-        // transactional: a mapping row whose vector write never landed.
-        store
-            .conn
-            .execute(
-                "INSERT INTO chunk_id_map (chunk_id) VALUES (?1)",
-                params!["ghost"],
-            )
-            .unwrap();
-
-        assert_eq!(
-            store.count().unwrap(),
-            1,
-            "count must report stored vectors, not mapping rows"
-        );
-        let results = store.search(&[1.0, 0.0, 0.0, 0.0], 5).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].chunk_id, "real");
     }
 
     #[test]
@@ -3627,26 +3473,6 @@ mod tests {
         );
     }
 
-    fn assert_search_results_match(
-        left: &[VectorSearchResult],
-        right: &[VectorSearchResult],
-        tolerance: f64,
-    ) {
-        assert_eq!(left.len(), right.len());
-        for (left, right) in left.iter().zip(right) {
-            assert_eq!(left.chunk_id, right.chunk_id);
-            assert!(
-                (left.distance - right.distance).abs() <= tolerance,
-                "distance mismatch: left={}, right={}",
-                left.distance,
-                right.distance
-            );
-        }
-        for pair in left.windows(2) {
-            assert!(pair[0].distance <= pair[1].distance);
-        }
-    }
-
     fn parity_fixture() -> Vec<(&'static str, &'static [f32])> {
         vec![
             ("a", &[1.0, 0.0, 0.0, 0.0]),
@@ -3657,24 +3483,48 @@ mod tests {
         ]
     }
 
+    fn expected_l2_order(items: &[(&str, &[f32])], query: &[f32]) -> Vec<(String, f64)> {
+        let mut scored: Vec<(String, f64)> = items
+            .iter()
+            .map(|(id, vec)| {
+                let dist_sq: f64 = vec
+                    .iter()
+                    .zip(query.iter())
+                    .map(|(a, b)| {
+                        let d = f64::from(*a) - f64::from(*b);
+                        d * d
+                    })
+                    .sum();
+                ((*id).to_string(), dist_sq.sqrt())
+            })
+            .collect();
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        scored
+    }
+
     #[test]
-    fn flat_scan_matches_vec0_ids_and_distances() {
+    fn flat_scan_matches_exact_l2_ids_and_distances() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let flat = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
-        flat.insert_batch(&parity_fixture()).unwrap();
-        let vec0 = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Vec0).unwrap();
+        let flat = VectorStore::open(&path, 4).unwrap();
+        let fixture = parity_fixture();
+        flat.insert_batch(&fixture).unwrap();
 
-        let flat_results = flat.search(&[0.9, 0.2, 0.1, 0.0], 5).unwrap();
-        let vec0_results = vec0.search(&[0.9, 0.2, 0.1, 0.0], 5).unwrap();
-        assert_search_results_match(&flat_results, &vec0_results, 1e-5);
+        let query = [0.9, 0.2, 0.1, 0.0];
+        let flat_results = flat.search(&query, 5).unwrap();
+        let expected = expected_l2_order(&fixture, &query);
+        assert_eq!(flat_results.len(), expected.len());
+        for (actual, (exp_id, exp_dist)) in flat_results.iter().zip(expected.iter()) {
+            assert_eq!(&actual.chunk_id, exp_id);
+            assert!((actual.distance - exp_dist).abs() <= 1e-5);
+        }
     }
 
     #[test]
     fn flat_incremental_update_publishes_immutable_generation_preserving_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let store = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open(&path, 4).unwrap();
         store.insert_batch(&parity_fixture()).unwrap();
 
         // Keep an active read-only mapping on generation 1 while the writer publishes generation 2.
@@ -3749,7 +3599,7 @@ mod tests {
     fn clear_compacts_disk_sidecar_and_resets_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let store = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open(&path, 4).unwrap();
         store.insert_batch(&parity_fixture()).unwrap();
         assert!(fs::metadata(active_flat_path(dir.path())).unwrap().len() > 0);
         store.clear().unwrap();
@@ -3762,7 +3612,7 @@ mod tests {
     fn open_existing_readonly_never_mutates_missing_sidecars() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let store = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open(&path, 4).unwrap();
         store.insert_batch(&parity_fixture()).unwrap();
         drop(store);
 
@@ -3796,10 +3646,10 @@ mod tests {
     }
 
     #[test]
-    fn flat_incremental_mixed_updates_match_vec0() {
+    fn flat_incremental_mixed_updates_match_exact_l2() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let flat = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let flat = VectorStore::open(&path, 4).unwrap();
         flat.insert_batch(&parity_fixture()).unwrap();
         assert!(flat.delete("b").unwrap());
         assert_eq!(flat.delete_by_file_prefix("d").unwrap(), 1);
@@ -3809,17 +3659,26 @@ mod tests {
         flat.insert_batch(&[("c", &updated[..]), ("new", &appended[..])])
             .unwrap();
 
-        let vec0 = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Vec0).unwrap();
+        let expected_live: Vec<(&str, &[f32])> = vec![
+            ("a", &[1.0, 0.0, 0.0, 0.0]),
+            ("c", &updated[..]),
+            ("e", &[0.5, 0.2, 0.1, 0.0]),
+            ("new", &appended[..]),
+        ];
         for query in [[0.9, 0.2, 0.1, 0.0], [0.0, 0.0, 1.0, 0.0]] {
             let flat_results = flat.search(&query, 5).unwrap();
-            let vec0_results = vec0.search(&query, 5).unwrap();
-            assert_search_results_match(&flat_results, &vec0_results, 1e-5);
+            let expected = expected_l2_order(&expected_live, &query);
+            assert_eq!(flat_results.len(), expected.len());
+            for (actual, (exp_id, exp_dist)) in flat_results.iter().zip(expected.iter()) {
+                assert_eq!(&actual.chunk_id, exp_id);
+                assert!((actual.distance - exp_dist).abs() <= 1e-5);
+            }
         }
     }
 
     #[test]
     fn flat_scan_excludes_tombstoned_rows() {
-        let store = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open_in_memory(4).unwrap();
         store
             .insert_batch(&[
                 ("near", &[1.0, 0.0, 0.0, 0.0][..]),
@@ -3835,7 +3694,7 @@ mod tests {
 
     #[test]
     fn flat_delete_then_reinsert_same_chunk_id_uses_new_row() {
-        let store = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open_in_memory(4).unwrap();
         store.insert("chunk", &[1.0, 0.0, 0.0, 0.0]).unwrap();
         let old_rowid = store.rowids_for_chunk_ids(&["chunk"])[0];
         assert!(store.delete("chunk").unwrap());
@@ -3850,7 +3709,7 @@ mod tests {
 
     #[test]
     fn flat_prefix_delete_then_reinsert_batch_restores_rows() {
-        let store = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open_in_memory(4).unwrap();
         store
             .insert_batch(&[
                 ("src/a.rs:0", &[1.0, 0.0, 0.0, 0.0][..]),
@@ -3880,15 +3739,15 @@ mod tests {
     }
 
     #[test]
-    fn flat_manifest_mismatch_rebuilds_from_vec0() {
+    fn flat_manifest_mismatch_recovers_from_generation_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vectors.db");
-        let store = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open(&path, 4).unwrap();
         store.insert_batch(&parity_fixture()).unwrap();
         drop(store);
 
         fs::write(dir.path().join(MANIFEST_FILE_NAME), b"not-json").unwrap();
-        let reopened = VectorStore::open_disk_with_mode(&path, 4, VectorScanMode::Flat).unwrap();
+        let reopened = VectorStore::open(&path, 4).unwrap();
         let results = reopened.search(&[0.9, 0.2, 0.1, 0.0], 5).unwrap();
         assert_eq!(results[0].chunk_id, "a");
         assert!(
@@ -3900,38 +3759,9 @@ mod tests {
     }
 
     #[test]
-    fn flat_and_vec0_in_memory_results_match() {
-        let flat = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Flat).unwrap();
-        let vec0 = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Vec0).unwrap();
-        let fixture = parity_fixture();
-        flat.insert_batch(&fixture).unwrap();
-        vec0.insert_batch(&fixture).unwrap();
-
-        let flat_results = flat.search(&[0.9, 0.2, 0.1, 0.0], 5).unwrap();
-        let vec0_results = vec0.search(&[0.9, 0.2, 0.1, 0.0], 5).unwrap();
-        assert_search_results_match(&flat_results, &vec0_results, 1e-5);
-    }
-
-    #[test]
-    fn flat_scan_clamps_limit_above_knn_cap() {
-        let store = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Flat).unwrap();
-        for index in 0..10 {
-            store
-                .insert(&format!("chunk-{index}"), &[index as f32, 0.0, 0.0, 0.0])
-                .unwrap();
-        }
-
-        let results = store.search(&[5.0, 0.0, 0.0, 0.0], MAX_KNN_K + 1).unwrap();
-        assert_eq!(results.len(), 10);
-    }
-
-    #[test]
     fn flat_scan_returns_full_depth_above_legacy_knn_cap() {
-        // VAL-FILTER-009: flat scanner must honor depth bounded by the actual
-        // vector count (values.len() / dim), not the legacy 4096 clamp.
-        // This test would have failed when `MAX_KNN_K` was used as a hard flat cap.
         let dim = 4;
-        let store = VectorStore::open_in_memory_with_mode(dim, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open_in_memory(dim).unwrap();
         let count = 5000;
         for index in 0..count {
             store
@@ -3942,34 +3772,23 @@ mod tests {
 
         let query = vec![2500.0, 0.0, 0.0, 0.0];
 
-        // Requesting the full depth must return the full depth on flat.
         let all = store.search(&query, count).unwrap();
-        assert_eq!(
-            all.len(),
-            count,
-            "flat scan must return full depth above legacy 4096 cap"
-        );
-        assert!(all.len() > MAX_KNN_K);
-        // Distances must be sorted.
+        assert_eq!(all.len(), count);
+        assert!(all.len() > 4096);
         assert!(
             all.windows(2)
                 .all(|pair| pair[0].distance <= pair[1].distance)
         );
 
-        // Small limit still works.
         let ten = store.search(&query, 10).unwrap();
         assert_eq!(ten.len(), 10);
-
-        // The cap constant itself must remain vec0-specific in the doc comment.
-        // Guard against reintroducing the hard clamp by checking the doc still says vec0-only.
-        assert_eq!(MAX_KNN_K, 4096);
     }
 
     #[test]
     fn chunk_ids_for_rowids_batches_above_sql_variable_limit() {
         // VAL-FILTER-010: chunk_ids_for_rowids must handle >999 rowids without
         // "too many SQL variables". The fix batches at 900.
-        let store = VectorStore::open_in_memory_with_mode(4, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open_in_memory(4).unwrap();
         let count = 2500;
         for index in 0..count {
             store
@@ -3992,12 +3811,8 @@ mod tests {
 
     #[test]
     fn flat_scan_reaches_low_ranking_chunk_when_fetching_whole_index() {
-        // VAL-FILTER-002 analog in unit form: a filtered query whose only
-        // matching chunk ranks last must still be reachable when the flat path
-        // fetches the whole index. Simulate by inserting 4100+ vectors where
-        // the query is close to the first 4099 and far from the last.
         let dim = 4;
-        let store = VectorStore::open_in_memory_with_mode(dim, VectorScanMode::Flat).unwrap();
+        let store = VectorStore::open_in_memory(dim).unwrap();
         // 4096 audio-like vectors near [1,0,0,0]
         for index in 0..4096 {
             store
