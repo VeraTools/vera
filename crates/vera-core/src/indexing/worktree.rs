@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -20,18 +19,10 @@ pub struct LinkedWorktree {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(cwd).args(args);
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-    ] {
-        command.env_remove(name);
-    }
-    let output = command.output().ok()?;
+    let output = crate::git_scope::git_command(cwd)
+        .args(args)
+        .output()
+        .ok()?;
     output.status.success().then_some(())?;
     String::from_utf8(output.stdout).ok()
 }
@@ -300,6 +291,7 @@ mod tests {
     use crate::embedding::test_helpers::MockProvider;
     use crate::indexing::{index_repository, missing_index_message};
     use crate::storage::{bm25::Bm25Index, metadata::MetadataStore};
+    use std::process::Command;
 
     struct Repositories {
         _scratch: tempfile::TempDir,

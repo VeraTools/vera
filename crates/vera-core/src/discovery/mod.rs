@@ -14,18 +14,19 @@
 //! - `.ignore` files
 //! - Custom override patterns
 
+mod explain;
+
+pub use explain::explain_path;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
-use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use cap_std::ambient_authority;
-use cap_std::fs::Dir;
-use ignore::Match;
-use ignore::gitignore::{Gitignore, GitignoreBuilder, Glob as GitignoreGlob};
+use cap_std::fs::{Dir, File as CapFile, OpenOptions as CapOpenOptions};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 use rayon::prelude::*;
@@ -162,21 +163,21 @@ pub struct PathExplanation {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct IgnoreStrategy {
-    use_gitignore: bool,
-    use_veraignore: bool,
+pub(super) struct IgnoreStrategy {
+    pub(super) use_gitignore: bool,
+    pub(super) use_veraignore: bool,
 }
 
 #[derive(Debug, Clone)]
-struct IgnoreMatchExplanation {
-    reason: PathReason,
-    source: Option<String>,
-    pattern: Option<String>,
-    details: Option<String>,
+pub(super) struct IgnoreMatchExplanation {
+    pub(super) reason: PathReason,
+    pub(super) source: Option<String>,
+    pub(super) pattern: Option<String>,
+    pub(super) details: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-enum IgnoreDecision {
+pub(super) enum IgnoreDecision {
     None,
     Whitelist(IgnoreMatchExplanation),
     Ignore(IgnoreMatchExplanation),
@@ -227,6 +228,46 @@ pub fn read_source_lossy(path: &Path) -> std::io::Result<String> {
     read_source_lossy_at(&dir, Path::new(file_name))
 }
 
+/// Open a regular file through an already-open directory capability.
+///
+/// On Unix, passes `O_NONBLOCK` so a FIFO cannot hang the thread waiting for a
+/// writer, and optionally passes `O_NOFOLLOW` so discovery refuses symlinks
+/// atomically. Verifies `metadata().is_file()` through the open handle.
+fn open_regular_file_at(
+    root_dir: &Dir,
+    relative_path: &Path,
+    nofollow: bool,
+) -> std::io::Result<CapFile> {
+    let mut opts = CapOpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        let flags = libc::O_NONBLOCK | if nofollow { libc::O_NOFOLLOW } else { 0 };
+        opts.custom_flags(flags);
+    }
+    #[cfg(windows)]
+    if nofollow {
+        use cap_std::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens a symlink/reparse point itself so
+        // `file.metadata()` exposes it instead of following it.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = nofollow;
+
+    let file = root_dir.open_with(relative_path, &opts)?;
+    let meta = file.metadata()?;
+    if (nofollow && meta.file_type().is_symlink()) || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Read a source file through an already-open directory capability.
 ///
 /// `relative_path` is resolved relative to `root_dir`. The capability follows
@@ -235,7 +276,9 @@ pub fn read_source_lossy(path: &Path) -> std::io::Result<String> {
 /// returns. The whole file is read; callers that need the true file content
 /// (hashing, parsing) use this variant.
 pub fn read_source_lossy_at(root_dir: &Dir, relative_path: &Path) -> std::io::Result<String> {
-    let bytes = root_dir.read(relative_path)?;
+    let mut file = open_regular_file_at(root_dir, relative_path, false)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     Ok(lossy_utf8(bytes))
 }
 
@@ -253,7 +296,7 @@ pub fn read_source_lossy_capped(
     relative_path: &Path,
     limit: u64,
 ) -> std::io::Result<String> {
-    let mut file = root_dir.open(relative_path)?;
+    let mut file = open_regular_file_at(root_dir, relative_path, false)?;
     let mut bytes = Vec::new();
     (&mut file)
         .take(limit.saturating_add(1))
@@ -288,6 +331,58 @@ pub(crate) fn open_root_dir(root: &Path) -> Result<Arc<Dir>> {
         .with_context(|| format!("failed to open source root: {}", root.display()))
 }
 
+/// Strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes for path prefix matching.
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Strip `canonical_root` (or optional un-canonicalized `raw_root`, plus
+/// Windows verbatim-stripped equivalents) from an absolute `path`.
+pub(super) fn strip_root_prefix(
+    canonical_root: &Path,
+    raw_root: Option<&Path>,
+    path: &Path,
+) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(canonical_root) {
+        return Some(rel.to_path_buf());
+    }
+    if let Some(raw) = raw_root
+        && let Ok(rel) = path.strip_prefix(raw)
+    {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let stripped_path = strip_verbatim_prefix(path);
+        let stripped_canonical = strip_verbatim_prefix(canonical_root);
+        if let Ok(rel) = stripped_path.strip_prefix(&stripped_canonical) {
+            return Some(rel.to_path_buf());
+        }
+        if let Some(raw) = raw_root {
+            let stripped_raw = strip_verbatim_prefix(raw);
+            if let Ok(rel) = stripped_path.strip_prefix(&stripped_raw) {
+                return Some(rel.to_path_buf());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = strip_verbatim_prefix;
+    None
+}
+
 /// The directory exclusions discovery applies, reusable without walking a tree.
 ///
 /// Built from the same `build_overrides` patterns `discover_files` installs on
@@ -295,18 +390,31 @@ pub(crate) fn open_root_dir(root: &Path) -> Result<Arc<Dir>> {
 /// watcher deciding whether an event is worth an update cycle) cannot drift from
 /// what indexing actually skips.
 pub struct ExclusionMatcher {
-    root: PathBuf,
+    canonical_root: PathBuf,
+    raw_root: Option<PathBuf>,
     overrides: Override,
 }
 
 impl ExclusionMatcher {
     /// Build a matcher rooted at `root` for the given indexing configuration.
     pub fn new(root: &Path, config: &IndexingConfig) -> Result<Self> {
-        let root = root
+        let abs_raw = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(root)
+        };
+        let canonical_root = root
             .canonicalize()
             .with_context(|| format!("failed to resolve path: {}", root.display()))?;
-        let overrides = build_overrides(&root, config)?;
-        Ok(Self { root, overrides })
+        let raw_root = (abs_raw != canonical_root).then_some(abs_raw);
+        let overrides = build_overrides(&canonical_root, config)?;
+        Ok(Self {
+            canonical_root,
+            raw_root,
+            overrides,
+        })
     }
 
     /// True if `path` lies in, or is, a directory discovery excludes.
@@ -314,22 +422,16 @@ impl ExclusionMatcher {
     /// Paths outside the root are reported as not excluded: the caller cannot
     /// classify them against these patterns, and treating them as excluded would
     /// silently drop work.
-    ///
-    /// The default patterns are directory-only (`!target/`), so `path` is probed
-    /// rather than assumed to be a directory: `discover_files` indexes a regular
-    /// file named `build` or `target`, and classifying it as excluded here would
-    /// make the watcher ignore edits to a file that is in the index. A path that
-    /// no longer exists is treated as a file for the same reason, so deleting
-    /// such a file still triggers an update; its parents are matched as
-    /// directories either way, which keeps deletions under `target/` excluded.
     pub fn is_excluded(&self, path: &Path) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.root) else {
+        let Some(relative) =
+            strip_root_prefix(&self.canonical_root, self.raw_root.as_deref(), path)
+        else {
             return false;
         };
-        if path.is_dir() && !self.overrides.matched(relative, true).is_none() {
+        if path.is_dir() && !self.overrides.matched(&relative, true).is_none() {
             return true;
         }
-        override_matches_path_or_any_parents(&self.overrides, relative)
+        override_matches_path_or_any_parents(&self.overrides, &relative)
     }
 }
 
@@ -382,9 +484,36 @@ pub(crate) fn discover_files_with_stamps(
     let overrides = build_overrides(&root, config)?;
     walker.overrides(overrides);
 
+    // Buffer discovered paths per worker thread and flush once on thread drop
+    // instead of locking a shared Mutex for every file.
+    struct WorkerCollector<'a> {
+        shared: &'a Mutex<(Vec<PathBuf>, usize)>,
+        files: Vec<PathBuf>,
+        errors: usize,
+    }
+
+    impl Drop for WorkerCollector<'_> {
+        fn drop(&mut self) {
+            if self.files.is_empty() && self.errors == 0 {
+                return;
+            }
+            let mut guard = self
+                .shared
+                .lock()
+                .expect("discovery collector mutex poisoned");
+            guard.0.append(&mut self.files);
+            guard.1 += self.errors;
+        }
+    }
+
     let collected = Mutex::new((Vec::new(), 0usize));
     walker.build_parallel().run(|| {
-        Box::new(|entry| {
+        let mut local = WorkerCollector {
+            shared: &collected,
+            files: Vec::new(),
+            errors: 0,
+        };
+        Box::new(move |entry| {
             if cancellation.is_cancelled() {
                 return WalkState::Quit;
             }
@@ -395,19 +524,12 @@ pub(crate) fn discover_files_with_stamps(
                     // walker does not follow links, and resolving one here would pull
                     // content from outside the repository under an in-repository path.
                     if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        collected
-                            .lock()
-                            .expect("discovery collector mutex poisoned")
-                            .0
-                            .push(entry.into_path());
+                        local.files.push(entry.into_path());
                     }
                 }
                 Err(err) => {
                     warn!("file discovery error: {err}");
-                    collected
-                        .lock()
-                        .expect("discovery collector mutex poisoned")
-                        .1 += 1;
+                    local.errors += 1;
                 }
             }
             WalkState::Continue
@@ -501,6 +623,7 @@ fn discover_file(
     #[cfg(unix)]
     if let Some(known) = known_stamps.and_then(|stamps| stamps.get(&relative_path))
         && let Ok(metadata) = root_dir.symlink_metadata(Path::new(&relative_path))
+        && metadata.is_file()
         && let Some(stamp) = crate::indexing::file_stamp::from_metadata(&metadata)
         && stamp.value() == known
         && metadata.len() > 0
@@ -514,11 +637,17 @@ fn discover_file(
         });
     }
 
-    // Open once and stat through the handle, so the size gate and the
-    // binary sniff below observe the same file even if the path is swapped
-    // between opens; a fresh path stat here could bless another inode.
-    let mut file = match root_dir.open(Path::new(&relative_path)) {
+    // Open once with O_NONBLOCK | O_NOFOLLOW (Unix) and stat through the handle,
+    // so symlinks, FIFOs, and size/binary checks all observe the same regular file.
+    let mut file = match open_regular_file_at(root_dir, Path::new(&relative_path), true) {
         Ok(file) => file,
+        Err(err) if is_non_regular_or_symlink_error(&err) => {
+            debug!(
+                "skipping non-regular or symlinked path {}: {err}",
+                path.display()
+            );
+            return DiscoveryOutcome::Skipped;
+        }
         Err(err) => {
             warn!("cannot open {}: {err}", path.display());
             return DiscoveryOutcome::Error;
@@ -592,380 +721,77 @@ fn discover_file(
     })
 }
 
-/// Explain why a path would or would not be indexed.
-pub fn explain_path(root: &Path, path: &Path, config: &IndexingConfig) -> Result<PathExplanation> {
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("failed to resolve path: {}", root.display()))?;
-    let display_input = path.display().to_string();
-    let Some((root_relative, relative)) = normalized_relative_path(&root, path) else {
-        return Ok(PathExplanation {
-            input_path: display_input,
-            absolute_path: if path.is_absolute() {
-                path.display().to_string()
-            } else {
-                root.join(path).display().to_string()
-            },
-            relative_path: None,
-            decision: PathDecision::OutsideRoot,
-            reason: PathReason::OutsideRoot,
-            source: None,
-            pattern: None,
-            details: Some(format!(
-                "path is outside the repository root {}",
-                root.display()
-            )),
-        });
-    };
-    let candidate = root.join(&relative);
-    let absolute_display = candidate.display().to_string();
-    let relative_path = relative.to_string_lossy().to_string();
-
-    // `symlink_metadata` refuses to follow only the final component, so an
-    // intermediate symlinked directory would still be traversed by every check
-    // below. The walker never descends through one, so nothing beneath it is
-    // enumerated; reject the whole path before reading metadata, ignore rules
-    // or content through the link. Which form of the path the scan walks is
-    // platform-dependent, since only POSIX resolves a `..` against the directory
-    // it has already reached.
-    match scan_ancestors(&root, ancestor_scan_path(root_relative, &relative))? {
-        AncestorScan::Symlink(link) => {
-            return Ok(path_excluded(
-                display_input,
-                absolute_display,
-                relative_path,
-                IgnoreMatchExplanation {
-                    reason: PathReason::NonRegularFile,
-                    source: Some("discovery".to_string()),
-                    pattern: None,
-                    details: Some(format!(
-                        "the ancestor {} is a symbolic link, and symbolic links are not followed during indexing",
-                        link.display()
-                    )),
-                },
-            ));
-        }
-        AncestorScan::UnresolvableAncestor => {
-            return Ok(path_missing(display_input, absolute_display, relative_path));
-        }
-        AncestorScan::Clear => {}
+fn is_non_regular_or_symlink_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return true;
     }
+    err.kind() == std::io::ErrorKind::InvalidInput
+}
 
-    // Inspect the link itself, not its target, so this diagnostic reports the
-    // same decision the walker makes.
-    let metadata = match std::fs::symlink_metadata(&candidate) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(path_missing(display_input, absolute_display, relative_path));
-        }
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("failed to read metadata for {}", candidate.display()));
-        }
-    };
+pub(super) struct OverrideSpec {
+    pub reason: PathReason,
+    pub source: &'static str,
+    pub pattern: String,
+    pub override_glob: String,
+    pub details: &'static str,
+}
 
-    if metadata.is_dir() {
-        return Ok(PathExplanation {
-            input_path: display_input,
-            absolute_path: absolute_display,
-            relative_path: Some(relative_path),
-            decision: PathDecision::Directory,
-            reason: PathReason::Directory,
-            source: None,
-            pattern: None,
-            details: Some("directories are not indexed directly".to_string()),
+/// Single source of truth for discovery override patterns shared by
+/// `build_overrides` and `explain_path`.
+pub(super) fn override_specs(config: &IndexingConfig) -> Vec<OverrideSpec> {
+    let mut specs = Vec::new();
+    if !config.no_default_excludes {
+        for pattern in &config.default_excludes {
+            specs.push(OverrideSpec {
+                reason: PathReason::DefaultExclude,
+                source: "default excludes",
+                pattern: pattern.clone(),
+                override_glob: default_exclude_pattern(pattern),
+                details: "matched Vera's built-in indexing exclusions",
+            });
+        }
+        specs.push(OverrideSpec {
+            reason: PathReason::DefaultExclude,
+            source: "default excludes",
+            pattern: ".veraignore".to_string(),
+            override_glob: "!.veraignore".to_string(),
+            details: "the .veraignore file itself is never indexed",
         });
     }
 
-    if !metadata.is_file() {
-        return Ok(path_excluded(
-            display_input,
-            absolute_display,
-            relative_path,
-            IgnoreMatchExplanation {
-                reason: PathReason::NonRegularFile,
-                source: Some("discovery".to_string()),
-                pattern: None,
-                details: Some(if metadata.is_symlink() {
-                    "symbolic links are not followed during indexing".to_string()
-                } else {
-                    "only regular files are indexed".to_string()
-                }),
-            },
-        ));
+    // Index build staging dirs are internal artifacts, not configuration:
+    // they must stay excluded even when default excludes are switched off,
+    // or a crashed/concurrent build's leftovers would be indexed as source.
+    let index_name = crate::indexing::pipeline::INDEX_DIR_NAME;
+    for suffix in crate::indexing::pipeline::INDEX_STAGING_SUFFIXES {
+        let pattern = format!("{index_name}.{suffix}");
+        specs.push(OverrideSpec {
+            reason: PathReason::DefaultExclude,
+            source: "index staging",
+            override_glob: format!("!{pattern}/"),
+            pattern,
+            details: "index build staging directories are never indexed",
+        });
     }
 
-    if let Some(explanation) = explain_override_match(&root, &relative, config)? {
-        return Ok(path_excluded(
-            display_input,
-            absolute_display,
-            relative_path,
-            explanation,
-        ));
+    for pattern in &config.extra_excludes {
+        specs.push(OverrideSpec {
+            reason: PathReason::CliExclude,
+            source: "--exclude",
+            pattern: pattern.clone(),
+            override_glob: format!("!{pattern}"),
+            details: "matched a CLI exclusion pattern",
+        });
     }
 
-    let mut whitelist = IgnoreDecision::None;
-    if !config.no_ignore {
-        let strategy = determine_ignore_strategy(&root, config)?;
-
-        for decision in [
-            explain_custom_ignore_match(&root, &relative, strategy.use_veraignore)?,
-            explain_named_ignore_match(&root, &relative, ".ignore", PathReason::DotIgnore)?,
-            if strategy.use_gitignore {
-                explain_named_ignore_match(&root, &relative, ".gitignore", PathReason::Gitignore)?
-            } else {
-                IgnoreDecision::None
-            },
-            if strategy.use_gitignore {
-                explain_git_exclude_match(&root, &candidate)?
-            } else {
-                IgnoreDecision::None
-            },
-            if strategy.use_gitignore {
-                explain_git_global_match(&candidate)?
-            } else {
-                IgnoreDecision::None
-            },
-        ] {
-            match decision {
-                IgnoreDecision::Ignore(explanation) => {
-                    return Ok(path_excluded(
-                        display_input,
-                        absolute_display,
-                        relative_path,
-                        explanation,
-                    ));
-                }
-                IgnoreDecision::Whitelist(explanation) => {
-                    whitelist = IgnoreDecision::Whitelist(explanation)
-                }
-                IgnoreDecision::None => {}
-            }
-        }
-    }
-
-    if !config.no_default_excludes && is_rst_include_fragment(&candidate) {
-        return Ok(path_excluded(
-            display_input,
-            absolute_display,
-            relative_path,
-            IgnoreMatchExplanation {
-                reason: PathReason::RstIncludeFragment,
-                source: Some("default excludes".to_string()),
-                pattern: Some("*.rst.inc".to_string()),
-                details: Some(
-                    "reStructuredText include fragments are skipped because their content is indexed through the parent document"
-                        .to_string(),
-                ),
-            },
-        ));
-    }
-
-    if metadata.len() > config.max_file_size_bytes {
-        return Ok(path_excluded(
-            display_input,
-            absolute_display,
-            relative_path,
-            IgnoreMatchExplanation {
-                reason: PathReason::TooLarge,
-                source: Some("indexing config".to_string()),
-                pattern: None,
-                details: Some(format!(
-                    "file size {} exceeds the configured limit {}",
-                    metadata.len(),
-                    config.max_file_size_bytes
-                )),
-            },
-        ));
-    }
-
-    if metadata.len() == 0 {
-        return Ok(path_excluded(
-            display_input,
-            absolute_display,
-            relative_path,
-            IgnoreMatchExplanation {
-                reason: PathReason::EmptyFile,
-                source: Some("discovery".to_string()),
-                pattern: None,
-                details: Some("empty files are skipped during indexing".to_string()),
-            },
-        ));
-    }
-
-    if is_binary_extension(&candidate) {
-        return Ok(path_excluded(
-            display_input,
-            absolute_display,
-            relative_path,
-            IgnoreMatchExplanation {
-                reason: PathReason::BinaryExtension,
-                source: Some("binary extension list".to_string()),
-                pattern: candidate
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(|ext| format!("*.{ext}")),
-                details: Some(
-                    "known binary file extensions are skipped before content inspection"
-                        .to_string(),
-                ),
-            },
-        ));
-    }
-
-    if is_binary_content(&candidate)? {
-        return Ok(path_excluded(
-            display_input,
-            absolute_display,
-            relative_path,
-            IgnoreMatchExplanation {
-                reason: PathReason::BinaryContent,
-                source: Some("binary content heuristic".to_string()),
-                pattern: None,
-                details: Some(
-                    "the first 8KB contains a null byte, so the file is treated as binary"
-                        .to_string(),
-                ),
-            },
-        ));
-    }
-
-    let (source, pattern, details) = match whitelist {
-        IgnoreDecision::Whitelist(explanation) => {
-            (explanation.source, explanation.pattern, explanation.details)
-        }
-        IgnoreDecision::Ignore(_) | IgnoreDecision::None => (None, None, None),
-    };
-
-    Ok(PathExplanation {
-        input_path: display_input,
-        absolute_path: absolute_display,
-        relative_path: Some(relative_path),
-        decision: PathDecision::Indexed,
-        reason: PathReason::Indexed,
-        source,
-        pattern,
-        details: details.or_else(|| Some("path would be indexed".to_string())),
-    })
+    specs
 }
 
-/// What a walk of `relative`'s ancestors found, ignoring the final component.
-enum AncestorScan {
-    /// Every ancestor exists and none of them is a symbolic link.
-    Clear,
-    /// The first ancestor that is a symbolic link, repository-relative.
-    Symlink(PathBuf),
-    /// An ancestor is absent or is not a directory, so the path cannot resolve
-    /// at all.
-    UnresolvableAncestor,
-}
-
-/// Which form of the path the ancestor scan should walk: the one whose
-/// ancestors the operating system would actually visit.
-///
-/// POSIX resolves a path left to right and applies each `..` to the directory it
-/// has already reached, so the ancestors are the ones written down:
-/// `link/../file` traverses `link`, and `regular/../file` stops at `regular`
-/// with `ENOTDIR`. Win32 canonicalizes `..` out of an ordinary path before the
-/// file system sees it, so `link\..\file` opens `file` and `regular\..\file`
-/// succeeds; scanning the written form there would report on ancestors Windows
-/// never visits.
-///
-/// Only the placement of `..` differs, which is why this selects an input rather
-/// than gating the scan. The scan's other two outcomes hold on both platforms:
-/// Windows will not open `regular\nested\file` either, and the walker declines a
-/// reparse point exactly as it declines a symbolic link. The Windows branch is
-/// reasoned from Win32's documented path canonicalization and is not exercised
-/// by the tests below, which run only on Unix.
-fn ancestor_scan_path<'a>(as_written: &'a Path, collapsed: &'a Path) -> &'a Path {
-    if cfg!(unix) { as_written } else { collapsed }
-}
-
-/// Walk the ancestors of `relative` under `root`, stopping at the first that is
-/// a symbolic link or that the operating system could not resolve through.
-///
-/// `relative` comes from `ancestor_scan_path`, which decides whether this
-/// platform has already collapsed its `..` segments. The walk keeps its own
-/// lexical prefix so that a `..` still present counts as one more component
-/// following whatever precedes it.
-///
-/// An unresolvable ancestor is reported separately rather than skipped, because
-/// the kernel cannot resolve through it either: `absent/../link/file` is missing,
-/// not a link, and normalizing `absent/..` away would otherwise leave the caller
-/// inspecting a path the operating system would never reach. An ancestor that
-/// exists but is not a directory is the same outcome by a different errno, since
-/// `regular/../file` stops at `regular` with `ENOTDIR`.
-fn scan_ancestors(root: &Path, relative: &Path) -> Result<AncestorScan> {
-    let mut prefix = PathBuf::new();
-    let mut components = relative.components().peekable();
-    while let Some(component) = components.next() {
-        match component {
-            Component::CurDir => continue,
-            Component::ParentDir => {
-                if !prefix.pop() {
-                    return Ok(AncestorScan::Clear);
-                }
-                continue;
-            }
-            Component::Normal(part) => prefix.push(part),
-            Component::RootDir | Component::Prefix(_) => return Ok(AncestorScan::Clear),
-        }
-        if components.peek().is_none() {
-            break;
-        }
-        let ancestor = root.join(&prefix);
-        match std::fs::symlink_metadata(&ancestor) {
-            Ok(metadata) if metadata.is_symlink() => return Ok(AncestorScan::Symlink(prefix)),
-            Ok(metadata) if !metadata.is_dir() => {
-                return Ok(AncestorScan::UnresolvableAncestor);
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(AncestorScan::UnresolvableAncestor);
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to read metadata for {}", ancestor.display())
-                });
-            }
-        }
-    }
-    Ok(AncestorScan::Clear)
-}
-
-/// Resolve `path` against `root`, returning both the root-relative path as it
-/// was written and its lexically normalized form.
-///
-/// Callers that inspect the filesystem need the former, because normalization
-/// discards the `..` segments the kernel would resolve through; callers that
-/// match ignore rules or report the path need the latter.
-fn normalized_relative_path<'a>(root: &Path, path: &'a Path) -> Option<(&'a Path, PathBuf)> {
-    let relative = if path.is_absolute() {
-        path.strip_prefix(root).ok()?
-    } else {
-        path
-    };
-    Some((relative, normalize_relative_path(relative)?))
-}
-
-fn normalize_relative_path(path: &Path) -> Option<PathBuf> {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(part) => normalized.push(part),
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return None;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(normalized)
-}
-
-fn determine_ignore_strategy(root: &Path, config: &IndexingConfig) -> Result<IgnoreStrategy> {
+pub(super) fn determine_ignore_strategy(
+    root: &Path,
+    config: &IndexingConfig,
+) -> Result<IgnoreStrategy> {
     let veraignore_path = root.join(".veraignore");
     if config.no_ignore {
         return Ok(IgnoreStrategy {
@@ -999,130 +825,17 @@ fn default_exclude_pattern(pattern: &str) -> String {
 
 fn build_overrides(root: &Path, config: &IndexingConfig) -> Result<Override> {
     let mut overrides = OverrideBuilder::new(root);
-    if !config.no_default_excludes {
-        for pattern in &config.default_excludes {
-            overrides
-                .add(&default_exclude_pattern(pattern))
-                .with_context(|| format!("invalid exclusion pattern: {pattern}"))?;
-        }
-        overrides.add("!.veraignore")?;
-    }
-    // Index build staging dirs are internal artifacts, not configuration:
-    // they must stay excluded even when default excludes are switched off,
-    // or a crashed/concurrent build's leftovers would be indexed as source.
-    let index_name = crate::indexing::pipeline::INDEX_DIR_NAME;
-    for suffix in crate::indexing::pipeline::INDEX_STAGING_SUFFIXES {
+    for spec in override_specs(config) {
         overrides
-            .add(&format!("!{index_name}.{suffix}/"))
-            .context("failed to exclude index staging directory")?;
-    }
-    for pattern in &config.extra_excludes {
-        overrides
-            .add(&format!("!{pattern}"))
-            .with_context(|| format!("invalid --exclude pattern: {pattern}"))?;
+            .add(&spec.override_glob)
+            .with_context(|| format!("invalid exclusion pattern: {}", spec.pattern))?;
     }
     overrides
         .build()
         .context("failed to build override patterns")
 }
 
-fn simple_explanation(
-    reason: PathReason,
-    source: &str,
-    pattern: &str,
-    details: &str,
-) -> IgnoreMatchExplanation {
-    IgnoreMatchExplanation {
-        reason,
-        source: Some(source.to_string()),
-        pattern: Some(pattern.to_string()),
-        details: Some(details.to_string()),
-    }
-}
-
-fn explain_override_match(
-    root: &Path,
-    relative: &Path,
-    config: &IndexingConfig,
-) -> Result<Option<IgnoreMatchExplanation>> {
-    if !config.no_default_excludes {
-        for pattern in &config.default_excludes {
-            let mut builder = OverrideBuilder::new(root);
-            builder
-                .add(&default_exclude_pattern(pattern))
-                .with_context(|| format!("invalid exclusion pattern: {pattern}"))?;
-            let matcher = builder
-                .build()
-                .context("failed to build override matcher")?;
-            if override_matches_path_or_any_parents(&matcher, relative) {
-                return Ok(Some(simple_explanation(
-                    PathReason::DefaultExclude,
-                    "default excludes",
-                    pattern,
-                    "matched Vera's built-in indexing exclusions",
-                )));
-            }
-        }
-
-        let mut builder = OverrideBuilder::new(root);
-        builder.add("!.veraignore")?;
-        let matcher = builder
-            .build()
-            .context("failed to build .veraignore override")?;
-        if override_matches_path_or_any_parents(&matcher, relative) {
-            return Ok(Some(simple_explanation(
-                PathReason::DefaultExclude,
-                "default excludes",
-                ".veraignore",
-                "the .veraignore file itself is never indexed",
-            )));
-        }
-    }
-
-    // Internal build artifacts, excluded in `build_overrides` regardless of
-    // `no_default_excludes`; mirror that here so explain-path agrees.
-    let index_name = crate::indexing::pipeline::INDEX_DIR_NAME;
-    for suffix in crate::indexing::pipeline::INDEX_STAGING_SUFFIXES {
-        let pattern = format!("{index_name}.{suffix}");
-        let mut builder = OverrideBuilder::new(root);
-        builder
-            .add(&format!("!{pattern}/"))
-            .context("failed to build staging override")?;
-        let matcher = builder
-            .build()
-            .context("failed to build staging override matcher")?;
-        if override_matches_path_or_any_parents(&matcher, relative) {
-            return Ok(Some(simple_explanation(
-                PathReason::DefaultExclude,
-                "index staging",
-                &pattern,
-                "index build staging directories are never indexed",
-            )));
-        }
-    }
-
-    for pattern in &config.extra_excludes {
-        let mut builder = OverrideBuilder::new(root);
-        builder
-            .add(&format!("!{pattern}"))
-            .with_context(|| format!("invalid --exclude pattern: {pattern}"))?;
-        let matcher = builder
-            .build()
-            .context("failed to build CLI override matcher")?;
-        if override_matches_path_or_any_parents(&matcher, relative) {
-            return Ok(Some(simple_explanation(
-                PathReason::CliExclude,
-                "--exclude",
-                pattern,
-                "matched a CLI exclusion pattern",
-            )));
-        }
-    }
-
-    Ok(None)
-}
-
-fn override_matches_path_or_any_parents(matcher: &Override, relative: &Path) -> bool {
+pub(super) fn override_matches_path_or_any_parents(matcher: &Override, relative: &Path) -> bool {
     if !matcher.matched(relative, false).is_none() {
         return true;
     }
@@ -1137,192 +850,23 @@ fn override_matches_path_or_any_parents(matcher: &Override, relative: &Path) -> 
     false
 }
 
-fn explain_custom_ignore_match(
-    root: &Path,
-    relative: &Path,
-    use_veraignore: bool,
-) -> Result<IgnoreDecision> {
-    if !use_veraignore {
-        return Ok(IgnoreDecision::None);
-    }
-    explain_named_ignore_match(root, relative, ".veraignore", PathReason::Veraignore)
-}
-
-fn explain_named_ignore_match(
-    root: &Path,
-    relative: &Path,
-    filename: &str,
-    reason: PathReason,
-) -> Result<IgnoreDecision> {
-    for dir in path_ancestors_from_child(relative) {
-        let ignore_file = root.join(&dir).join(filename);
-        if !ignore_file.exists() {
-            continue;
-        }
-        let (matcher, err) = Gitignore::new(&ignore_file);
-        if let Some(err) = err {
-            warn!(file = %ignore_file.display(), error = %err, "ignore file parse warning");
-        }
-        let candidate = relative.strip_prefix(&dir).unwrap_or(relative);
-        let matched = gitignore_matches_path_or_any_parents(&matcher, candidate, false);
-        match matched {
-            Match::Ignore(glob) => {
-                return Ok(IgnoreDecision::Ignore(glob_explanation(reason, glob)));
-            }
-            Match::Whitelist(glob) => {
-                return Ok(IgnoreDecision::Whitelist(glob_explanation(reason, glob)));
-            }
-            Match::None => {}
-        }
-    }
-    Ok(IgnoreDecision::None)
-}
-
-fn explain_git_exclude_match(root: &Path, absolute: &Path) -> Result<IgnoreDecision> {
-    let exclude = root.join(".git").join("info").join("exclude");
-    if !exclude.exists() {
-        return Ok(IgnoreDecision::None);
-    }
-    let mut builder = GitignoreBuilder::new(root);
-    if let Some(err) = builder.add(&exclude) {
-        warn!(file = %exclude.display(), error = %err, "git exclude parse warning");
-    }
-    let matcher = builder
-        .build()
-        .context("failed to build git exclude matcher")?;
-    let candidate = absolute.strip_prefix(root).unwrap_or(absolute);
-    Ok(
-        match gitignore_matches_path_or_any_parents(&matcher, candidate, false) {
-            Match::Ignore(glob) => {
-                IgnoreDecision::Ignore(glob_explanation(PathReason::GitExclude, glob))
-            }
-            Match::Whitelist(glob) => {
-                IgnoreDecision::Whitelist(glob_explanation(PathReason::GitExclude, glob))
-            }
-            Match::None => IgnoreDecision::None,
-        },
-    )
-}
-
-fn explain_git_global_match(absolute: &Path) -> Result<IgnoreDecision> {
-    let (matcher, err) = Gitignore::global();
-    if let Some(err) = err {
-        warn!(error = %err, "global gitignore parse warning");
-    }
-    Ok(
-        match gitignore_matches_path_or_any_parents(&matcher, absolute, false) {
-            Match::Ignore(glob) => {
-                IgnoreDecision::Ignore(glob_explanation(PathReason::GitGlobal, glob))
-            }
-            Match::Whitelist(glob) => {
-                IgnoreDecision::Whitelist(glob_explanation(PathReason::GitGlobal, glob))
-            }
-            Match::None => IgnoreDecision::None,
-        },
-    )
-}
-
-fn glob_explanation(reason: PathReason, glob: &GitignoreGlob) -> IgnoreMatchExplanation {
-    IgnoreMatchExplanation {
-        reason,
-        source: glob.from().map(|path| path.display().to_string()),
-        pattern: Some(glob.original().to_string()),
-        details: Some(if glob.is_whitelist() {
-            "matched a whitelist pattern".to_string()
-        } else {
-            "matched an ignore pattern".to_string()
-        }),
-    }
-}
-
-fn path_excluded(
-    input_path: String,
-    absolute_path: String,
-    relative_path: String,
-    explanation: IgnoreMatchExplanation,
-) -> PathExplanation {
-    PathExplanation {
-        input_path,
-        absolute_path,
-        relative_path: Some(relative_path),
-        decision: PathDecision::Excluded,
-        reason: explanation.reason,
-        source: explanation.source,
-        pattern: explanation.pattern,
-        details: explanation.details,
-    }
-}
-
-fn path_missing(
-    input_path: String,
-    absolute_path: String,
-    relative_path: String,
-) -> PathExplanation {
-    PathExplanation {
-        input_path,
-        absolute_path,
-        relative_path: Some(relative_path),
-        decision: PathDecision::Missing,
-        reason: PathReason::Missing,
-        source: None,
-        pattern: None,
-        details: Some("path does not exist".to_string()),
-    }
-}
-
-fn path_ancestors_from_child(path: &Path) -> Vec<PathBuf> {
-    let mut ancestors = Vec::new();
-    let mut current = path.parent();
-    while let Some(parent) = current {
-        ancestors.push(parent.to_path_buf());
-        current = parent.parent();
-    }
-    // The loop already produces an empty PathBuf for the root when
-    // `parent()` returns "" on a relative path. Only push if missing.
-    if ancestors
-        .last()
-        .is_none_or(|last| !last.as_os_str().is_empty())
-    {
-        ancestors.push(PathBuf::new());
-    }
-    ancestors
-}
-
-fn gitignore_matches_path_or_any_parents<'a>(
-    matcher: &'a Gitignore,
-    path: &Path,
-    is_dir: bool,
-) -> Match<&'a GitignoreGlob> {
-    match matcher.matched(path, is_dir) {
-        Match::None => {}
-        decision => return decision,
-    }
-
-    let mut current = path.parent();
-    while let Some(parent) = current {
-        match matcher.matched(parent, true) {
-            Match::None => current = parent.parent(),
-            decision => return decision,
-        }
-    }
-
-    Match::None
-}
-
-/// Check if a file has a known binary extension.
-fn is_binary_extension(path: &Path) -> bool {
+/// Check if a file has a known binary extension (zero allocation).
+pub(super) fn is_binary_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            let lower = ext.to_lowercase();
-            BINARY_EXTENSIONS.contains(&lower.as_str())
+            BINARY_EXTENSIONS
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
         })
 }
 
-fn is_rst_include_fragment(path: &Path) -> bool {
+pub(super) fn is_rst_include_fragment(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".rst.inc"))
+        .is_some_and(|name| {
+            name.len() >= 8 && name.as_bytes()[name.len() - 8..].eq_ignore_ascii_case(b".rst.inc")
+        })
 }
 
 /// Fill `buf` from `reader`, looping past short reads until it is full or EOF,
@@ -1366,7 +910,7 @@ fn is_binary_file(file: &mut impl std::io::Read) -> Result<bool> {
 
 /// Check if a file contains binary content by reading its first 8KB through a
 /// fresh open at `path`; see [`is_binary_file`] for the heuristic.
-fn is_binary_content(path: &Path) -> Result<bool> {
+pub(super) fn is_binary_content(path: &Path) -> Result<bool> {
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("cannot open for binary check: {}", path.display()))?;
     is_binary_file(&mut file)
@@ -2575,5 +2119,78 @@ mod tests {
 
         assert_eq!(filled, content.len());
         assert!(!buf[..filled].contains(&0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explain_path_and_exclusion_matcher_accept_absolute_paths_under_symlinked_root() {
+        let temp = TempDir::new().unwrap();
+        let real = temp.path().join("real");
+        fs::create_dir_all(real.join("src")).unwrap();
+        fs::create_dir_all(real.join("target")).unwrap();
+        fs::write(real.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(real.join("target/out.rs"), "pub fn skipped() {}\n").unwrap();
+
+        let link_root = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link_root).unwrap();
+
+        let explanation =
+            explain_path(&link_root, &link_root.join("src/lib.rs"), &default_config()).unwrap();
+        assert_eq!(explanation.decision, PathDecision::Indexed);
+
+        let matcher = ExclusionMatcher::new(&link_root, &default_config()).unwrap();
+        assert!(matcher.is_excluded(&link_root.join("target/out.rs")));
+        assert!(!matcher.is_excluded(&link_root.join("src/lib.rs")));
+    }
+
+    #[test]
+    fn explain_path_respects_whitelist_precedence_and_ignored_parent_dirs() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("out")).unwrap();
+        fs::write(dir.path().join("out/keep.rs"), "fn kept() {}\n").unwrap();
+        fs::write(dir.path().join("important.log"), "hello\n").unwrap();
+        fs::write(dir.path().join(".gitignore"), "out/\n!out/keep.rs\n*.log\n").unwrap();
+        fs::write(
+            dir.path().join(".veraignore"),
+            "#include .gitignore\n!important.log\n",
+        )
+        .unwrap();
+
+        // Whitelist in .veraignore overrides .gitignore.
+        let log_exp =
+            explain_path(dir.path(), Path::new("important.log"), &default_config()).unwrap();
+        assert_eq!(log_exp.decision, PathDecision::Indexed);
+
+        // Ignored parent directory `out/` prevents descending into `out/keep.rs`.
+        let child_exp =
+            explain_path(dir.path(), Path::new("out/keep.rs"), &default_config()).unwrap();
+        assert_eq!(child_exp.decision, PathDecision::Excluded);
+        assert_eq!(child_exp.reason, PathReason::Gitignore);
+
+        // Parity check with discover_files.
+        let discovered = discover_files(dir.path(), &default_config()).unwrap();
+        let rels: Vec<&str> = discovered
+            .files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        assert!(rels.contains(&"important.log"), "{rels:?}");
+        assert!(!rels.contains(&"out/keep.rs"), "{rels:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_source_lossy_capped_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        let dir = TempDir::new().unwrap();
+        let fifo_path = dir.path().join("pipe.txt");
+        let c_path = CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path string in our temp dir.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+
+        let root_dir = open_root_dir(dir.path()).unwrap();
+        let err = read_source_lossy_capped(&root_dir, Path::new("pipe.txt"), 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

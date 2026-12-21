@@ -53,7 +53,11 @@ pub fn truncate_to_budget(content: &str, allowed: usize) -> Cow<'_, str> {
         return Cow::Borrowed(&content[..end]);
     }
 
-    let break_at = content[..end].rfind('\n').unwrap_or(end);
+    let break_at = if content.as_bytes().get(end) == Some(&b'\n') {
+        end
+    } else {
+        content[..end].rfind('\n').unwrap_or(end)
+    };
     let mut truncated = content[..break_at].to_string();
     truncated.push_str(TRUNCATION_MARKER);
     Cow::Owned(truncated)
@@ -82,6 +86,14 @@ mod tests {
     fn truncate_to_budget_clamps_small_budgets() {
         let result = truncate_to_budget("a long line", 5);
         assert!(result.len() <= 5);
+    }
+
+    #[test]
+    fn truncate_to_budget_keeps_line_ending_at_exact_newline_boundary() {
+        // "line1\nline2" is 11 bytes and byte 11 is '\n'; marker "\n[...truncated]" is 15 bytes -> 26 bytes.
+        let content = "line1\nline2\nline3_that_makes_content_exceed_the_budget";
+        let result = truncate_to_budget(content, 26);
+        assert_eq!(result, "line1\nline2\n[...truncated]");
     }
 
     #[test]

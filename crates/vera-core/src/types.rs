@@ -81,7 +81,7 @@ impl SearchFilters {
     /// Check whether a file-level candidate matches active language/path filters.
     pub fn matches_file(&self, file_path: &str, language: Language) -> bool {
         if let Some(ref lang) = self.language
-            && !language.to_string().eq_ignore_ascii_case(lang)
+            && !language.as_str().eq_ignore_ascii_case(lang)
         {
             return false;
         }
@@ -96,9 +96,9 @@ impl SearchFilters {
         }
 
         if let Some(ref exact_paths) = self.exact_paths {
-            // Git-scope paths are `/`-normalized; indexed paths may use `\`
-            // on Windows.
-            if !exact_paths.contains(file_path.replace('\\', "/").as_str()) {
+            // Git-scope paths are `/`-normalized; indexed paths may use `\` on Windows.
+            let normalized = crate::glob::normalize_slashes(file_path);
+            if !exact_paths.contains(normalized.as_ref()) {
                 return false;
             }
         }
@@ -111,7 +111,7 @@ impl SearchFilters {
         if let Some(ref requested) = self.symbol_type {
             match symbol_type {
                 Some(symbol_type) => {
-                    if symbol_type.to_string().eq_ignore_ascii_case(requested) {
+                    if symbol_type.as_str().eq_ignore_ascii_case(requested) {
                         return true;
                     }
                     // Treat function/method as equivalent for user-facing filtering.
@@ -140,12 +140,14 @@ impl SearchFilters {
         if files.is_empty() {
             return Vec::new();
         }
+        let mut scratch = crate::glob::GlobScratch::default();
         self.path_glob
             .iter()
             .filter(|pattern| {
+                let compiled = crate::glob::CompiledGlob::new(pattern);
                 !files
                     .iter()
-                    .any(|path| glob_matches(pattern, path.as_ref()))
+                    .any(|path| compiled.matches_with_scratch(path.as_ref(), &mut scratch))
             })
             .map(String::as_str)
             .collect()
@@ -188,36 +190,7 @@ impl SearchFilters {
 /// Supports common patterns: `*.rs`, `src/**/*.ts`, `**/test_*`.
 /// Does not support character classes or brace expansion.
 pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
-    // Normalize separators.
-    let pattern = pattern.replace('\\', "/");
-    let path = path.replace('\\', "/");
-
-    // Normalize a leading `./` on both sides and a trailing `/` on the
-    // pattern, so `./app/src` and `app/src/` behave like `app/src`.
-    let pattern = pattern
-        .strip_prefix("./")
-        .unwrap_or(&pattern)
-        .trim_end_matches('/');
-    let path = path.strip_prefix("./").unwrap_or(&path);
-
-    let mut matcher = GlobMatcher::new(pattern.as_bytes(), path.as_bytes());
-    if matcher.matches(0, 0) {
-        return true;
-    }
-
-    // Directory-prefix fallback: a bare pattern with no wildcards (e.g.
-    // `app/src`) should match any file beneath that directory
-    // (`app/src/foo.ts`), i.e. behave like `app/src/**`. Kept out of the
-    // recursive matcher so wildcards like `*` retain single-segment semantics.
-    //
-    // Only `*`/`**` are wildcards in this matcher; `?` and `[` are literal
-    // characters (e.g. Next.js dynamic-route dirs like `app/[slug]`), so they
-    // must stay eligible for the fallback.
-    if !pattern.is_empty() && !pattern.contains('*') {
-        return path.starts_with(pattern) && path.as_bytes().get(pattern.len()) == Some(&b'/');
-    }
-
-    false
+    crate::glob::glob_matches(pattern, path)
 }
 
 /// Detects the near-miss behind wildcarded directory patterns (#215): the
@@ -230,16 +203,7 @@ pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
 /// directory `crates/vera-core/src`, so `crates/*/src/**` matches everything
 /// beneath it.
 pub fn directory_prefix_near_misses(patterns: &[String], paths: &[String]) -> Vec<String> {
-    patterns
-        .iter()
-        .filter(|pattern| {
-            !paths.iter().any(|path| glob_matches(pattern, path))
-                && paths
-                    .iter()
-                    .any(|path| glob_matches_as_dir_prefix(pattern, path))
-        })
-        .cloned()
-        .collect()
+    crate::glob::directory_prefix_near_misses(patterns, paths)
 }
 
 /// The `/**` spelling to suggest for an unmatched pattern, if one makes sense.
@@ -264,269 +228,9 @@ pub fn directory_pattern_suggestion(pattern: &str) -> Option<String> {
     looks_like_a_directory_prefix.then(|| format!("`{trimmed}/**`"))
 }
 
-/// True when `pattern` fully matches a proper directory ancestor of `path`
-/// under the strict glob matcher, i.e. treating the pattern as a directory
-/// filter covers this path.
-fn glob_matches_as_dir_prefix(pattern: &str, path: &str) -> bool {
-    // Same normalization as `glob_matches`.
-    let pattern = pattern.replace('\\', "/");
-    let pattern = pattern
-        .strip_prefix("./")
-        .unwrap_or(&pattern)
-        .trim_end_matches('/');
-    let path = path.replace('\\', "/");
-    let path = path.strip_prefix("./").unwrap_or(&path);
-
-    // Each `/` marks a directory boundary whose left side is an ancestor.
-    // `/` is ASCII, so it can never occur inside a multi-byte UTF-8 sequence.
-    for (end, _) in path.match_indices('/') {
-        if end == 0 {
-            continue;
-        }
-        let mut matcher = GlobMatcher::new(pattern.as_bytes(), &path.as_bytes()[..end]);
-        if matcher.matches(0, 0) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Bulk glob resolution reusing a single matcher instance per pattern.
-///
-/// Tests `distinct_paths` against `patterns` (OR semantics) with one
-/// `BulkGlobMatcher` reused across all paths. This avoids 10-20k
-/// allocations per filtered query and preserves the memoized failing-states
-/// mechanism across the loop, per the mission bulk-resolution convention.
+/// Bulk glob resolution reusing compiled patterns and one scratch buffer.
 pub(crate) fn bulk_glob_allowed(patterns: &[String], distinct_paths: &[String]) -> Vec<bool> {
-    if patterns.is_empty() || distinct_paths.is_empty() {
-        return vec![false; distinct_paths.len()];
-    }
-    // Normalize patterns once (same rules as `glob_matches`).
-    let norm_patterns: Vec<Vec<u8>> = patterns
-        .iter()
-        .map(|p| {
-            let n = p.replace('\\', "/");
-            let n = n
-                .strip_prefix("./")
-                .unwrap_or(&n)
-                .trim_end_matches('/')
-                .to_string();
-            n.into_bytes()
-        })
-        .collect();
-    // Normalize paths once.
-    let norm_paths: Vec<Vec<u8>> = distinct_paths
-        .iter()
-        .map(|p| {
-            let n = p.replace('\\', "/");
-            let n = n.strip_prefix("./").unwrap_or(&n).to_string();
-            n.into_bytes()
-        })
-        .collect();
-    let mut out = vec![false; distinct_paths.len()];
-    let mut matcher = BulkGlobMatcher::new();
-    for (idx, path_bytes) in norm_paths.iter().enumerate() {
-        for pat_bytes in &norm_patterns {
-            if bulk_glob_matches(&mut matcher, pat_bytes, path_bytes) {
-                out[idx] = true;
-                break;
-            }
-            // Bare-directory fallback (no wildcards): `app/src` matches `app/src/**`.
-            if !pat_bytes.contains(&b'*')
-                && !pat_bytes.is_empty()
-                && path_bytes.starts_with(pat_bytes.as_slice())
-                && path_bytes.get(pat_bytes.len()) == Some(&b'/')
-            {
-                out[idx] = true;
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn bulk_glob_matches(matcher: &mut BulkGlobMatcher, pattern: &[u8], text: &[u8]) -> bool {
-    matcher.matches(pattern, text)
-}
-
-/// Reusable glob matcher that reuses its `dead` allocation across many texts
-/// for the same pattern family. One instance serves an entire distinct-path
-/// table (10-20k entries) without per-path allocation.
-struct BulkGlobMatcher {
-    dead: Vec<bool>,
-}
-
-impl BulkGlobMatcher {
-    fn new() -> Self {
-        Self { dead: Vec::new() }
-    }
-
-    fn matches(&mut self, pattern: &[u8], text: &[u8]) -> bool {
-        let needed = (pattern.len() + 1) * (text.len() + 1);
-        if self.dead.len() != needed {
-            self.dead.resize(needed, false);
-        }
-        self.dead.fill(false);
-        self.matches_inner(pattern, text, 0, 0)
-    }
-
-    fn offset(&self, text_len: usize, p: usize, t: usize) -> usize {
-        (text_len + 1) * p + t
-    }
-
-    fn matches_inner(&mut self, pattern: &[u8], text: &[u8], p: usize, t: usize) -> bool {
-        let cell = self.offset(text.len(), p, t);
-        if self.dead[cell] {
-            return false;
-        }
-        let matched = self.advance(pattern, text, p, t);
-        if !matched {
-            self.dead[cell] = true;
-        }
-        matched
-    }
-
-    fn advance(&mut self, pattern: &[u8], text: &[u8], p: usize, t: usize) -> bool {
-        if pattern[p..] == *b"**" {
-            return true;
-        }
-        if pattern[p..].starts_with(b"**/") {
-            let rest = p + 3;
-            if self.matches_inner(pattern, text, rest, t) {
-                return true;
-            }
-            for (i, byte) in text.iter().enumerate().skip(t) {
-                if *byte == b'/' && self.matches_inner(pattern, text, rest, i + 1) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if p == pattern.len() && t == text.len() {
-            return true;
-        }
-        if p == pattern.len() {
-            return false;
-        }
-        if pattern[p] == b'*' {
-            let rest = p + 1;
-            if self.matches_inner(pattern, text, rest, t) {
-                return true;
-            }
-            for (i, byte) in text.iter().enumerate().skip(t) {
-                if *byte == b'/' {
-                    break;
-                }
-                if self.matches_inner(pattern, text, rest, i + 1) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        t < text.len() && pattern[p] == text[t] && self.matches_inner(pattern, text, p + 1, t + 1)
-    }
-}
-
-/// Recursive glob matcher over byte suffixes with memoized failed states.
-///
-/// States are addressed by absolute (pattern offset, text offset): every
-/// recursive step consumes a prefix of both inputs, so suffix pairs identify
-/// states uniquely. Matching plain bytes is semantically identical to matching
-/// chars over UTF-8 strings: a non-boundary offset always starts on a
-/// continuation byte (0x80..=0xBF), which no valid UTF-8 string begins with,
-/// so attempts at those offsets fail on their first compared byte, and `/`
-/// never appears inside a multi-byte sequence.
-///
-/// Failed states are memoized in `dead`, collapsing backtracking across
-/// repeated `**/` groups from exponential to polynomial (#214). Successful
-/// states need no entries: the first hit unwinds the whole search.
-struct GlobMatcher<'a> {
-    pattern: &'a [u8],
-    text: &'a [u8],
-    /// `dead[(text.len() + 1) * p + t]` records that state (p, t) fails.
-    dead: Vec<bool>,
-}
-
-impl<'a> GlobMatcher<'a> {
-    fn new(pattern: &'a [u8], text: &'a [u8]) -> Self {
-        Self {
-            pattern,
-            text,
-            // Cheap fresh table per call: the matcher runs once per candidate
-            // file, so a process-global cache would buy nothing.
-            dead: vec![false; (pattern.len() + 1) * (text.len() + 1)],
-        }
-    }
-
-    fn offset(&self, p: usize, t: usize) -> usize {
-        (self.text.len() + 1) * p + t
-    }
-
-    /// Match `pattern[p..]` against `text[t..]`, consulting and updating the
-    /// failure memo.
-    fn matches(&mut self, p: usize, t: usize) -> bool {
-        let cell = self.offset(p, t);
-        if self.dead[cell] {
-            return false;
-        }
-        let matched = self.advance(p, t);
-        if !matched {
-            self.dead[cell] = true;
-        }
-        matched
-    }
-
-    fn advance(&mut self, p: usize, t: usize) -> bool {
-        let pattern = self.pattern;
-        let text = self.text;
-
-        // Handle standalone `**` — matches everything (any path, any depth).
-        if pattern[p..] == *b"**" {
-            return true;
-        }
-
-        // Handle `**` patterns (match any path segments).
-        if pattern[p..].starts_with(b"**/") {
-            // `**/X` matches X at any depth.
-            let rest = p + 3;
-            if self.matches(rest, t) {
-                return true;
-            }
-            for (i, byte) in text.iter().enumerate().skip(t) {
-                if *byte == b'/' && self.matches(rest, i + 1) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        if p == pattern.len() && t == text.len() {
-            return true;
-        }
-        if p == pattern.len() {
-            return false;
-        }
-
-        // Handle `*` within a segment (matches anything except `/`).
-        if pattern[p] == b'*' {
-            let rest = p + 1;
-            if self.matches(rest, t) {
-                return true;
-            }
-            for (i, byte) in text.iter().enumerate().skip(t) {
-                if *byte == b'/' {
-                    break;
-                }
-                if self.matches(rest, i + 1) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // Match literal characters.
-        t < text.len() && pattern[p] == text[t] && self.matches(p + 1, t + 1)
-    }
+    crate::glob::bulk_glob_allowed(patterns, distinct_paths)
 }
 
 /// Compose the display form of a symbol name, appending ` (part N)` when needed.
@@ -690,7 +394,15 @@ impl Language {
 
     /// Detect language from a file extension.
     pub fn from_extension(ext: &str) -> Self {
-        match ext.to_lowercase().as_str() {
+        if ext.is_empty() || ext.len() > 16 || !ext.is_ascii() {
+            return Self::Unknown;
+        }
+        let mut buf = [0u8; 16];
+        for (dst, src) in buf.iter_mut().zip(ext.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&buf[..ext.len()]).unwrap_or("");
+        match lower {
             "rs" => Self::Rust,
             "ts" | "tsx" => Self::TypeScript,
             "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
@@ -796,156 +508,104 @@ impl Language {
     }
 }
 
-impl std::fmt::Display for Language {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            Self::Rust => "rust",
-            Self::TypeScript => "typescript",
-            Self::JavaScript => "javascript",
-            Self::Python => "python",
-            Self::Go => "go",
-            Self::Java => "java",
-            Self::C => "c",
-            Self::Cpp => "cpp",
-            Self::Ruby => "ruby",
-            Self::Swift => "swift",
-            Self::Kotlin => "kotlin",
-            Self::Scala => "scala",
-            Self::Zig => "zig",
-            Self::Lua => "lua",
-            Self::Bash => "bash",
-            Self::CSharp => "csharp",
-            Self::Php => "php",
-            Self::Haskell => "haskell",
-            Self::Elixir => "elixir",
-            Self::Dart => "dart",
-            Self::Sql => "sql",
-            Self::Hcl => "hcl",
-            Self::Protobuf => "protobuf",
-            Self::Html => "html",
-            Self::Css => "css",
-            Self::Scss => "scss",
-            Self::Vue => "vue",
-            Self::GraphQl => "graphql",
-            Self::CMake => "cmake",
-            Self::Dockerfile => "dockerfile",
-            Self::Xml => "xml",
-            Self::ObjectiveC => "objectivec",
-            Self::Perl => "perl",
-            Self::Julia => "julia",
-            Self::Nix => "nix",
-            Self::OCaml => "ocaml",
-            Self::Groovy => "groovy",
-            Self::Clojure => "clojure",
-            Self::CommonLisp => "commonlisp",
-            Self::Erlang => "erlang",
-            Self::FSharp => "fsharp",
-            Self::Fortran => "fortran",
-            Self::PowerShell => "powershell",
-            Self::R => "r",
-            Self::Matlab => "matlab",
-            Self::DLang => "d",
-            Self::Fish => "fish",
-            Self::Zsh => "zsh",
-            Self::Luau => "luau",
-            Self::Scheme => "scheme",
-            Self::Racket => "racket",
-            Self::Elm => "elm",
-            Self::Glsl => "glsl",
-            Self::Hlsl => "hlsl",
-            Self::Svelte => "svelte",
-            Self::Astro => "astro",
-            Self::Makefile => "makefile",
-            Self::Ini => "ini",
-            Self::Nginx => "nginx",
-            Self::Prisma => "prisma",
-            Self::Rst => "rst",
-            Self::Toml => "toml",
-            Self::Yaml => "yaml",
-            Self::Json => "json",
-            Self::Markdown => "markdown",
-            Self::Unknown => "unknown",
-        };
-        write!(f, "{name}")
-    }
+macro_rules! define_language_wire_names {
+    ($($variant:ident => $wire:literal),* $(,)?) => {
+        impl Language {
+            /// Canonical wire name accepted by `--lang`, JSON serialization, and storage.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)*
+                }
+            }
+        }
+
+        impl std::fmt::Display for Language {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for Language {
+            type Err = ();
+
+            /// Parse a language string (as produced by `Display`) back into the enum.
+            fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+                match s {
+                    $($wire => Ok(Self::$variant),)*
+                    _ => Err(()),
+                }
+            }
+        }
+    };
 }
 
-impl std::str::FromStr for Language {
-    type Err = ();
-
-    /// Parse a language string (as produced by `Display`) back into the enum.
-    /// Returns `Language::Unknown` on unrecognized input (via `Err(())`).
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
-            "rust" => Ok(Self::Rust),
-            "typescript" => Ok(Self::TypeScript),
-            "javascript" => Ok(Self::JavaScript),
-            "python" => Ok(Self::Python),
-            "go" => Ok(Self::Go),
-            "java" => Ok(Self::Java),
-            "c" => Ok(Self::C),
-            "cpp" => Ok(Self::Cpp),
-            "ruby" => Ok(Self::Ruby),
-            "swift" => Ok(Self::Swift),
-            "kotlin" => Ok(Self::Kotlin),
-            "scala" => Ok(Self::Scala),
-            "zig" => Ok(Self::Zig),
-            "lua" => Ok(Self::Lua),
-            "bash" => Ok(Self::Bash),
-            "csharp" => Ok(Self::CSharp),
-            "php" => Ok(Self::Php),
-            "haskell" => Ok(Self::Haskell),
-            "elixir" => Ok(Self::Elixir),
-            "dart" => Ok(Self::Dart),
-            "sql" => Ok(Self::Sql),
-            "hcl" => Ok(Self::Hcl),
-            "protobuf" => Ok(Self::Protobuf),
-            "html" => Ok(Self::Html),
-            "css" => Ok(Self::Css),
-            "scss" => Ok(Self::Scss),
-            "vue" => Ok(Self::Vue),
-            "graphql" => Ok(Self::GraphQl),
-            "cmake" => Ok(Self::CMake),
-            "dockerfile" => Ok(Self::Dockerfile),
-            "xml" => Ok(Self::Xml),
-            "objectivec" => Ok(Self::ObjectiveC),
-            "perl" => Ok(Self::Perl),
-            "julia" => Ok(Self::Julia),
-            "nix" => Ok(Self::Nix),
-            "ocaml" => Ok(Self::OCaml),
-            "groovy" => Ok(Self::Groovy),
-            "clojure" => Ok(Self::Clojure),
-            "commonlisp" => Ok(Self::CommonLisp),
-            "erlang" => Ok(Self::Erlang),
-            "fsharp" => Ok(Self::FSharp),
-            "fortran" => Ok(Self::Fortran),
-            "powershell" => Ok(Self::PowerShell),
-            "r" => Ok(Self::R),
-            "matlab" => Ok(Self::Matlab),
-            "d" => Ok(Self::DLang),
-            "fish" => Ok(Self::Fish),
-            "zsh" => Ok(Self::Zsh),
-            "luau" => Ok(Self::Luau),
-            "scheme" => Ok(Self::Scheme),
-            "racket" => Ok(Self::Racket),
-            "elm" => Ok(Self::Elm),
-            "glsl" => Ok(Self::Glsl),
-            "hlsl" => Ok(Self::Hlsl),
-            "svelte" => Ok(Self::Svelte),
-            "astro" => Ok(Self::Astro),
-            "makefile" => Ok(Self::Makefile),
-            "ini" => Ok(Self::Ini),
-            "nginx" => Ok(Self::Nginx),
-            "prisma" => Ok(Self::Prisma),
-            "rst" => Ok(Self::Rst),
-            "toml" => Ok(Self::Toml),
-            "yaml" => Ok(Self::Yaml),
-            "json" => Ok(Self::Json),
-            "markdown" => Ok(Self::Markdown),
-            "unknown" => Ok(Self::Unknown),
-            _ => Err(()),
-        }
-    }
+define_language_wire_names! {
+    Rust => "rust",
+    TypeScript => "typescript",
+    JavaScript => "javascript",
+    Python => "python",
+    Go => "go",
+    Java => "java",
+    C => "c",
+    Cpp => "cpp",
+    Ruby => "ruby",
+    Swift => "swift",
+    Kotlin => "kotlin",
+    Scala => "scala",
+    Zig => "zig",
+    Lua => "lua",
+    Bash => "bash",
+    CSharp => "csharp",
+    Php => "php",
+    Haskell => "haskell",
+    Elixir => "elixir",
+    Dart => "dart",
+    Sql => "sql",
+    Hcl => "hcl",
+    Protobuf => "protobuf",
+    Html => "html",
+    Css => "css",
+    Scss => "scss",
+    Vue => "vue",
+    GraphQl => "graphql",
+    CMake => "cmake",
+    Dockerfile => "dockerfile",
+    Xml => "xml",
+    ObjectiveC => "objectivec",
+    Perl => "perl",
+    Julia => "julia",
+    Nix => "nix",
+    OCaml => "ocaml",
+    Groovy => "groovy",
+    Clojure => "clojure",
+    CommonLisp => "commonlisp",
+    Erlang => "erlang",
+    FSharp => "fsharp",
+    Fortran => "fortran",
+    PowerShell => "powershell",
+    R => "r",
+    Matlab => "matlab",
+    DLang => "d",
+    Fish => "fish",
+    Zsh => "zsh",
+    Luau => "luau",
+    Scheme => "scheme",
+    Racket => "racket",
+    Elm => "elm",
+    Glsl => "glsl",
+    Hlsl => "hlsl",
+    Svelte => "svelte",
+    Astro => "astro",
+    Makefile => "makefile",
+    Ini => "ini",
+    Nginx => "nginx",
+    Prisma => "prisma",
+    Rst => "rst",
+    Toml => "toml",
+    Yaml => "yaml",
+    Json => "json",
+    Markdown => "markdown",
+    Unknown => "unknown",
 }
 
 impl Serialize for Language {
@@ -995,9 +655,10 @@ pub enum SymbolType {
     Block,
 }
 
-impl std::fmt::Display for SymbolType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
+impl SymbolType {
+    /// Canonical wire name for this symbol type.
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Function => "function",
             Self::Method => "method",
             Self::Class => "class",
@@ -1010,8 +671,13 @@ impl std::fmt::Display for SymbolType {
             Self::Variable => "variable",
             Self::Module => "module",
             Self::Block => "block",
-        };
-        write!(f, "{name}")
+        }
+    }
+}
+
+impl std::fmt::Display for SymbolType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -2002,8 +1668,7 @@ mod tests {
     }
 
     fn glob_memoized(pattern: &str, text: &str) -> bool {
-        let mut matcher = GlobMatcher::new(pattern.as_bytes(), text.as_bytes());
-        matcher.matches(0, 0)
+        crate::glob::matches_raw_bytes(pattern.as_bytes(), text.as_bytes())
     }
 
     /// Every string of length <= max_len over the given symbols.

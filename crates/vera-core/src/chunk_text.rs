@@ -4,12 +4,14 @@
 //! benefit from a richer representation that includes path, symbol, and light
 //! structural hints. Keep the heuristics simple and deterministic.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::types::{Chunk, SymbolType};
 
 const MAX_METADATA_VALUE_CHARS: usize = 240;
 const MAX_METADATA_TOKEN_CHARS: usize = 80;
+const MAX_IMPORTS_IN_METADATA: usize = 12;
 
 /// Build the structured text used for semantic embeddings.
 ///
@@ -41,10 +43,16 @@ pub fn build_bm25_text(chunk: &Chunk) -> String {
 }
 
 fn build_structured_text(chunk: &Chunk, max_bytes: usize) -> String {
-    let mut parts = Vec::new();
+    let mut parts = Vec::with_capacity(12);
     let filename = file_name(&chunk.file_path);
     let path_tokens = normalize_path_tokens(&chunk.file_path);
-    let signature = extract_signature(chunk);
+    let lines: Vec<&str> = chunk.content.lines().collect();
+    let sig_idx = if chunk.language.is_document_like() {
+        None
+    } else {
+        signature_start_index(chunk, &lines)
+    };
+    let signature = sig_idx.and_then(|start| extract_signature(&lines, start));
 
     parts.push(format!("Language: {}", chunk.language));
     parts.push(format!("Path: {path_tokens}"));
@@ -58,7 +66,7 @@ fn build_structured_text(chunk: &Chunk, max_bytes: usize) -> String {
         parts.push(format!("Signature: {signature}"));
     }
 
-    if let Some(summary) = extract_summary(chunk) {
+    if let Some(summary) = extract_summary(chunk, &lines, sig_idx) {
         parts.push(format!("Summary: {summary}"));
     }
 
@@ -71,17 +79,17 @@ fn build_structured_text(chunk: &Chunk, max_bytes: usize) -> String {
         parts.push(format!("Returns: {return_type}"));
     }
 
-    let imports = extract_imports(chunk);
+    let imports = extract_imports(&lines);
     if !imports.is_empty() {
         parts.push(format!("Imports: {}", imports.join(", ")));
     }
 
-    let calls = extract_calls(chunk);
+    let calls = extract_calls(chunk, &lines);
     if !calls.is_empty() {
         parts.push(format!("Calls: {}", calls.join(", ")));
     }
 
-    let flow_hints = extract_flow_hints(chunk);
+    let flow_hints = extract_flow_hints(&chunk.content);
     if !flow_hints.is_empty() {
         parts.push(format!("Flow: {}", flow_hints.join(", ")));
     }
@@ -95,28 +103,37 @@ fn build_structured_text(chunk: &Chunk, max_bytes: usize) -> String {
     // Strip embedded data blobs (hex arrays, base85 fonts, numeric tables)
     // before applying the byte budget so the token budget is spent on
     // semantically meaningful code.
-    let collapsed = collapse_data_lines(&chunk.content);
+    let collapsed = collapse_data_lines_cow(&chunk.content, &lines);
 
-    // When a byte budget is set, truncate the code content so the total
-    // (metadata header + code) fits. Metadata is kept intact since it's
-    // small and high-value for retrieval; only the code body is trimmed.
-    let content = if max_bytes > 0 {
-        let header = parts.join("\n");
-        // header + "\n" + "Code:\n" = overhead before the actual content
-        let overhead = header.len() + 1 + label.len() + 2;
+    // Measure header length without joining `parts` twice.
+    let header_len: usize =
+        parts.iter().map(String::len).sum::<usize>() + parts.len().saturating_sub(1);
+    let content_slice: &str = if max_bytes > 0 {
+        // header + "\n" + "{label}:\n" = overhead before the actual content
+        let overhead = header_len + 1 + label.len() + 2;
         let content_budget = max_bytes.saturating_sub(overhead);
         if content_budget == 0 {
-            String::new()
+            ""
         } else {
-            truncate_at_line_boundary(&collapsed, content_budget)
+            truncate_slice_at_line_boundary(collapsed.as_ref(), content_budget)
         }
     } else {
-        collapsed
+        collapsed.as_ref()
     };
 
-    parts.push(format!("{label}:\n{content}"));
+    let total_len = header_len + 1 + label.len() + 2 + content_slice.len();
+    let mut structured = String::with_capacity(total_len);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            structured.push('\n');
+        }
+        structured.push_str(part);
+    }
+    structured.push('\n');
+    structured.push_str(label);
+    structured.push_str(":\n");
+    structured.push_str(content_slice);
 
-    let structured = parts.join("\n");
     if max_bytes > 0 && structured.len() > max_bytes {
         truncate_at_line_boundary(&structured, max_bytes)
     } else {
@@ -124,17 +141,25 @@ fn build_structured_text(chunk: &Chunk, max_bytes: usize) -> String {
     }
 }
 
+/// Slice `text` to at most `max_bytes`, cutting at the last newline boundary
+/// that fits (preserving a line that ends right at `text.as_bytes()[floor] == b'\n'`).
+fn truncate_slice_at_line_boundary(text: &str, max_bytes: usize) -> &str {
+    if max_bytes == 0 || text.len() <= max_bytes {
+        return text;
+    }
+    let floor = text.floor_char_boundary(max_bytes);
+    let end = if text.as_bytes().get(floor) == Some(&b'\n') {
+        floor
+    } else {
+        text[..floor].rfind('\n').unwrap_or(floor)
+    };
+    &text[..end]
+}
+
 /// Truncate `text` to at most `max_bytes`, cutting at the last newline
 /// boundary that fits. Returns the full string when it already fits.
 fn truncate_at_line_boundary(text: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || text.len() <= max_bytes {
-        return text.to_string();
-    }
-    // Find the last newline at or before the byte budget.
-    let floor = floor_char_boundary(text, max_bytes);
-    let cut = &text[..floor];
-    let end = cut.rfind('\n').unwrap_or(floor);
-    text[..end].to_string()
+    truncate_slice_at_line_boundary(text, max_bytes).to_string()
 }
 
 fn symbol_line(chunk: &Chunk) -> Option<String> {
@@ -191,14 +216,7 @@ pub(crate) fn normalize_path_tokens(path: &str) -> String {
     }
 }
 
-fn extract_signature(chunk: &Chunk) -> Option<String> {
-    if chunk.language.is_document_like() {
-        return None;
-    }
-
-    let lines: Vec<&str> = chunk.content.lines().collect();
-    let start = signature_start_index(chunk, &lines)?;
-
+fn extract_signature(lines: &[&str], start: usize) -> Option<String> {
     let mut signature = String::new();
     let mut paren_balance = 0i32;
 
@@ -228,12 +246,11 @@ fn extract_signature(chunk: &Chunk) -> Option<String> {
     (!signature.is_empty()).then_some(signature)
 }
 
-fn extract_summary(chunk: &Chunk) -> Option<String> {
+fn extract_summary(chunk: &Chunk, lines: &[&str], signature_idx: Option<usize>) -> Option<String> {
     if chunk.language.is_document_like() {
-        let line = chunk
-            .content
-            .lines()
-            .map(str::trim)
+        let line = lines
+            .iter()
+            .map(|l| l.trim())
             .find(|line| !line.is_empty())?;
         return Some(
             line.trim_start_matches('#')
@@ -246,34 +263,50 @@ fn extract_summary(chunk: &Chunk) -> Option<String> {
         .map(|line| abbreviate_middle(&line, MAX_METADATA_VALUE_CHARS));
     }
 
-    let lines: Vec<&str> = chunk.content.lines().collect();
-    let signature_idx = signature_start_index(chunk, &lines)?;
+    let signature_idx = signature_idx?;
 
     let mut summary_lines = Vec::new();
-    let mut in_block_string = false;
+    let mut in_block_string: Option<&'static str> = None;
 
     for line in lines.iter().skip(signature_idx + 1).take(6) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            if !summary_lines.is_empty() {
+            if !summary_lines.is_empty() && in_block_string.is_none() {
                 break;
             }
             continue;
         }
 
-        let is_triple_quote = trimmed.starts_with("\"\"\"")
-            || trimmed.starts_with("'''")
-            || trimmed.ends_with("\"\"\"")
-            || trimmed.ends_with("'''");
-
-        if in_block_string || is_triple_quote {
+        if let Some(delim) = in_block_string {
+            let closes = trimmed.ends_with(delim);
             let cleaned = trimmed.trim_matches('"').trim_matches('\'').trim();
             if !cleaned.is_empty() {
                 summary_lines.push(cleaned.to_string());
             }
-            if is_triple_quote {
-                in_block_string = !in_block_string;
+            if closes {
+                break;
             }
+            continue;
+        }
+
+        let opener = if trimmed.starts_with("\"\"\"") {
+            Some("\"\"\"")
+        } else if trimmed.starts_with("'''") {
+            Some("'''")
+        } else {
+            None
+        };
+
+        if let Some(delim) = opener {
+            let single_line = trimmed.len() >= delim.len() * 2 && trimmed.ends_with(delim);
+            let cleaned = trimmed.trim_matches('"').trim_matches('\'').trim();
+            if !cleaned.is_empty() {
+                summary_lines.push(cleaned.to_string());
+            }
+            if single_line {
+                break;
+            }
+            in_block_string = Some(delim);
             continue;
         }
 
@@ -347,10 +380,10 @@ fn extract_return_type(signature: Option<&str>) -> Option<String> {
     None
 }
 
-fn extract_imports(chunk: &Chunk) -> Vec<String> {
+fn extract_imports(lines: &[&str]) -> Vec<String> {
     let mut imports = BTreeSet::new();
 
-    for line in chunk.content.lines() {
+    for line in lines {
         let trimmed = line.trim();
         let remainder = if let Some(rest) = trimmed.strip_prefix("use ") {
             Some(rest)
@@ -383,57 +416,59 @@ fn extract_imports(chunk: &Chunk) -> Vec<String> {
         }
     }
 
-    imports.into_iter().collect()
+    imports.into_iter().take(MAX_IMPORTS_IN_METADATA).collect()
 }
 
-fn extract_calls(chunk: &Chunk) -> Vec<String> {
+fn extract_calls(chunk: &Chunk, lines: &[&str]) -> Vec<String> {
     let mut calls = BTreeSet::new();
     let symbol_name = chunk.symbol_name.as_deref().unwrap_or_default();
 
-    for line in chunk.content.lines() {
+    for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() || looks_like_comment(trimmed) {
             continue;
         }
 
-        for (idx, ch) in trimmed.char_indices() {
-            if ch != '(' || idx == 0 {
+        let bytes = trimmed.as_bytes();
+        for (idx, &byte) in bytes.iter().enumerate() {
+            if byte != b'(' || idx == 0 {
                 continue;
             }
 
-            let candidate = trimmed[..idx]
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '!'))
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>();
-
-            if candidate.is_empty() {
+            let mut start = idx;
+            while start > 0 {
+                let prev = bytes[start - 1];
+                if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b':' | b'.' | b'!') {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if start == idx {
                 continue;
             }
 
+            let candidate = &trimmed[start..idx];
             let short = candidate
                 .trim_end_matches('!')
                 .rsplit([':', '.'])
                 .next()
-                .unwrap_or(candidate.as_str());
+                .unwrap_or(candidate);
 
             if short.is_empty()
                 || short == symbol_name
                 || is_call_keyword(short)
-                || short.chars().all(|c| c.is_ascii_uppercase())
+                || short.bytes().all(|b| b.is_ascii_uppercase())
             {
                 continue;
             }
 
             let normalized = if candidate.contains('.') {
-                short.to_string()
+                short
             } else {
-                candidate.trim_end_matches('!').to_string()
+                candidate.trim_end_matches('!')
             };
-            let normalized = abbreviate_middle(&normalized, MAX_METADATA_TOKEN_CHARS);
+            let normalized = abbreviate_middle(normalized, MAX_METADATA_TOKEN_CHARS);
             if !normalized.is_empty() {
                 calls.insert(normalized);
             }
@@ -446,6 +481,10 @@ fn extract_calls(chunk: &Chunk) -> Vec<String> {
 fn abbreviate_middle(value: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
+    }
+    // UTF-8 byte length is always >= Unicode scalar count.
+    if value.len() <= max_chars {
+        return value.to_string();
     }
 
     let chars: Vec<char> = value.chars().collect();
@@ -466,30 +505,33 @@ fn abbreviate_middle(value: &str, max_chars: usize) -> String {
     format!("{head}...{tail}")
 }
 
-fn floor_char_boundary(s: &str, mut i: usize) -> usize {
-    if i >= s.len() {
-        return s.len();
+/// Case-insensitive ASCII substring search without allocating a lowercased copy.
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let ned = needle.as_bytes();
+    if ned.is_empty() {
+        return true;
     }
-    while !s.is_char_boundary(i) {
-        i -= 1;
+    if hay.len() < ned.len() {
+        return false;
     }
-    i
+    hay.windows(ned.len())
+        .any(|window| window.eq_ignore_ascii_case(ned))
 }
 
-fn extract_flow_hints(chunk: &Chunk) -> Vec<&'static str> {
-    let content = chunk.content.to_ascii_lowercase();
+fn extract_flow_hints(content: &str) -> Vec<&'static str> {
     let mut hints = Vec::new();
 
     if ["if ", " else", "match ", "switch ", "case "]
         .iter()
-        .any(|needle| content.contains(needle))
+        .any(|needle| contains_ascii_ignore_case(content, needle))
     {
         hints.push("branches");
     }
 
     if ["for ", "while ", "loop ", ".iter(", ".map(", ".filter("]
         .iter()
-        .any(|needle| content.contains(needle))
+        .any(|needle| contains_ascii_ignore_case(content, needle))
     {
         hints.push("loops");
     }
@@ -498,7 +540,7 @@ fn extract_flow_hints(chunk: &Chunk) -> Vec<&'static str> {
         "try", "catch", "except", "raise", "throw", "err(", "result<", "bail!", "panic!", "abort(",
     ]
     .iter()
-    .any(|needle| content.contains(needle))
+    .any(|needle| contains_ascii_ignore_case(content, needle))
     {
         hints.push("error handling");
     }
@@ -591,14 +633,34 @@ fn strip_comment_markers(line: &str) -> &str {
 const MIN_DATA_RUN: usize = 4;
 
 /// Collapse runs of data-dense lines (hex arrays, base85/base64 strings,
-/// numeric lookup tables) into short placeholders. These lines waste
-/// embedding tokens with zero semantic value for code search.
-fn collapse_data_lines(content: &str) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut result = Vec::with_capacity(lines.len());
-    let mut i = 0;
+/// numeric lookup tables) into short placeholders, borrowing `content`
+/// directly when no qualifying run is present.
+fn collapse_data_lines_cow<'a>(content: &'a str, lines: &[&str]) -> Cow<'a, str> {
+    // Fast scan: if no run of >= MIN_DATA_RUN consecutive data lines exists,
+    // return the original content with zero allocations.
+    let mut run = 0usize;
+    let mut has_data_run = false;
+    for line in lines {
+        if is_data_line(line) {
+            run += 1;
+            if run >= MIN_DATA_RUN {
+                has_data_run = true;
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    if !has_data_run {
+        return Cow::Borrowed(content);
+    }
 
+    let mut result = String::with_capacity(content.len());
+    let mut i = 0;
     while i < lines.len() {
+        if i > 0 {
+            result.push('\n');
+        }
         if is_data_line(lines[i]) {
             let run_start = i;
             while i < lines.len() && is_data_line(lines[i]) {
@@ -606,27 +668,34 @@ fn collapse_data_lines(content: &str) -> String {
             }
             let run_len = i - run_start;
             if run_len >= MIN_DATA_RUN {
-                result.push(format!("[{run_len} lines of data]"));
+                use std::fmt::Write;
+                let _ = write!(result, "[{run_len} lines of data]");
             } else {
-                for item in lines.iter().take(i).skip(run_start) {
-                    result.push(item.to_string());
+                for (offset, item) in lines[run_start..i].iter().enumerate() {
+                    if offset > 0 {
+                        result.push('\n');
+                    }
+                    result.push_str(item);
                 }
             }
         } else {
-            result.push(lines[i].to_string());
+            result.push_str(lines[i]);
             i += 1;
         }
     }
 
-    result.join("\n")
+    Cow::Owned(result)
 }
 
-/// A line is considered "data" if it's at least 40 characters and contains
-/// at most one identifier (4+ consecutive alphabetic characters). The
-/// threshold of 4 avoids false positives from hex literals (`0xFF` produces
-/// a 3-char alpha run `xFF`). This catches hex arrays, encoded strings
-/// (base85/base64 blobs), and numeric tables while leaving normal code
-/// untouched.
+#[cfg(test)]
+fn collapse_data_lines(content: &str) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    collapse_data_lines_cow(content, &lines).into_owned()
+}
+
+/// A line is considered "data" if it's at least 40 ASCII characters, contains
+/// no non-ASCII alphabetic prose (e.g. CJK/Cyrillic comments or docs), and
+/// contains at most one identifier (4+ consecutive alphabetic characters).
 fn is_data_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.len() < 40 {
@@ -634,8 +703,13 @@ fn is_data_line(line: &str) -> bool {
     }
     let mut identifiers = 0usize;
     let mut alpha_run = 0usize;
+    let mut char_count = 0usize;
     for c in trimmed.chars() {
-        if c.is_alphabetic() {
+        char_count += 1;
+        if !c.is_ascii() && c.is_alphabetic() {
+            return false;
+        }
+        if c.is_ascii_alphabetic() {
             alpha_run += 1;
         } else {
             if alpha_run >= 4 {
@@ -643,6 +717,9 @@ fn is_data_line(line: &str) -> bool {
             }
             alpha_run = 0;
         }
+    }
+    if char_count < 40 {
+        return false;
     }
     if alpha_run >= 4 {
         identifiers += 1;
@@ -684,84 +761,61 @@ fn is_call_keyword(candidate: &str) -> bool {
 /// Example: code containing `parseConfig` and `get_user_by_id` produces
 /// "parse config get user by id".
 fn extract_split_identifiers(content: &str) -> String {
-    use std::collections::BTreeSet;
-
     let mut sub_tokens = BTreeSet::new();
 
     for token in content
         .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
         .filter(|t| t.len() >= 4)
     {
-        let parts = split_identifier(token);
-        if parts.len() >= 2 {
-            for part in &parts {
-                if part.len() >= 2 {
-                    sub_tokens.insert(part.to_ascii_lowercase());
-                }
+        for_each_identifier_part(token, |part| {
+            if part.len() >= 2 {
+                sub_tokens.insert(part.to_ascii_lowercase());
             }
-        }
+        });
     }
 
     sub_tokens.into_iter().collect::<Vec<_>>().join(" ")
 }
 
-/// Split a single identifier into sub-tokens via camelCase/PascalCase or
-/// snake_case boundaries. Returns the parts (lowercased). Returns a single
-/// element if no split is possible.
-///
-/// Examples:
-///   "parseConfig"      -> ["parse", "config"]
-///   "XMLParser"        -> ["xml", "parser"]
-///   "get_user_by_id"   -> ["get", "user", "by", "id"]
-///   "simple"           -> ["simple"]
-pub(crate) fn split_identifier(token: &str) -> Vec<String> {
-    // snake_case: split on underscores.
+/// Invoke `emit` for each sub-part of an ASCII identifier when it splits into
+/// at least 2 parts (avoiding intermediate `Vec<String>` allocations).
+fn for_each_identifier_part(token: &str, mut emit: impl FnMut(&str)) {
     if token.contains('_') {
-        return token
-            .split('_')
-            .filter(|p| !p.is_empty())
-            .map(|p| p.to_ascii_lowercase())
-            .collect();
+        let mut count = 0usize;
+        let mut first = "";
+        for part in token.split('_').filter(|p| !p.is_empty()) {
+            count += 1;
+            if count == 1 {
+                first = part;
+            } else {
+                if count == 2 {
+                    emit(first);
+                }
+                emit(part);
+            }
+        }
+        return;
     }
 
-    // camelCase / PascalCase: split on case transitions.
-    let chars: Vec<char> = token.chars().collect();
-    let mut parts = Vec::new();
-    let mut start = 0;
-
-    for i in 1..chars.len() {
-        let split = if chars[i].is_uppercase() && chars[i - 1].is_lowercase() {
-            // aB -> a | B
-            true
-        } else if i + 1 < chars.len()
-            && chars[i].is_uppercase()
-            && chars[i - 1].is_uppercase()
-            && chars[i + 1].is_lowercase()
-        {
-            // ABc -> A | Bc (end of acronym)
-            true
-        } else {
-            false
-        };
-
+    let bytes = token.as_bytes();
+    let mut start = 0usize;
+    let mut emitted_any = false;
+    for i in 1..bytes.len() {
+        let split = (bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase())
+            || (i + 1 < bytes.len()
+                && bytes[i].is_ascii_uppercase()
+                && bytes[i - 1].is_ascii_uppercase()
+                && bytes[i + 1].is_ascii_lowercase());
         if split {
-            let part: String = chars[start..i].iter().collect();
-            if !part.is_empty() {
-                parts.push(part.to_ascii_lowercase());
+            if i > start {
+                emit(&token[start..i]);
+                emitted_any = true;
             }
             start = i;
         }
     }
-
-    let last: String = chars[start..].iter().collect();
-    if !last.is_empty() {
-        parts.push(last.to_ascii_lowercase());
-    }
-
-    if parts.len() < 2 {
-        vec![token.to_ascii_lowercase()]
-    } else {
-        parts
+    if emitted_any && start < bytes.len() {
+        emit(&token[start..]);
     }
 }
 
@@ -1006,5 +1060,50 @@ pub fn authenticate(user: &str, password: &str) -> Result<Token> {\n\
             !text.contains("0xFF"),
             "embedding text should not contain raw hex data"
         );
+    }
+
+    #[test]
+    fn single_line_python_docstring_does_not_swallow_function_body() {
+        let chunk = Chunk {
+            id: "auth.py:0".to_string(),
+            file_path: "auth.py".to_string(),
+            line_start: 1,
+            line_end: 4,
+            content: "def verify(token):\n    \"\"\"Verify user credentials.\"\"\"\n    secret = lookup(token)\n    return secret is not None\n".to_string(),
+            language: Language::Python,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("verify".to_string()),
+            part_index: None,
+        };
+        let text = build_embedding_text(&chunk);
+        let summary = text
+            .lines()
+            .find(|l| l.starts_with("Summary:"))
+            .expect("Summary line should exist");
+        assert_eq!(summary, "Summary: Verify user credentials.");
+        assert!(!summary.contains("lookup"));
+    }
+
+    #[test]
+    fn extract_imports_is_capped_and_cjk_prose_is_not_collapsed() {
+        let many_imports = (0..40)
+            .map(|i| format!("use crate::mod_{i}::Item{i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines: Vec<&str> = many_imports.lines().collect();
+        assert_eq!(extract_imports(&lines).len(), MAX_IMPORTS_IN_METADATA);
+
+        let cjk = (0..6)
+            .map(|_| "这是中文技术文档的说明文字，用于验证不会误判为嵌入式数据表。")
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(collapse_data_lines(&cjk), cjk);
+    }
+
+    #[test]
+    fn truncate_at_line_boundary_preserves_exact_newline_fit() {
+        let text = "line1\nline2\nline3";
+        // Exact length of "line1\nline2" is 11, where byte 11 is '\n'.
+        assert_eq!(truncate_at_line_boundary(text, 11), "line1\nline2");
     }
 }

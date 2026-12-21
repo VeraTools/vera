@@ -6,6 +6,23 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+/// Build a `git` command rooted at `cwd` with inherited repo-targeting `GIT_*`
+/// environment variables scrubbed and optional index locks disabled.
+pub(crate) fn git_command(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(cwd).env("GIT_OPTIONAL_LOCKS", "0");
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+}
+
 /// Restrict a command to files selected from git state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitScope {
@@ -28,10 +45,10 @@ pub fn resolve_scope(index_root: &Path, scope: &GitScope) -> Result<HashSet<Stri
     let toplevel = layout.toplevel.as_path();
 
     let files = match scope {
-        GitScope::Changed => resolve_changed_files(toplevel)?,
+        GitScope::Changed => resolve_changed_files(toplevel, &layout.prefix)?,
         GitScope::Since(rev) => {
             validate_revision(rev)?;
-            resolve_diff_files(toplevel, rev)?
+            resolve_diff_files(toplevel, rev, &layout.prefix)?
         }
         GitScope::Base(rev) => {
             validate_revision(rev)?;
@@ -40,7 +57,7 @@ pub fn resolve_scope(index_root: &Path, scope: &GitScope) -> Result<HashSet<Stri
             if merge_base.is_empty() {
                 bail!("git merge-base returned an empty revision for {rev}");
             }
-            resolve_diff_files(toplevel, merge_base)?
+            resolve_diff_files(toplevel, merge_base, &layout.prefix)?
         }
     };
 
@@ -115,10 +132,11 @@ fn validate_revision(rev: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_changed_files(toplevel: &Path) -> Result<HashSet<String>> {
+fn resolve_changed_files(toplevel: &Path, prefix: &str) -> Result<HashSet<String>> {
     let mut files = HashSet::new();
-    for args in [
-        vec![
+    let base_commands: [&[&str]; 3] = [
+        &[
+            "--literal-pathspecs",
             "diff",
             "--name-only",
             "-z",
@@ -126,33 +144,53 @@ fn resolve_changed_files(toplevel: &Path) -> Result<HashSet<String>> {
             "--cached",
             "--",
         ],
-        vec!["diff", "--name-only", "-z", "--diff-filter=ACMRTUXB", "--"],
-        vec!["ls-files", "--others", "--exclude-standard", "-z", "--"],
-    ] {
-        files.extend(parse_git_paths(&run_git(toplevel, &args)?));
-    }
-    Ok(files)
-}
-
-fn resolve_diff_files(toplevel: &Path, revision: &str) -> Result<HashSet<String>> {
-    let output = run_git(
-        toplevel,
         &[
+            "--literal-pathspecs",
             "diff",
             "--name-only",
             "-z",
             "--diff-filter=ACMRTUXB",
-            revision,
             "--",
         ],
-    )?;
-    Ok(parse_git_paths(&output))
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ],
+    ];
+    for base in base_commands {
+        let mut args: Vec<&str> = base.to_vec();
+        if !prefix.is_empty() {
+            args.push(prefix);
+        }
+        files.extend(parse_git_paths_bytes(&run_git_bytes(toplevel, &args)?));
+    }
+    Ok(files)
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+fn resolve_diff_files(toplevel: &Path, revision: &str, prefix: &str) -> Result<HashSet<String>> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--name-only",
+        "-z",
+        "--diff-filter=ACMRTUXB",
+        revision,
+        "--",
+    ];
+    if !prefix.is_empty() {
+        args.push(prefix);
+    }
+    let output = run_git_bytes(toplevel, &args)?;
+    Ok(parse_git_paths_bytes(&output))
+}
+
+fn run_git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = git_command(cwd)
         .args(args)
-        .current_dir(cwd)
         .output()
         .with_context(|| format!("failed to run git {}", args.join(" ")))?;
 
@@ -170,16 +208,26 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
         bail!(details);
     }
 
-    String::from_utf8(output.stdout)
+    Ok(output.stdout)
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
+    let stdout = run_git_bytes(cwd, args)?;
+    String::from_utf8(stdout)
         .with_context(|| format!("git {} produced non-UTF-8 output", args.join(" ")))
 }
 
-fn parse_git_paths(output: &str) -> HashSet<String> {
+fn parse_git_paths_bytes(output: &[u8]) -> HashSet<String> {
     output
-        .split('\0')
+        .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
-        .map(ToOwned::to_owned)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .collect()
+}
+
+#[cfg(test)]
+fn parse_git_paths(output: &str) -> HashSet<String> {
+    parse_git_paths_bytes(output.as_bytes())
 }
 
 // Git emits repository paths with `/`, while the index stores paths using the
