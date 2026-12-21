@@ -607,7 +607,7 @@ fn remove_skill_locations(locations: &[SkillLocation]) -> SkillRemoval {
         };
         let removed = installed
             && match remove_owned_skill_files(path) {
-                Ok(()) => true,
+                Ok(removed_all) => removed_all,
                 Err(error) => {
                     removal.failures.push(error.context(format!(
                         "failed to remove installed skill at {}",
@@ -687,17 +687,62 @@ fn is_vera_owned_skill_dir(dir: &Path) -> anyhow::Result<bool> {
     Ok(has_manifest || has_version)
 }
 
-fn remove_owned_skill_files(target_dir: &Path) -> anyhow::Result<()> {
+fn is_safe_relative_skill_path(rel: &str) -> bool {
+    let path = Path::new(rel);
+    !rel.is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+/// Return `true` if `root` or any path component between `root` and `rel` is a symlink.
+fn has_symlink_component(root: &Path, rel: &str) -> bool {
+    if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return true;
+    }
+    let mut cur = root.to_path_buf();
+    for component in Path::new(rel).components() {
+        cur.push(component);
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove Vera-owned skill files. Returns `Ok(true)` when the skill install was
+/// removed, or `Ok(false)` when user-edited or unverified files were preserved
+/// (keeping ownership markers in place so reinstall still recognizes the dir).
+fn remove_owned_skill_files(target_dir: &Path) -> anyhow::Result<bool> {
+    let manifest_exists = target_dir
+        .join(SKILL_MANIFEST_FILE)
+        .try_exists()
+        .unwrap_or(false);
     let manifest = load_skill_manifest(target_dir);
+    // If a manifest file exists on disk but could not be parsed, fail closed.
+    if manifest_exists && manifest.is_none() {
+        return Ok(false);
+    }
+
     let mut candidates: BTreeSet<String> = VERA_SKILL_FILES
         .iter()
         .map(|file| file.relative_path.to_string())
         .collect();
     if let Some(manifest) = &manifest {
-        candidates.extend(manifest.files.keys().cloned());
+        for key in manifest.files.keys() {
+            if is_safe_relative_skill_path(key) {
+                candidates.insert(key.clone());
+            }
+        }
     }
 
+    let mut preserved_any = false;
     for rel in candidates {
+        if !is_safe_relative_skill_path(&rel) || has_symlink_component(target_dir, &rel) {
+            preserved_any = true;
+            continue;
+        }
         let path = target_dir.join(&rel);
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -705,14 +750,27 @@ fn remove_owned_skill_files(target_dir: &Path) -> anyhow::Result<()> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        // If we have a recorded digest and the user edited the file, preserve it.
-        if let Some(expected_hash) = manifest.as_ref().and_then(|m| m.files.get(&rel))
-            && let Ok(bytes) = fs::read(&path)
-            && content_fingerprint(&bytes) != *expected_hash
-        {
-            continue;
+        // When a manifest exists, fail closed: delete only when the stored
+        // digest exists, the file is readable, and the content matches.
+        if let Some(manifest) = &manifest {
+            let Some(expected_hash) = manifest.files.get(&rel) else {
+                preserved_any = true;
+                continue;
+            };
+            let Ok(bytes) = fs::read(&path) else {
+                preserved_any = true;
+                continue;
+            };
+            if content_fingerprint(&bytes) != *expected_hash {
+                preserved_any = true;
+                continue;
+            }
         }
         fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
+    }
+
+    if preserved_any {
+        return Ok(false);
     }
 
     for meta_file in [".version", SKILL_MANIFEST_FILE] {
@@ -727,7 +785,7 @@ fn remove_owned_skill_files(target_dir: &Path) -> anyhow::Result<()> {
     // user-authored extra files remain intact, while still surfacing permission
     // errors when an empty directory cannot be removed.
     let refs_dir = target_dir.join("references");
-    if refs_dir.is_dir()
+    if fs::symlink_metadata(&refs_dir).is_ok_and(|m| m.is_dir())
         && let Err(err) = fs::remove_dir(&refs_dir)
         && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
     {
@@ -738,7 +796,7 @@ fn remove_owned_skill_files(target_dir: &Path) -> anyhow::Result<()> {
     {
         return Err(err).with_context(|| format!("failed to remove {}", target_dir.display()));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Remove every supported client/scope skill install under the given roots,
@@ -908,13 +966,13 @@ fn install_skill_to(target_dir: &Path) -> anyhow::Result<()> {
     let mut new_files = BTreeMap::new();
 
     for file in VERA_SKILL_FILES {
-        let path = target_dir.join(file.relative_path);
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if has_symlink_component(target_dir, file.relative_path) {
             bail!(
-                "refusing to overwrite symlinked skill file {}",
-                path.display()
+                "refusing to write through symlinked path under {}",
+                target_dir.display()
             );
         }
+        let path = target_dir.join(file.relative_path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -927,10 +985,14 @@ fn install_skill_to(target_dir: &Path) -> anyhow::Result<()> {
         );
     }
 
-    // Remove obsolete files from a previous Vera manifest only if unmodified.
+    // Remove obsolete files from a previous Vera manifest only if unmodified
+    // and strictly confined inside `target_dir` without symlink traversal.
     if let Some(prev) = previous_manifest {
         for (old_rel, old_hash) in prev.files {
-            if new_files.contains_key(&old_rel) {
+            if new_files.contains_key(&old_rel)
+                || !is_safe_relative_skill_path(&old_rel)
+                || has_symlink_component(target_dir, &old_rel)
+            {
                 continue;
             }
             let old_path = target_dir.join(&old_rel);
@@ -1017,7 +1079,7 @@ fn collect_client_install_statuses(
                 .copied()
                 .map(|scope| {
                     let path = skill_path_for(client, scope, cwd, home)?;
-                    let installed = is_vera_owned_skill_dir(&path).unwrap_or(false);
+                    let installed = is_vera_owned_skill_dir(&path)?;
                     let up_to_date = installed
                         && fs::read_to_string(path.join(".version"))
                             .unwrap_or_default()
@@ -1544,7 +1606,11 @@ fn refresh_vera_snippet_in_markdown(existing: &str) -> Option<String> {
     let trailing_whitespace = &section[section_without_trailing_whitespace.len()..];
     let mut replacement = adapt_line_endings(AGENTS_MD_SNIPPET.trim_end(), existing).into_owned();
     if trailing_whitespace.is_empty() {
-        replacement.push('\n');
+        replacement.push_str(if existing.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        });
     } else {
         replacement.push_str(trailing_whitespace);
     }

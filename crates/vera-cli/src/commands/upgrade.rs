@@ -236,9 +236,14 @@ fn verification_outcome(
         )),
         // Semver ignores `+build` metadata when comparing precedence, so
         // `1.0.0` vs `1.0.0+build` compares `Equal` and is NOT a newer release.
-        Some(Ordering::Equal) => VerificationOutcome::Mismatch(format!(
-            "upgrade did not advance version precedence: baseline {baseline} and installed {installed} have equal semver precedence"
-        )),
+        Some(Ordering::Equal) => {
+            let target = latest.unwrap_or("new version");
+            VerificationOutcome::Mismatch(format!(
+                "upgrade did not advance version precedence: baseline {baseline} and installed {installed} have equal semver precedence.\n\
+                 Hint: retry later, or install the {target} binary from \
+                 https://github.com/VeraTools/Vera/releases"
+            ))
+        }
         Some(Ordering::Greater) => VerificationOutcome::Confirmed,
         None => VerificationOutcome::Unknown,
     }

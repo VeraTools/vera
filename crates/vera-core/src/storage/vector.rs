@@ -1276,7 +1276,7 @@ impl VectorStore {
 
     /// Compare indexed IDs across the two databases, returning only coverage
     /// gaps. `None` means the vector database or its tables are missing.
-    pub(crate) fn coverage_gaps(
+    pub fn coverage_gaps(
         db_path: &Path,
         metadata_path: &Path,
     ) -> Result<Option<(Vec<String>, Vec<i64>)>> {

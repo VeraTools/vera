@@ -366,6 +366,9 @@ fn check_env_group_required(name: &'static str, keys: &[&'static str]) -> Doctor
     let mut check = check_env_group(name, keys);
     if matches!(check.status, CheckStatus::Warn) {
         check.status = CheckStatus::Fail;
+        check
+            .detail
+            .push_str(&format!(" (missing: {})", keys.join(", ")));
     }
     check
 }
@@ -642,39 +645,15 @@ fn probe_local_backend(
     let dependencies_ok = !matches!(dependencies_stage.status, CheckStatus::Fail);
     checks.push(dependencies_stage);
 
-    // When both session and tokenizer assets are present, run `probe_inference`
-    // once per model instead of creating two redundant ONNX sessions back-to-back.
-    let all_embed_present = missing_assets(
-        model_assets,
-        &[
-            "embedding-onnx",
-            "embedding-onnx-data",
-            "embedding-tokenizer",
-        ],
-    )
-    .is_empty();
-    let all_rerank_present =
-        missing_assets(model_assets, &["reranker-onnx", "reranker-tokenizer"]).is_empty();
-
-    let mut embed_inference_result: Option<anyhow::Result<()>> = None;
     let embedding_session_stage = if ort_ok && provider_ok && dependencies_ok {
         let missing = missing_assets(model_assets, &["embedding-onnx", "embedding-onnx-data"]);
         if missing.is_empty() {
-            let probe_res = if all_embed_present {
-                let res =
-                    vera_core::embedding::local_provider::LocalEmbeddingProvider::probe_inference(
-                        ep,
-                    );
-                let session_ok = res.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"));
-                embed_inference_result = Some(res);
-                session_ok
-            } else {
-                vera_core::embedding::local_provider::LocalEmbeddingProvider::probe_session(ep)
-            };
             result_check(
                 "probe-embedding-session",
                 "embedding session created".to_string(),
-                wrap_onnx_session_probe(probe_res),
+                wrap_onnx_session_probe(
+                    vera_core::embedding::local_provider::LocalEmbeddingProvider::probe_session(ep),
+                ),
             )
         } else {
             skipped_check(
@@ -690,22 +669,15 @@ fn probe_local_backend(
     };
     checks.push(embedding_session_stage);
 
-    let mut rerank_inference_result: Option<anyhow::Result<()>> = None;
     let reranker_session_stage = if ort_ok && provider_ok && dependencies_ok {
         let missing = missing_assets(model_assets, &["reranker-onnx"]);
         if missing.is_empty() {
-            let probe_res = if all_rerank_present {
-                let res = vera_core::retrieval::local_reranker::LocalReranker::probe_inference(ep);
-                let session_ok = res.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"));
-                rerank_inference_result = Some(res);
-                session_ok
-            } else {
-                vera_core::retrieval::local_reranker::LocalReranker::probe_session(ep)
-            };
             result_check(
                 "probe-reranker-session",
                 "reranker session created".to_string(),
-                wrap_onnx_session_probe(probe_res),
+                wrap_onnx_session_probe(
+                    vera_core::retrieval::local_reranker::LocalReranker::probe_session(ep),
+                ),
             )
         } else {
             skipped_check(
@@ -733,17 +705,13 @@ fn probe_local_backend(
             ],
         );
         if missing.is_empty() {
-            let embed_res = embed_inference_result.unwrap_or_else(|| {
+            let result =
                 vera_core::embedding::local_provider::LocalEmbeddingProvider::probe_inference(ep)
-            });
-            let rerank_res = rerank_inference_result.unwrap_or_else(|| {
-                vera_core::retrieval::local_reranker::LocalReranker::probe_inference(ep)
-            });
-            let result = embed_res
-                .map_err(|err| anyhow::anyhow!("embedding probe failed: {err}"))
-                .and_then(|_| {
-                    rerank_res.map_err(|err| anyhow::anyhow!("reranker probe failed: {err}"))
-                });
+                    .map_err(|err| anyhow::anyhow!("embedding probe failed: {err}"))
+                    .and_then(|_| {
+                        vera_core::retrieval::local_reranker::LocalReranker::probe_inference(ep)
+                            .map_err(|err| anyhow::anyhow!("reranker probe failed: {err}"))
+                    });
             result_check(
                 "probe-tiny-inference",
                 "embedding and reranker returned finite outputs".to_string(),

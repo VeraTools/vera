@@ -13,7 +13,7 @@ pub use vera_core::config::store::{
     ApiSetupInput, InstallProvenance, StoredConfig, config_path, credentials_path,
     load_install_provenance, load_runtime_config, load_saved_config, load_saved_core_config,
     load_saved_secrets, save_api_setup, save_backend, save_install_method,
-    save_local_embedding_model, save_runtime_config, saved_backend, vera_dir,
+    save_local_embedding_model, save_runtime_config, vera_dir,
 };
 
 pub fn user_home_dir() -> Result<PathBuf> {

@@ -354,10 +354,10 @@ fn budget_slice<'a>(
         return std::borrow::Cow::Borrowed(content);
     }
     let c = truncate_to_budget(content, *remaining);
-    if c.len() < content.len() {
-        // Once truncation occurs (including when a leading multi-byte UTF-8
-        // character exceeds `*remaining`), exhaust the remaining budget so the
-        // caller stops instead of emitting empty code blocks.
+    if c.is_empty() && !content.is_empty() {
+        // When not even the first character fits (e.g. a leading multi-byte
+        // UTF-8 character exceeds `*remaining`), exhaust the remaining budget
+        // so the caller stops instead of emitting empty code blocks.
         *remaining = 0;
     } else {
         *remaining = remaining.saturating_sub(c.len());

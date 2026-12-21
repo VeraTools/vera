@@ -153,15 +153,40 @@ fn shim_target(text: &str) -> Option<String> {
 /// already uses to find the installed executable. Containment in the guarded
 /// binary cache qualifies as well, even without a recorded path.
 ///
-/// That second arm carries weight: step 2 removes the Vera home before this
-/// runs, so a chain through an intermediate link inside it, such as
-/// `PATH/vera -> ~/.vera/bin/current -> <recorded binary>`, resolves only as far as
-/// the link that has just been deleted. Requiring an exact match against the
-/// recorded path would leave that alias on PATH. A rejected data directory
-/// grants no ownership through containment.
+/// That second arm carries weight: containment in the guarded binary cache
+/// recognizes intermediate symlinks inside `~/.vera/bin` (such as
+/// `PATH/vera -> ~/.vera/bin/current -> <recorded binary>`) even when no exact
+/// match to `install.json` is available. A rejected data directory grants no
+/// ownership through containment.
 fn is_our_binary(target: &Path, recorded: Option<&Path>, bin_root: Option<&Path>) -> bool {
     recorded.is_some_and(|recorded| lexically_normalize(target) == lexically_normalize(recorded))
         || bin_root.is_some_and(|root| is_inside(target, root))
+}
+
+/// Maximum size of a text launcher shim we read into memory for inspection.
+/// Real shims are ~100 bytes; capping full reads at 64 KiB avoids loading large
+/// ELF/Mach-O/PE binaries via `read_to_string`.
+const MAX_SHIM_INSPECT_BYTES: u64 = 64 * 1024;
+
+/// Return `true` when the file prefix looks like binary data (contains a NUL
+/// byte or invalid UTF-8 outside a boundary-split trailing scalar).
+fn file_prefix_is_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let slice = &buf[..n];
+    if slice.contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(slice) {
+        Ok(_) => false,
+        Err(err) => err.error_len().is_some(),
+    }
 }
 
 /// Recognizes a candidate path as a removable Vera launcher or a launcher that
@@ -173,11 +198,6 @@ fn is_our_binary(target: &Path, recorded: Option<&Path>, bin_root: Option<&Path>
 /// (#212), so only "unreadable as text plus a regular executable file with an
 /// exact Vera entry name" attributes it to cargo without grabbing anything
 /// else named `vera`.
-/// Maximum size of a text launcher shim we read into memory for inspection.
-/// Real shims are ~100 bytes; refusing files above 64 KiB avoids loading large
-/// ELF/Mach-O/PE binaries via `read_to_string`.
-const MAX_SHIM_INSPECT_BYTES: u64 = 64 * 1024;
-
 fn classify_launch_entry(
     entry: &Path,
     cargo_bin: &Path,
@@ -209,6 +229,10 @@ fn classify_launch_entry(
 
     let read_as_text = if meta.len() <= MAX_SHIM_INSPECT_BYTES {
         fs::read_to_string(entry).ok()
+    } else if !file_prefix_is_binary(entry) {
+        // Large UTF-8 text script (>64 KiB): not a small Vera shim and not a
+        // compiled cargo binary — treat as unproven and leave untouched.
+        return None;
     } else {
         None
     };
@@ -508,7 +532,8 @@ fn contains_only_vera_files(dir: &Path) -> Result<bool> {
         } else if kind.is_dir() {
             saw_generic_dir = true;
             matches!(name.as_ref(), "models" | "lib" | "venv")
-                && !contains_symlinks_shallow(&entry.path())?
+                && contains_symlinks_recursive(&entry.path(), 64)
+                    .is_ok_and(|has_symlinks| !has_symlinks)
         } else if kind.is_file() {
             if name != ".DS_Store" && is_vera_data_file(&name) {
                 saw_vera_marker = true;
@@ -524,10 +549,17 @@ fn contains_only_vera_files(dir: &Path) -> Result<bool> {
     Ok(!(saw_generic_dir && !saw_vera_marker))
 }
 
-fn contains_symlinks_shallow(dir: &Path) -> Result<bool> {
+fn contains_symlinks_recursive(dir: &Path, max_depth: usize) -> Result<bool> {
+    if max_depth == 0 {
+        return Ok(true);
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_symlink() {
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            return Ok(true);
+        }
+        if ft.is_dir() && contains_symlinks_recursive(&entry.path(), max_depth - 1)? {
             return Ok(true);
         }
     }

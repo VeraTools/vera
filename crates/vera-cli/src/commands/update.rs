@@ -78,7 +78,8 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
 
     // Fast path (`P-13`): when `--verify` is not requested and no files are
     // added, modified, or deleted on disk (and index is complete with matching
-    // format and model), skip loading multi-hundred-MB local embedding models.
+    // format, discovery/indexing config, model, document prefix, and clean
+    // vector coverage), skip loading multi-hundred-MB local embedding models.
     let expected_model_name = if full_text_only {
         None
     } else {
@@ -92,7 +93,34 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
                 .map(vera_core::local_models::static_model_name),
         }
     };
+    let expected_document_prefix = if full_text_only {
+        None
+    } else {
+        match backend {
+            InferenceBackend::Api => Some(
+                std::env::var("EMBEDDING_DOCUMENT_PREFIX")
+                    .ok()
+                    .unwrap_or_default(),
+            ),
+            InferenceBackend::OnnxJina(_) => {
+                vera_core::local_models::LocalEmbeddingModelConfig::from_env()
+                    .ok()
+                    .map(|cfg| cfg.document_prefix.unwrap_or_default())
+            }
+            InferenceBackend::PotionCode | InferenceBackend::BlinkCode => Some(String::new()),
+        }
+    };
+    let active_indexing_json = serde_json::to_string(&config.indexing).ok();
+    let vector_coverage_clean = full_text_only
+        || matches!(
+            vera_core::storage::vector::VectorStore::coverage_gaps(
+                &index_dir.join("vectors.db"),
+                &index_dir.join("metadata.db"),
+            ),
+            Ok(Some((missing, orphans))) if missing.is_empty() && orphans.is_empty()
+        );
     if !verify
+        && vector_coverage_clean
         && let Ok(freshness) = vera_core::indexing::detect_staleness(&repo_path, &config.indexing)
         && !freshness.is_stale()
         && let Ok(metadata) = vera_core::storage::metadata::MetadataStore::open_existing(
@@ -110,6 +138,14 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
             .flatten()
             .as_deref()
             == Some(vera_core::indexing::freshness::INDEX_FORMAT_VERSION)
+        && active_indexing_json.as_deref().is_some_and(|active| {
+            metadata
+                .get_index_meta(vera_core::indexing::freshness::INDEXING_CONFIG_KEY)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(active)
+        })
         && expected_model_name.as_deref().is_none_or(|model| {
             metadata
                 .get_index_meta("model_name")
@@ -122,6 +158,13 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
                         &config.embedding.model_aliases,
                     )
                 })
+        })
+        && expected_document_prefix.as_deref().is_none_or(|active| {
+            metadata
+                .get_index_meta("document_prefix")
+                .ok()
+                .flatten()
+                .is_none_or(|stored| stored == active)
         })
     {
         let total_chunks = metadata.chunk_count().unwrap_or(0);

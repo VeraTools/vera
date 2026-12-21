@@ -73,15 +73,42 @@ pub fn wait_for_interrupt(runtime: &tokio::runtime::Handle) -> std::io::Result<I
     }
 }
 
+trait InterruptSource {
+    fn recv(&mut self) -> impl std::future::Future<Output = ()>;
+}
+
+impl InterruptSource for InterruptSignal {
+    fn recv(&mut self) -> impl std::future::Future<Output = ()> {
+        InterruptSignal::recv(self)
+    }
+}
+
 /// Cancel a spawned operation on the first interrupt/termination signal, then
 /// wait for it to stop safely. A second interrupt while cancelling exits
 /// immediately with status 130 so Ctrl-C is never swallowed.
 pub async fn cancel_task_on_signal<T>(
-    mut task: tokio::task::JoinHandle<anyhow::Result<T>>,
-    mut signal: InterruptSignal,
+    task: tokio::task::JoinHandle<anyhow::Result<T>>,
+    signal: InterruptSignal,
     cancellation: vera_core::CancellationToken,
     operation_name: &str,
 ) -> anyhow::Result<T> {
+    cancel_task_on_signal_with(task, signal, cancellation, operation_name, || {
+        std::process::exit(130)
+    })
+    .await
+}
+
+async fn cancel_task_on_signal_with<T, S, ForceExit>(
+    mut task: tokio::task::JoinHandle<anyhow::Result<T>>,
+    mut signal: S,
+    cancellation: vera_core::CancellationToken,
+    operation_name: &str,
+    on_second_signal: ForceExit,
+) -> anyhow::Result<T>
+where
+    S: InterruptSource,
+    ForceExit: FnOnce() -> anyhow::Result<T>,
+{
     let result = tokio::select! {
         biased;
         result = &mut task => result,
@@ -92,42 +119,8 @@ pub async fn cancel_task_on_signal<T>(
                 biased;
                 result = &mut task => result,
                 _ = signal.recv() => {
-                    std::process::exit(130);
-                }
-            }
-        },
-    };
-
-    result.with_context(|| format!("{operation_name} task failed"))?
-}
-
-#[cfg(test)]
-async fn cancel_task_on_two_signals<T, First, Second>(
-    mut task: tokio::task::JoinHandle<anyhow::Result<T>>,
-    first_signal: First,
-    second_signal: Second,
-    cancellation: vera_core::CancellationToken,
-    operation_name: &str,
-) -> anyhow::Result<T>
-where
-    First: std::future::Future<Output = ()>,
-    Second: std::future::Future<Output = ()>,
-{
-    tokio::pin!(first_signal);
-
-    let result = tokio::select! {
-        biased;
-        result = &mut task => result,
-        _ = &mut first_signal => {
-            cancellation.cancel();
-            eprintln!("Cancelling {operation_name}... press Ctrl-C again to force exit.");
-            tokio::pin!(second_signal);
-            tokio::select! {
-                biased;
-                result = &mut task => result,
-                _ = &mut second_signal => {
                     task.abort();
-                    anyhow::bail!("{operation_name} interrupted");
+                    return on_second_signal();
                 }
             }
         },
@@ -354,17 +347,37 @@ mod tests {
         for _ in 0..64 {
             let task = tokio::spawn(async { Err::<(), _>(anyhow::anyhow!("provider failed")) });
             tokio::task::yield_now().await;
-            let error = cancel_task_on_two_signals(
+            let error = cancel_task_on_signal_with(
                 task,
-                std::future::ready(()),
-                std::future::pending(),
+                TestSignals {
+                    first: Some(Box::pin(std::future::ready(()))),
+                    second: Some(Box::pin(std::future::pending())),
+                },
                 vera_core::CancellationToken::new(),
                 "test operation",
+                || anyhow::bail!("test operation interrupted"),
             )
             .await
             .unwrap_err();
 
             assert_eq!(error.to_string(), "provider failed");
+        }
+    }
+
+    struct TestSignals {
+        first: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+        second: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    }
+
+    impl InterruptSource for TestSignals {
+        async fn recv(&mut self) {
+            if let Some(fut) = self.first.take() {
+                fut.await;
+            } else if let Some(fut) = self.second.take() {
+                fut.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
@@ -385,12 +398,15 @@ mod tests {
             let _ = started_rx.await;
         };
 
-        let error = cancel_task_on_two_signals(
+        let error = cancel_task_on_signal_with(
             task,
-            signal,
-            std::future::pending(),
+            TestSignals {
+                first: Some(Box::pin(signal)),
+                second: Some(Box::pin(std::future::pending())),
+            },
             cancellation,
             "test operation",
+            || anyhow::bail!("test operation interrupted"),
         )
         .await
         .unwrap_err();
@@ -406,12 +422,15 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         });
 
-        let error = cancel_task_on_two_signals(
+        let error = cancel_task_on_signal_with(
             task,
-            std::future::ready(()),
-            std::future::ready(()),
+            TestSignals {
+                first: Some(Box::pin(std::future::ready(()))),
+                second: Some(Box::pin(std::future::ready(()))),
+            },
             cancellation.clone(),
             "test operation",
+            || anyhow::bail!("test operation interrupted"),
         )
         .await
         .unwrap_err();

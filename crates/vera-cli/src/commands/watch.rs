@@ -3,7 +3,7 @@
 use anyhow::Result;
 
 /// Run the watch command until interrupted (`SIGINT` or `SIGTERM`), then stop
-/// the file watcher and drain any in-flight incremental update cleanly.
+/// the file watcher and cancel any in-flight incremental update cleanly.
 pub fn run(path: &str, json: bool) -> Result<()> {
     let start = std::path::Path::new(path)
         .canonicalize()
@@ -40,10 +40,19 @@ pub fn run(path: &str, json: bool) -> Result<()> {
 
     rt.block_on(interrupt.recv());
     if !json {
-        eprintln!("Stopping watcher...");
+        eprintln!("Stopping watcher... press Ctrl-C again to force exit.");
     }
     // Cancels any in-flight update cooperatively and joins the worker thread
-    // before the process exits.
-    drop(handle);
+    // before the process exits; a second interrupt force-exits with status 130.
+    rt.block_on(async {
+        let mut stop_task = tokio::task::spawn_blocking(move || drop(handle));
+        tokio::select! {
+            biased;
+            _ = &mut stop_task => {}
+            _ = interrupt.recv() => {
+                std::process::exit(130);
+            }
+        }
+    });
     Ok(())
 }

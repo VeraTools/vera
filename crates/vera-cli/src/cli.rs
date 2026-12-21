@@ -564,7 +564,7 @@ pub enum Commands {
         #[arg(long)]
         callees: bool,
         /// Only calls made through this receiver, as in `app.symbol()`.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", conflicts_with = "callees")]
         receiver: Option<String>,
         /// Filter by file path glob pattern. Repeatable; patterns are combined with OR semantics.
         #[arg(long)]

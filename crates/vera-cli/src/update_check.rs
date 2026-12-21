@@ -1,4 +1,5 @@
-//! Non-blocking update hints printed to stderr after command execution.
+//! Post-command update hints printed to stderr after command execution
+//! (with 24h cache and 1h failure backoff so lookups stay fast in steady state).
 //!
 //! Two checks:
 //! 1. **Skill staleness** — compares binary version against `.version` files
@@ -373,25 +374,37 @@ fn binary_version_status_inner(
     }
 
     // Record failure backoff so offline commands do not stall for 5 seconds on
-    // every subsequent invocation.
+    // every subsequent invocation. Keep any previously cached install method
+    // when passive resolution found none.
     let preserved_latest = cached.as_ref().and_then(|c| c.latest_version.clone());
     let preserved_checked_at = cached.as_ref().map_or(0, |c| c.checked_at_secs);
+    let effective_resolution = if resolution.install_method.is_some() {
+        resolution
+    } else if let Some(cached_resolution) = cached.as_ref().and_then(cached_install_method) {
+        cached_resolution
+    } else {
+        resolution
+    };
     let backoff_cache = UpdateCache {
         latest_version: preserved_latest.clone(),
         checked_at_secs: preserved_checked_at,
-        install_method: resolution.install_method.clone(),
-        install_method_status: Some(install_method_status_tag(resolution.source).to_string()),
+        install_method: effective_resolution.install_method.clone(),
+        install_method_status: Some(
+            install_method_status_tag(effective_resolution.source).to_string(),
+        ),
         last_failed_at_secs: Some(now),
     };
     let _ = save_cache(&cache_file, &backoff_cache);
 
     if let Some(latest) = preserved_latest {
-        // Keep `install_method` and `install_method_source` from the same
-        // resolution so a stale cached method never pairs with a live source.
-        return status_from(Some(latest), resolution, VersionCheckSource::Cache);
+        return status_from(
+            Some(latest),
+            effective_resolution,
+            VersionCheckSource::Cache,
+        );
     }
 
-    status_from(None, resolution, VersionCheckSource::Unavailable)
+    status_from(None, effective_resolution, VersionCheckSource::Unavailable)
 }
 
 fn install_method_status_tag(source: InstallMethodSource) -> &'static str {

@@ -12,7 +12,7 @@ Ranked code search over an indexed repository. Results are markdown codeblocks: 
 Use the following in indexed repositories. Without an index, follow [Recovery](#recovery); without a shell, use your usual search tools.
 
 1. Unfamiliar repository: `vera overview` (languages, entry points, hotspots) instead of `ls` and README skimming.
-2. A question about behavior across files ("how does X work", "where is Y decided"), a symbol's definition or callers, or structured lookups of routes, env reads, SQL sites, or explicit implementations: start with the matching Vera command below. Note that `vera structural` defaults to `--scope source` and `--limit 20` — pass `--scope all` and a higher `--limit` when you need exhaustive coverage across docs/runtime files or large repos.
+2. A question about behavior across files ("how does X work", "where is Y decided"), a symbol's definition or callers, or structured lookups of routes, env reads, SQL sites, or explicit implementations: start with the matching Vera command below. Pass `--scope all` and a higher `--limit` to `vera structural` when you need exhaustive coverage across docs/runtime files or large repos.
 3. A string you already know, a count, a file name, a find-and-replace, or a tree that is not indexed: use rg or read the file. Vera has no advantage there.
 
 ## Pick the tool

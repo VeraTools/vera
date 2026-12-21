@@ -993,11 +993,6 @@ fn prompt_reranker_protocol_settings_for_preset(
         if trimmed.is_empty() {
             None
         } else {
-            if vera_core::config::is_reserved_reranker_task_field(&trimmed) {
-                bail!(
-                    "reranker task field '{trimmed}' is reserved by the reranker request payload"
-                );
-            }
             Some(trimmed)
         }
     };
