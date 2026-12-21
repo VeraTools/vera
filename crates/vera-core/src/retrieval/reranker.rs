@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 
 use crate::chunk_text::{file_name, normalize_path_tokens};
 use crate::config::{RerankerProtocol, RetrievalConfig};
-use crate::http_errors::{describe_transport_error, sanitize_error_body};
+use crate::http_errors::{describe_transport_error, sanitize_error_body_with_secrets};
 use crate::retrieval::ranking::file_role_label;
 use crate::types::SearchResult;
 
@@ -139,7 +139,7 @@ pub struct RerankScore {
 // ── Configuration ────────────────────────────────────────────────────
 
 /// Configuration for an API-based reranker.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RerankerConfig {
     /// Base URL for the API (e.g. <https://api.siliconflow.com/v1>).
     pub base_url: String,
@@ -159,6 +159,22 @@ pub struct RerankerConfig {
     /// matters more than latency, e.g. batch runs against free-tier
     /// endpoints with per-minute quotas.
     pub rate_limit_wait_cap: Option<Duration>,
+    timeout_overridden: bool,
+    max_retries_overridden: bool,
+    rate_limit_wait_cap_overridden: bool,
+}
+
+impl std::fmt::Debug for RerankerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RerankerConfig")
+            .field("base_url", &"[redacted]")
+            .field("model_id", &self.model_id)
+            .field("api_key", &"[redacted]")
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .field("rate_limit_wait_cap", &self.rate_limit_wait_cap)
+            .finish()
+    }
 }
 
 impl RerankerConfig {
@@ -171,6 +187,9 @@ impl RerankerConfig {
             timeout: Duration::from_secs(30),
             max_retries: 2,
             rate_limit_wait_cap: None,
+            timeout_overridden: false,
+            max_retries_overridden: false,
+            rate_limit_wait_cap_overridden: false,
         }
     }
 
@@ -201,18 +220,21 @@ impl RerankerConfig {
     /// Set the request timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.timeout_overridden = true;
         self
     }
 
     /// Set the maximum retry count.
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
+        self.max_retries_overridden = true;
         self
     }
 
     /// Set the rate-limit wait cap (see the field documentation).
     pub fn with_rate_limit_wait_cap(mut self, cap: Duration) -> Self {
         self.rate_limit_wait_cap = Some(cap);
+        self.rate_limit_wait_cap_overridden = true;
         self
     }
 }
@@ -280,15 +302,19 @@ impl ApiReranker {
     pub fn from_configs(mut config: RerankerConfig, retrieval: &RetrievalConfig) -> Result<Self> {
         crate::init_tls();
 
-        // Retrieval config is the source of truth for these tunables;
-        // apply them to the low-level config so retries/timeouts honour
-        // persisted settings. Explicit retrieval values win over any
-        // env-derived defaults inside `RerankerConfig::from_env`.
-        config.timeout = Duration::from_secs(retrieval.reranker_timeout_secs);
-        config.max_retries = retrieval.reranker_max_retries;
-        config.rate_limit_wait_cap = retrieval
-            .reranker_rate_limit_wait_secs
-            .map(Duration::from_secs);
+        // Retrieval config supplies defaults for persisted tunables, while
+        // explicit builder overrides on `RerankerConfig` are preserved.
+        if !config.timeout_overridden {
+            config.timeout = Duration::from_secs(retrieval.reranker_timeout_secs);
+        }
+        if !config.max_retries_overridden {
+            config.max_retries = retrieval.reranker_max_retries;
+        }
+        if !config.rate_limit_wait_cap_overridden {
+            config.rate_limit_wait_cap = retrieval
+                .reranker_rate_limit_wait_secs
+                .map(Duration::from_secs);
+        }
 
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
@@ -451,7 +477,7 @@ impl ApiReranker {
         if status == 401 || status == 403 {
             let text = response.text().await.unwrap_or_default();
             return Err(RerankerError::AuthError {
-                message: sanitize_error_body(&text),
+                message: sanitize_error_body_with_secrets(&text, &[&self.config.api_key]),
             });
         }
 
@@ -460,7 +486,7 @@ impl ApiReranker {
             let text = response.text().await.unwrap_or_default();
             let retry_after = retry_after.or_else(|| parse_rate_limit_reset(&text));
             return Err(RerankerError::RateLimitError {
-                message: sanitize_error_body(&text),
+                message: sanitize_error_body_with_secrets(&text, &[&self.config.api_key]),
                 retry_after,
             });
         }
@@ -469,7 +495,7 @@ impl ApiReranker {
             let text = response.text().await.unwrap_or_default();
             return Err(RerankerError::ApiError {
                 status,
-                message: sanitize_error_body(&text),
+                message: sanitize_error_body_with_secrets(&text, &[&self.config.api_key]),
             });
         }
 
@@ -484,7 +510,7 @@ impl ApiReranker {
                     ),
                 })?;
 
-        // Convert to RerankScore, skipping entries without a recognized score field
+        // Convert to RerankScore, skipping entries without a recognized finite score field
         // (VAL-RERANK-016: missing score handled via shortfall path, not error).
         // Echoed document field is tolerated and never replaces local documents.
         let mut scores: Vec<RerankScore> = resp
@@ -492,6 +518,13 @@ impl ApiReranker {
             .into_iter()
             .filter_map(|r| {
                 let score = r.relevance_score?;
+                if !score.is_finite() {
+                    warn!(
+                        index = r.index,
+                        "reranker returned non-finite score, skipping"
+                    );
+                    return None;
+                }
                 if r.index >= body.documents.len() {
                     warn!(
                         index = r.index,
@@ -507,11 +540,7 @@ impl ApiReranker {
             })
             .collect();
 
-        scores.sort_by(|a, b| {
-            b.relevance_score
-                .partial_cmp(&a.relevance_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scores.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
 
         Ok(scores)
     }
@@ -604,6 +633,17 @@ pub async fn rerank_results(
     results: &[SearchResult],
     top_n: usize,
 ) -> Result<Vec<SearchResult>, RerankerError> {
+    rerank_results_cancellable(reranker, query, results, top_n, &CancellationToken::new()).await
+}
+
+/// Like [`rerank_results`], wiring cancellation through to the reranker provider.
+pub async fn rerank_results_cancellable(
+    reranker: &impl Reranker,
+    query: &str,
+    results: &[SearchResult],
+    top_n: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<SearchResult>, RerankerError> {
     if results.is_empty() {
         return Ok(Vec::new());
     }
@@ -620,8 +660,10 @@ pub async fn rerank_results(
         "sending candidates to reranker"
     );
 
-    // Call the reranker.
-    let scores = reranker.rerank(query, &documents).await?;
+    // Call the reranker with cancellation support.
+    let scores = reranker
+        .rerank_cancellable(query, &documents, cancel)
+        .await?;
 
     debug!(
         query = query,
@@ -634,6 +676,13 @@ pub async fn rerank_results(
     let mut reranked: Vec<SearchResult> = scores
         .iter()
         .filter_map(|score| {
+            if !score.relevance_score.is_finite() {
+                warn!(
+                    index = score.index,
+                    "reranker returned non-finite score, skipping"
+                );
+                return None;
+            }
             if score.index < candidates.len() {
                 if !seen_indices.insert(score.index) {
                     warn!(
@@ -656,6 +705,12 @@ pub async fn rerank_results(
         })
         .collect();
 
+    if reranked.is_empty() {
+        return Err(RerankerError::ResponseError {
+            message: "reranker returned no usable scores for candidates".to_string(),
+        });
+    }
+
     if reranked.len() < candidates.len() {
         warn!(
             candidates = candidates.len(),
@@ -665,11 +720,7 @@ pub async fn rerank_results(
     }
 
     // Ensure results are sorted by score descending (should already be from the API).
-    reranked.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    reranked.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     Ok(reranked)
 }

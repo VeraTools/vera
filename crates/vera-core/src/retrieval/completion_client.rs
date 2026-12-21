@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
-use crate::http_errors::{describe_transport_error, sanitize_error_body};
+use crate::http_errors::{describe_transport_error, sanitize_error_body_with_secrets};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_MAX_ALTERNATIVES: usize = 2;
@@ -16,7 +16,7 @@ const MIN_MAX_TOKENS: u32 = 128;
 const MAX_MAX_TOKENS: u32 = 65_536;
 
 /// Configuration for the OpenAI-compatible completion client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CompletionClientConfig {
     pub base_url: String,
     pub model_id: String,
@@ -26,6 +26,19 @@ pub struct CompletionClientConfig {
     /// Token budget for completion output. Reasoning models may need large
     /// budgets since they emit `reasoning_content` before the final answer.
     pub max_tokens: u32,
+}
+
+impl std::fmt::Debug for CompletionClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompletionClientConfig")
+            .field("base_url", &"[redacted]")
+            .field("model_id", &self.model_id)
+            .field("api_key", &"[redacted]")
+            .field("timeout", &self.timeout)
+            .field("max_alternatives", &self.max_alternatives)
+            .field("max_tokens", &self.max_tokens)
+            .finish()
+    }
 }
 
 impl CompletionClientConfig {
@@ -149,7 +162,8 @@ impl CompletionClient {
              different code location or concept needed to answer the original query. \
              Each sub-query should target specific symbols, types, or code patterns \
              rather than rephrasing the same idea.\n\n\
-             Return ONLY a JSON array of strings.",
+             Return ONLY a JSON object with a \"queries\" array of strings, e.g. \
+             {{\"queries\": [\"subquery 1\", \"subquery 2\"]}}.",
             self.config.max_alternatives
         );
 
@@ -194,7 +208,8 @@ impl CompletionClient {
 
         let status = response.status();
         if !status.is_success() {
-            let message = sanitize_error_body(&response.text().unwrap_or_default());
+            let raw_body = response.text().unwrap_or_default();
+            let message = sanitize_error_body_with_secrets(&raw_body, &[&self.config.api_key]);
             return Err(anyhow!(
                 "completion API error (status {}): {}",
                 status.as_u16(),
@@ -287,6 +302,16 @@ fn parse_query_candidates(raw: &str, limit: usize) -> Result<Vec<String>> {
         return Ok(normalize_query_list(parsed, limit));
     }
 
+    // Try extracting a JSON object from within the response (e.g. fenced code blocks).
+    if let Some((start, end)) = raw.find('{').zip(raw.rfind('}'))
+        && end >= start
+        && let Some(candidate) = raw.get(start..=end)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate)
+        && let Some(parsed) = json_value_to_queries(&value)
+    {
+        return Ok(normalize_query_list(parsed, limit));
+    }
+
     // Try extracting a JSON array from within the response (e.g. fenced code blocks).
     if let Some((start, end)) = raw.find('[').zip(raw.rfind(']'))
         && end >= start
@@ -299,7 +324,7 @@ fn parse_query_candidates(raw: &str, limit: usize) -> Result<Vec<String>> {
 
     let preview = raw.lines().take(3).collect::<Vec<_>>().join(" ");
     Err(anyhow!(
-        "completion response is not a JSON array of query strings: {}",
+        "completion response is not a JSON array or object of query strings: {}",
         preview
     ))
 }
@@ -320,7 +345,13 @@ fn json_value_to_queries(value: &serde_json::Value) -> Option<Vec<String>> {
 
     // Try common wrapper keys.
     let object = value.as_object()?;
-    for key in ["rewrites", "queries", "candidates", "alternatives"] {
+    for key in [
+        "queries",
+        "rewrites",
+        "candidates",
+        "alternatives",
+        "sub_queries",
+    ] {
         if let Some(parsed) = object.get(key).and_then(extract_array) {
             return Some(parsed);
         }
@@ -409,5 +440,26 @@ mod tests {
             5,
         );
         assert_eq!(result, vec!["Auth Refresh"]);
+    }
+
+    #[test]
+    fn completion_config_debug_redacts_api_key_and_parses_fenced_object() {
+        let cfg = CompletionClientConfig {
+            base_url: "https://example.test/v1".to_string(),
+            model_id: "test-model".to_string(),
+            api_key: "sk-super-secret-completion-key".to_string(),
+            timeout: Duration::from_secs(10),
+            max_alternatives: 2,
+            max_tokens: 1024,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("sk-super-secret-completion-key"));
+        assert!(dbg.contains("[redacted]"));
+
+        let fenced = "```json\n{\"queries\": [\"token verify\", \"session store\"]}\n```";
+        assert_eq!(
+            parse_query_candidates(fenced, 4).unwrap(),
+            vec!["token verify", "session store"]
+        );
     }
 }

@@ -5,6 +5,7 @@
 //! indexed file list from the metadata store, respecting the same file
 //! scope as semantic search.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Result;
@@ -13,11 +14,17 @@ use regex::RegexBuilder;
 use crate::corpus::{ContentClass, classify_content};
 use crate::path_containment::canonical_project_root;
 use crate::retrieval::file_scan::{
-    IndexedLanguages, allows_class, bounded_byte_snippet, sort_files_by_scan_priority,
-    symbol_for_line,
+    IndexedLanguages, allows_class, bounded_byte_snippet, live_content_matches_index,
+    sort_files_by_scan_priority, symbol_for_line,
 };
 use crate::retrieval::ranking::{RankingStage, apply_query_ranking_with_filters};
 use crate::types::{Chunk, Language, SearchFilters, SearchResult};
+
+/// Cap per-snippet bytes and aggregate snippet bytes across one regex search
+/// to prevent large context/limit values from amplifying memory.
+const MAX_SNIPPET_BYTES: usize = 16 * 1024;
+const MAX_TOTAL_SNIPPET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONTEXT_LINES: usize = 50;
 
 /// Search indexed files for a regex pattern.
 ///
@@ -34,9 +41,12 @@ pub fn search_regex(
 ) -> Result<Vec<SearchResult>> {
     let regex = RegexBuilder::new(pattern)
         .case_insensitive(case_insensitive)
+        .multi_line(true)
+        .crlf(true)
         .build()
         .map_err(|e| anyhow::anyhow!("Invalid regex pattern: {e}"))?;
 
+    let context_lines = context_lines.min(MAX_CONTEXT_LINES);
     let store = super::open_search_metadata(index_dir)?;
     let mut files = store.indexed_files()?;
     let languages = IndexedLanguages::load(&store)?;
@@ -48,9 +58,10 @@ pub fn search_regex(
     let max_file_size_bytes = super::configured_max_file_size_bytes(&store);
 
     let mut results = Vec::new();
+    let mut total_snippet_bytes: usize = 0;
 
     for file_rel in &files {
-        if results.len() >= limit {
+        if results.len() >= limit || total_snippet_bytes >= MAX_TOTAL_SNIPPET_BYTES {
             break;
         }
 
@@ -92,36 +103,83 @@ pub fn search_regex(
             continue;
         }
 
+        // Only attribute stored chunk symbols when the live file still matches
+        // the indexed version.
+        let fresh_chunks = if file_chunks.is_some()
+            && live_content_matches_index(&store, file_rel, language, &content)
+        {
+            file_chunks.as_deref()
+        } else {
+            None
+        };
+
         if matches!(class, ContentClass::Generated) {
-            results.extend(collect_minified_matches(
+            let minified = collect_minified_matches(
                 &regex,
                 file_rel,
                 language,
                 &content,
                 limit - results.len(),
                 filters,
-                file_chunks.as_deref(),
-            ));
+                fresh_chunks,
+            );
+            for item in minified {
+                total_snippet_bytes = total_snippet_bytes.saturating_add(item.content.len());
+                results.push(item);
+                if results.len() >= limit || total_snippet_bytes >= MAX_TOTAL_SNIPPET_BYTES {
+                    break;
+                }
+            }
             continue;
         }
 
         let lines: Vec<&str> = content.lines().collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let line_starts = compute_line_starts(&content);
+        let mut seen_line_ranges: HashSet<(usize, usize)> = HashSet::new();
 
-        for (i, line) in lines.iter().enumerate() {
-            if results.len() >= limit {
+        for found in regex.find_iter(&content) {
+            if results.len() >= limit || total_snippet_bytes >= MAX_TOTAL_SNIPPET_BYTES {
                 break;
             }
-            if !regex.is_match(line) {
+
+            let start_line_idx = byte_offset_to_line_idx(&line_starts, found.start())
+                .min(lines.len().saturating_sub(1));
+            let end_byte = if found.end() > found.start() {
+                found.end() - 1
+            } else {
+                found.start()
+            };
+            let end_line_idx = byte_offset_to_line_idx(&line_starts, end_byte)
+                .min(lines.len().saturating_sub(1))
+                .max(start_line_idx);
+
+            if !seen_line_ranges.insert((start_line_idx, end_line_idx)) {
                 continue;
             }
 
-            let ctx_start = i.saturating_sub(context_lines);
-            let ctx_end = (i + context_lines + 1).min(lines.len());
-            let snippet = lines[ctx_start..ctx_end].join("\n");
+            let ctx_start = start_line_idx.saturating_sub(context_lines);
+            let ctx_end = end_line_idx
+                .saturating_add(context_lines)
+                .saturating_add(1)
+                .min(lines.len());
+            let mut snippet = lines[ctx_start..ctx_end].join("\n");
+            if snippet.len() > MAX_SNIPPET_BYTES {
+                let boundary = snippet.floor_char_boundary(MAX_SNIPPET_BYTES);
+                snippet.truncate(boundary);
+                snippet.push_str("...");
+            }
             let (symbol_name, symbol_type, part_index) =
-                symbol_for_line(file_chunks.as_deref(), (i + 1) as u32);
+                symbol_for_line(fresh_chunks, (start_line_idx + 1) as u32);
 
-            let result = SearchResult {
+            if !filters.matches_symbol_type(symbol_type) {
+                continue;
+            }
+
+            total_snippet_bytes = total_snippet_bytes.saturating_add(snippet.len());
+            results.push(SearchResult {
                 file_path: file_rel.clone(),
                 line_start: (ctx_start + 1) as u32,
                 line_end: ctx_end as u32,
@@ -131,13 +189,7 @@ pub fn search_regex(
                 symbol_type,
                 language,
                 part_index,
-            };
-
-            if !filters.matches_symbol_type(symbol_type) {
-                continue;
-            }
-
-            results.push(result);
+            });
         }
     }
 
@@ -145,6 +197,23 @@ pub fn search_regex(
         apply_query_ranking_with_filters(pattern, results, RankingStage::Initial, filters);
     results.truncate(limit);
     Ok(results)
+}
+
+fn compute_line_starts(content: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, b) in content.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn byte_offset_to_line_idx(line_starts: &[usize], byte_offset: usize) -> usize {
+    match line_starts.binary_search(&byte_offset) {
+        Ok(idx) => idx,
+        Err(next) => next.saturating_sub(1),
+    }
 }
 
 fn collect_minified_matches(

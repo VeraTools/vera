@@ -7,20 +7,12 @@ use std::sync::Arc;
 
 use tempfile::tempdir;
 
-/// Serializes every test that can move the process-global counters
-/// (`ELIGIBILITY_BUILD_COUNT`). Tests that build maps or read this counter
-/// hold the guard. Hydration counts belong to each metadata store.
-fn eligibility_guard() -> std::sync::MutexGuard<'static, ()> {
-    crate::test_serial::counter_guard()
-}
-
 use crate::config::VeraConfig;
 use crate::embedding::test_helpers::MockProvider;
 use crate::retrieval::hybrid::{SearchStores, search_hybrid_with_stores_and_flag};
 use crate::storage::bm25::{Bm25Document, Bm25Index};
 use crate::storage::eligibility::{
-    EligibilityError, EligibilityMap, eligibility_build_count, is_map_evaluable,
-    reset_eligibility_build_count, resolve_query_eligibility,
+    EligibilityError, EligibilityMap, is_map_evaluable, resolve_query_eligibility,
 };
 use crate::storage::metadata::MetadataStore;
 use crate::storage::vector::VectorStore;
@@ -86,8 +78,6 @@ fn setup_small_index(dir: &Path, chunks: Vec<Chunk>, dim: usize) -> (MetadataSto
 // ── VAL-197-001 ──
 #[test]
 fn val_001_lazy_per_store_generation() {
-    let _guard = eligibility_guard();
-    reset_eligibility_build_count();
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
     let dim = 8;
@@ -124,10 +114,10 @@ fn val_001_lazy_per_store_generation() {
         ..Default::default()
     };
     assert!(is_map_evaluable(&filters));
-    let before = eligibility_build_count();
+    let before = stores_a.eligibility_build_count();
     let map_a1 = stores_a.eligibility_map().unwrap();
     assert_eq!(
-        eligibility_build_count(),
+        stores_a.eligibility_build_count(),
         before + 1,
         "first build should increment by 1"
     );
@@ -135,20 +125,20 @@ fn val_001_lazy_per_store_generation() {
     assert!(!stores_b.eligibility_cached());
 
     // Second query on same store should reuse (no new build)
-    let before2 = eligibility_build_count();
+    let before2 = stores_a.eligibility_build_count();
     let map_a2 = stores_a.eligibility_map().unwrap();
     assert_eq!(
-        eligibility_build_count(),
+        stores_a.eligibility_build_count(),
         before2,
         "reuse should not increment"
     );
     assert!(Arc::ptr_eq(&map_a1, &map_a2) || map_a1.max_rowid == map_a2.max_rowid);
 
     // Filtered query on B builds second map (per-store)
-    let before3 = eligibility_build_count();
+    let before3 = stores_b.eligibility_build_count();
     let _map_b1 = stores_b.eligibility_map().unwrap();
     assert_eq!(
-        eligibility_build_count(),
+        stores_b.eligibility_build_count(),
         before3 + 1,
         "per-store second build"
     );
@@ -167,18 +157,18 @@ fn val_001_lazy_per_store_generation() {
             .unwrap();
     }
     // Next query should see stale stamp and rebuild
-    let before4 = eligibility_build_count();
+    let before4 = stores_a.eligibility_build_count();
     let _map_a3 = stores_a.eligibility_map().unwrap();
     assert_eq!(
-        eligibility_build_count(),
+        stores_a.eligibility_build_count(),
         before4 + 1,
         "generation change must invalidate and rebuild"
     );
     // B's cache should reuse, not rebuild
-    let before5 = eligibility_build_count();
+    let before5 = stores_b.eligibility_build_count();
     let _map_b2 = stores_b.eligibility_map().unwrap();
     assert_eq!(
-        eligibility_build_count(),
+        stores_b.eligibility_build_count(),
         before5,
         "B should reuse, not rebuild"
     );
@@ -187,7 +177,6 @@ fn val_001_lazy_per_store_generation() {
 // ── VAL-197-002 ──
 #[test]
 fn val_002_metadata_agreement_and_globmatcher() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -288,8 +277,6 @@ fn val_002_metadata_agreement_and_globmatcher() {
     reason = "Serialize test-only eligibility build counters for the entire async search."
 )]
 async fn val_010_filter_before_hydration() {
-    let _guard = eligibility_guard();
-    reset_eligibility_build_count();
     let dir = tempdir().unwrap();
     let dim = 8;
     // Create index with 10 chunks, 8 under src/**, 2 under other/
@@ -403,7 +390,6 @@ async fn val_010_filter_before_hydration() {
 )]
 #[tokio::test]
 async fn val_011_differential_small() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -494,7 +480,6 @@ async fn val_011_differential_small() {
 )]
 #[tokio::test]
 async fn val_013_tombstone_exclusion() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -552,8 +537,6 @@ async fn val_013_tombstone_exclusion() {
     reason = "Serialize test-only eligibility build counters for the entire async search."
 )]
 async fn val_014_staleness_invalidation() {
-    let _guard = eligibility_guard();
-    reset_eligibility_build_count();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -570,7 +553,7 @@ async fn val_014_staleness_invalidation() {
     let _config = VeraConfig::default();
     let fetch_limit = 10;
     // First query builds
-    let before = eligibility_build_count();
+    let before = stores.eligibility_build_count();
     let (r1, _) = search_hybrid_with_stores_and_flag(
         dir.path(),
         &provider,
@@ -586,7 +569,7 @@ async fn val_014_staleness_invalidation() {
     )
     .await
     .unwrap();
-    assert_eq!(eligibility_build_count(), before + 1, "first build");
+    assert_eq!(stores.eligibility_build_count(), before + 1, "first build");
     assert_eq!(r1.len(), 2);
 
     // Update: add new file src/c.rs
@@ -602,7 +585,7 @@ async fn val_014_staleness_invalidation() {
             .unwrap();
     }
     // Next query should invalidate and see new file
-    let before2 = eligibility_build_count();
+    let before2 = stores.eligibility_build_count();
     let (r2, _) = search_hybrid_with_stores_and_flag(
         dir.path(),
         &provider,
@@ -619,7 +602,7 @@ async fn val_014_staleness_invalidation() {
     .await
     .unwrap();
     assert_eq!(
-        eligibility_build_count(),
+        stores.eligibility_build_count(),
         before2 + 1,
         "update must invalidate"
     );
@@ -636,7 +619,6 @@ async fn val_014_staleness_invalidation() {
 )]
 #[tokio::test]
 async fn val_015_missing_stale_fallback() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -731,7 +713,6 @@ fn overcap_path() -> Option<std::path::PathBuf> {
 )]
 #[tokio::test]
 async fn val_011_overcap_differential_matrix() {
-    let _guard = eligibility_guard();
     let Some(index_dir) = overcap_path() else {
         eprintln!("overcap fixture not present, skipping");
         return;
@@ -880,7 +861,6 @@ async fn val_011_overcap_differential_matrix() {
 )]
 #[tokio::test]
 async fn val_008_honest_empty() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -944,7 +924,6 @@ async fn val_008_honest_empty() {
 )]
 #[tokio::test]
 async fn val_012_unfiltered_byte_identical() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -994,8 +973,8 @@ async fn val_012_unfiltered_byte_identical() {
     }
     // Ensure map not built for unfiltered
     assert!(
-        !stores.eligibility_cached() || eligibility_build_count() == 0,
-        "unfiltered should not build map eagerly (but cache may have been built by prior filtered test on same stores; we check new stores)"
+        !stores.eligibility_cached() && stores.eligibility_build_count() == 0,
+        "unfiltered should not build map eagerly"
     );
     // For fresh stores, check laziness
     let fresh = Arc::new(SearchStores::open(dir.path()).unwrap());
@@ -1059,7 +1038,6 @@ async fn val_012_unfiltered_byte_identical() {
 )]
 #[tokio::test]
 async fn val_016_scope_fallback() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -1074,8 +1052,8 @@ async fn val_016_scope_fallback() {
         ..Default::default()
     };
     assert!(
-        !crate::storage::eligibility::is_map_evaluable(&filters),
-        "scope must not be evaluable"
+        crate::storage::eligibility::is_map_evaluable(&filters),
+        "scope is now natively map-evaluable"
     );
     let fetch_limit = 10;
     let (opt, _) = search_hybrid_with_stores_and_flag(
@@ -1125,12 +1103,12 @@ async fn val_016_scope_fallback() {
 )]
 #[tokio::test]
 async fn val_017_include_generated_fallback() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
         chunk_for("src/a.rs", Language::Rust, "a:0"),
         chunk_for("src/b.rs", Language::Rust, "b:0"),
+        chunk_for("src/generated/gen.rs", Language::Rust, "gen:0"),
     ];
     let _ = setup_small_index(dir.path(), chunks, dim);
     let stores = Arc::new(SearchStores::open(dir.path()).unwrap());
@@ -1139,7 +1117,7 @@ async fn val_017_include_generated_fallback() {
         include_generated: Some(false),
         ..Default::default()
     };
-    assert!(!crate::storage::eligibility::is_map_evaluable(&filters));
+    assert!(crate::storage::eligibility::is_map_evaluable(&filters));
     let fetch_limit = 10;
     let (opt, _) = search_hybrid_with_stores_and_flag(
         dir.path(),
@@ -1171,6 +1149,7 @@ async fn val_017_include_generated_fallback() {
     )
     .await
     .unwrap();
+    assert!(opt.iter().all(|r| r.file_path != "src/generated/gen.rs"));
     assert_eq!(opt.len(), legacy.len());
     for (o, l) in opt.iter().zip(legacy.iter()) {
         assert_eq!(o.file_path, l.file_path);
@@ -1184,7 +1163,6 @@ async fn val_017_include_generated_fallback() {
 )]
 #[tokio::test]
 async fn val_018_mixed_fallback() {
-    let _guard = eligibility_guard();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -1195,15 +1173,15 @@ async fn val_018_mixed_fallback() {
     let _ = setup_small_index(dir.path(), chunks, dim);
     let stores = Arc::new(SearchStores::open(dir.path()).unwrap());
     let provider = MockProvider::new(dim);
-    // Supported path + unsupported scope => must fallback, not partial
+    // Supported path + unsupported symbol_type => must fallback, not partial
     let filters = SearchFilters {
         path_glob: vec!["src/**".to_string()],
-        scope: Some(crate::types::SearchScope::Docs),
+        symbol_type: Some("struct".to_string()),
         ..Default::default()
     };
     assert!(
         !crate::storage::eligibility::is_map_evaluable(&filters),
-        "mixed must not be evaluable"
+        "mixed with symbol_type must not be evaluable"
     );
     let fetch_limit = 10;
     let (opt, _) = search_hybrid_with_stores_and_flag(
@@ -1246,73 +1224,6 @@ async fn val_018_mixed_fallback() {
     }
 }
 
-// ── VAL-197-019 vec0 untouched (flag ignored) ──
-#[test]
-fn val_019_vec0_flag_ignored() {
-    let _guard = eligibility_guard();
-    crate::test_env::run_env_test(
-        "retrieval::filter_scan_tests::val_019_vec0_probe",
-        &[("VERA_VECTOR_SCAN", Some("vec0"))],
-    );
-}
-
-#[test]
-#[ignore]
-fn val_019_vec0_probe() {
-    let _guard = eligibility_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let dim = 8;
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let chunks = vec![
-            chunk_for("src/a.rs", Language::Rust, "a:0"),
-            chunk_for("src/b.rs", Language::Rust, "b:0"),
-        ];
-        let _ = setup_small_index(dir.path(), chunks, dim);
-        let stores = Arc::new(SearchStores::open(dir.path()).unwrap());
-        let provider = MockProvider::new(dim);
-        let filters = SearchFilters {
-            path_glob: vec!["src/**".to_string()],
-            ..Default::default()
-        };
-        let fetch_limit = 10;
-        let (with_flag, _) = search_hybrid_with_stores_and_flag(
-            dir.path(),
-            &provider,
-            "test",
-            "test",
-            &filters,
-            fetch_limit,
-            60.0,
-            dim,
-            fetch_limit,
-            Arc::clone(&stores),
-            true,
-        )
-        .await
-        .unwrap();
-        let (without_flag, _) = search_hybrid_with_stores_and_flag(
-            dir.path(),
-            &provider,
-            "test",
-            "test",
-            &filters,
-            fetch_limit,
-            60.0,
-            dim,
-            fetch_limit,
-            Arc::clone(&stores),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(with_flag.len(), without_flag.len());
-        for (a, b) in with_flag.iter().zip(without_flag.iter()) {
-            assert_eq!(a.file_path, b.file_path);
-        }
-    });
-}
-
 // ── VAL-197-015 fallback on corrupted map (any-doubt) ──
 #[tokio::test]
 #[allow(
@@ -1320,8 +1231,6 @@ fn val_019_vec0_probe() {
     reason = "Serialize test-only eligibility build counters for the entire async search."
 )]
 async fn val_015_corrupted_map_fallback() {
-    let _guard = eligibility_guard();
-    reset_eligibility_build_count();
     let dir = tempdir().unwrap();
     let dim = 8;
     let chunks = vec![
@@ -1406,8 +1315,6 @@ async fn val_015_corrupted_map_fallback() {
     reason = "Serialize test-only eligibility build counters for the entire async search."
 )]
 async fn val_015_io_error_fallback() {
-    let _guard = eligibility_guard();
-    reset_eligibility_build_count();
     let dir = tempdir().unwrap();
     let dim = 8;
     // Sentinel path triggers typed IO doubt in scan_snapshot_filtered
@@ -1483,7 +1390,6 @@ async fn val_015_io_error_fallback() {
 // ── Bulk matcher equivalence (scan guard + matcher reuse) ──
 #[test]
 fn bulk_glob_matches_single_allocation() {
-    let _guard = eligibility_guard();
     let patterns = vec![
         "src/**".to_string(),
         "src/video/**".to_string(),

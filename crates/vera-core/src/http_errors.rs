@@ -41,26 +41,29 @@ pub(crate) fn sanitize_error_body_with_secrets(body: &str, secrets: &[&str]) -> 
         .map(|secret| secret.trim().chars().count())
         .max()
         .unwrap_or(0);
-    let mut scrubbed: String = body
+    let truncated: String = body
         .chars()
         .take(MAX_BODY_CHARS.saturating_add(max_secret_chars))
         .collect();
+    let printable = truncated.replace(|c: char| !c.is_ascii_graphic() && c != ' ', " ");
+    let mut sanitized = redact_secrets(printable.trim());
     for secret in secrets {
         let trimmed = secret.trim();
-        if !trimmed.is_empty()
+        if trimmed.len() >= 8
             && !trimmed.eq_ignore_ascii_case("none")
-            && scrubbed.contains(trimmed)
+            && !"[redacted]".contains(trimmed)
+            && !"[url]".contains(trimmed)
+            && sanitized.contains(trimmed)
         {
-            scrubbed = scrubbed.replace(trimmed, "[redacted]");
+            sanitized = sanitized.replace(trimmed, "[redacted]");
         }
     }
-    let truncated: String = scrubbed.chars().take(MAX_BODY_CHARS).collect();
-    let printable = truncated.replace(|c: char| !c.is_ascii_graphic() && c != ' ', " ");
-    let sanitized = redact_secrets(printable.trim());
+    let sanitized: String = sanitized.chars().take(MAX_BODY_CHARS).collect();
+    let sanitized = sanitized.trim();
     if sanitized.is_empty() {
         "no details available".to_string()
     } else {
-        sanitized
+        sanitized.to_string()
     }
 }
 
@@ -71,12 +74,12 @@ fn redact_secrets(text: &str) -> String {
         [
             (pattern(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>()]+"#), "[url]"),
             (
-                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}\[\]]+"#),
+                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}]+"#),
                 "$1 [redacted]",
             ),
             (
                 pattern(
-                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&\[\]]+"#,
+                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&]+"#,
                 ),
                 "${1}[redacted]",
             ),
@@ -155,5 +158,16 @@ mod tests {
         );
         assert!(text.starts_with("error sending request: "), "{text}");
         assert!(text.to_lowercase().contains("connect"), "{text}");
+    }
+
+    #[test]
+    fn sanitize_error_body_with_secrets_scrubs_echoed_credentials_in_prose() {
+        let body = "Upstream rejected credential sk-live-9876543210 during validation";
+        let sanitized = sanitize_error_body_with_secrets(body, &["sk-live-9876543210"]);
+        assert!(
+            !sanitized.contains("sk-live-9876543210"),
+            "secret leaked in {sanitized}"
+        );
+        assert!(sanitized.contains("[redacted]"));
     }
 }

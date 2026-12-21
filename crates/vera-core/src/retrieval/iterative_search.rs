@@ -6,19 +6,20 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Result;
+use tracing::warn;
 
 use crate::config::VeraConfig;
 use crate::types::{SearchFilters, SearchResult};
 
-use super::query_utils::result_key;
+use super::hybrid::fuse_rrf_multi_weighted;
 use super::search_service::{SearchContext, SearchTimings};
 
 /// Run an iterative (multi-hop) search.
 ///
 /// 1. Execute the initial query via `context.search`.
-/// 2. Extract unique symbol names from the top results.
-/// 3. Run follow-up searches for each extracted symbol.
-/// 4. Merge and deduplicate, preserving the original result order first.
+/// 2. For each hop (`0..hops`), extract newly discovered symbol names from the
+///    current frontier and run follow-up searches concurrently.
+/// 3. Fuse initial (weight `2.0`) and hop results (weight `1.0`) via weighted RRF.
 #[allow(
     clippy::too_many_arguments,
     reason = "Preserve the public search inputs with independent result and hop limits."
@@ -33,6 +34,9 @@ pub async fn execute_iterative_search_with_context(
     result_limit: usize,
     hops: usize,
 ) -> Result<(Vec<SearchResult>, SearchTimings)> {
+    if result_limit == 0 {
+        return Ok((Vec::new(), SearchTimings::default()));
+    }
     let fetch_per_hop = result_limit;
 
     let (initial_results, mut timings) = context
@@ -43,46 +47,56 @@ pub async fn execute_iterative_search_with_context(
         return Ok((initial_results, timings));
     }
 
-    let mut seen = HashSet::new();
-    let mut merged: Vec<SearchResult> = Vec::new();
+    let hop_limit = (fetch_per_hop / 2).max(1);
+    let mut queried_symbols: HashSet<String> = HashSet::new();
+    let mut result_lists: Vec<Vec<SearchResult>> = vec![initial_results.clone()];
+    let mut weights: Vec<f64> = vec![2.0];
+    let mut frontier: Vec<SearchResult> = initial_results;
 
-    for r in &initial_results {
-        let key = result_key(r);
-        if seen.insert(key) {
-            merged.push(r.clone());
+    for _hop in 0..hops {
+        let follow_up_symbols = select_follow_up_symbols(&frontier, &mut queried_symbols);
+        if follow_up_symbols.is_empty() {
+            break;
         }
-    }
 
-    // Extract symbol names from initial results for follow-up queries.
-    let follow_up_symbols = select_follow_up_symbols(&initial_results);
+        let outcomes =
+            futures::future::join_all(follow_up_symbols.iter().map(|symbol| {
+                context.search(index_dir, symbol, intent, config, filters, hop_limit)
+            }))
+            .await;
 
-    for symbol in &follow_up_symbols {
-        let (hop_results, hop_timings) = context
-            .search(
-                index_dir,
-                symbol,
-                intent,
-                config,
-                filters,
-                fetch_per_hop / 2,
-            )
-            .await?;
-        timings.merge(&hop_timings);
-
-        for r in hop_results {
-            let key = result_key(&r);
-            if seen.insert(key) {
-                merged.push(r);
+        let mut next_frontier = Vec::new();
+        for (symbol, outcome) in follow_up_symbols.iter().zip(outcomes) {
+            match outcome {
+                Ok((hop_results, hop_timings)) => {
+                    timings.merge(&hop_timings);
+                    if !hop_results.is_empty() {
+                        next_frontier.extend(hop_results.iter().cloned());
+                        result_lists.push(hop_results);
+                        weights.push(1.0);
+                    }
+                }
+                Err(error) => {
+                    warn!(symbol = %symbol, error = %error, "iterative follow-up search failed; skipping hop");
+                }
             }
         }
+
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
     }
 
-    merged.truncate(result_limit);
-    Ok((merged, timings))
+    let slices: Vec<&[SearchResult]> = result_lists.iter().map(Vec::as_slice).collect();
+    let fused = fuse_rrf_multi_weighted(&slices, &weights, config.retrieval.rrf_k, result_limit);
+    Ok((fused, timings))
 }
 
-fn select_follow_up_symbols(initial_results: &[SearchResult]) -> Vec<String> {
-    let mut seen = HashSet::new();
+fn select_follow_up_symbols(
+    initial_results: &[SearchResult],
+    queried_symbols: &mut HashSet<String>,
+) -> Vec<String> {
     let mut symbols = Vec::new();
 
     for result in initial_results {
@@ -97,7 +111,7 @@ fn select_follow_up_symbols(initial_results: &[SearchResult]) -> Vec<String> {
         ) {
             continue;
         }
-        if seen.insert(name.to_string()) {
+        if queried_symbols.insert(lower) {
             symbols.push(name.to_string());
             if symbols.len() == 5 {
                 break;
@@ -140,10 +154,15 @@ mod tests {
             result_with_symbol("sixth"),
         ];
 
-        let first = select_follow_up_symbols(&results);
-        let second = select_follow_up_symbols(&results);
+        let mut queried_a = HashSet::new();
+        let first = select_follow_up_symbols(&results, &mut queried_a);
+        let mut queried_b = HashSet::new();
+        let second = select_follow_up_symbols(&results, &mut queried_b);
 
         assert_eq!(first, second);
         assert_eq!(first, vec!["first", "second", "third", "fourth", "fifth"]);
+
+        let next_hop = select_follow_up_symbols(&results, &mut queried_a);
+        assert_eq!(next_hop, vec!["sixth"]);
     }
 }

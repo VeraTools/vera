@@ -12,11 +12,12 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use tracing::{debug, warn};
 
 use crate::config::VeraConfig;
-use crate::retrieval::bm25::search_bm25;
+use crate::retrieval::bm25::search_bm25_with_stores_and_filters;
+use crate::storage::bm25::Bm25Index;
 use crate::types::{SearchFilters, SearchResult};
 
 use super::completion_client::CompletionClient;
@@ -36,7 +37,7 @@ pub async fn execute_deep_search_with_context(
     result_limit: usize,
 ) -> Result<(Vec<SearchResult>, SearchTimings)> {
     let start = Instant::now();
-    let plan = prepare_deep_search(index_dir, query).await?;
+    let plan = prepare_deep_search_with_filters(index_dir, query, filters).await?;
     let (results, mut timings) = execute_prepared_deep_search(
         context,
         index_dir,
@@ -61,6 +62,25 @@ pub struct DeepSearchPlan {
 /// Collect hints from the primary index and make at most one completion call.
 /// Reuse the returned plan for every index in a cross-index search.
 pub async fn prepare_deep_search(index_dir: &Path, query: &str) -> Result<DeepSearchPlan> {
+    prepare_deep_search_with_filters(index_dir, query, &SearchFilters::default()).await
+}
+
+/// Like [`prepare_deep_search`], applying `filters` to the BM25 pre-filter
+/// hints and validating index completeness before contacting the completion API.
+pub async fn prepare_deep_search_with_filters(
+    index_dir: &Path,
+    query: &str,
+    filters: &SearchFilters,
+) -> Result<DeepSearchPlan> {
+    // Validate index completeness/format before reading hints or sending
+    // repository metadata to an external completion endpoint.
+    {
+        let check_dir = index_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || super::open_search_metadata(&check_dir))
+            .await
+            .map_err(|e| anyhow::anyhow!("index validation task panicked: {e}"))??;
+    }
+
     let completion_client = match tokio::task::spawn_blocking(
         CompletionClient::from_env_if_configured,
     )
@@ -84,37 +104,68 @@ pub async fn prepare_deep_search(index_dir: &Path, query: &str) -> Result<DeepSe
         });
     };
 
-    // BM25 pre-filter: run a cheap keyword search to gather codebase context
-    // (symbol names and file paths) that helps the LLM generate better rewrites.
+    // BM25 pre-filter: run a cheap filtered keyword search to gather codebase
+    // context (symbol names and file paths) that helps the LLM generate better rewrites.
     let context_hints = {
         let index_dir = index_dir.to_path_buf();
         let query = query.to_string();
-        tokio::task::spawn_blocking(move || bm25_context_hints(&index_dir, &query))
+        let filters = filters.clone();
+        match tokio::task::spawn_blocking(move || bm25_context_hints(&index_dir, &query, &filters))
             .await
-            .map_err(|e| anyhow!("BM25 context hint task failed: {e}"))?
+        {
+            Ok(hints) => hints,
+            Err(e) => {
+                warn!(error = %e, "BM25 context hint task failed; continuing without hints");
+                Vec::new()
+            }
+        }
     };
     debug!(
         hints = context_hints.len(),
         "BM25 pre-filter produced context hints for query expansion"
     );
 
+    // Degrade gracefully to iterative search if query expansion fails or
+    // yields no additional rewrites.
     let expanded = {
         let completion_client = completion_client.clone();
-        let query = query.to_string();
-        tokio::task::spawn_blocking(move || {
-            completion_client.expand_query_with_context(&query, &context_hints)
+        let query_owned = query.to_string();
+        match tokio::task::spawn_blocking(move || {
+            completion_client.expand_query_with_context(&query_owned, &context_hints)
         })
         .await
-        .map_err(|e| anyhow!("completion query expansion task failed: {e}"))?
-        .map_err(|e| anyhow!("failed to generate deep-search query candidates: {e}"))?
+        {
+            Ok(Ok(candidates)) => candidates,
+            Ok(Err(e)) => {
+                warn!(
+                    error = %e,
+                    "completion query expansion failed; falling back to iterative search"
+                );
+                return Ok(DeepSearchPlan {
+                    query: query.to_string(),
+                    expanded: None,
+                });
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "completion query expansion task failed; falling back to iterative search"
+                );
+                return Ok(DeepSearchPlan {
+                    query: query.to_string(),
+                    expanded: None,
+                });
+            }
+        }
     };
 
     let queries = dedupe_queries_with_original(query, expanded);
     if queries.len() <= 1 {
-        return Err(anyhow!(
-            "query expansion produced no additional rewrites; \
-             check completion model output"
-        ));
+        warn!("query expansion produced no additional rewrites; falling back to iterative search");
+        return Ok(DeepSearchPlan {
+            query: query.to_string(),
+            expanded: None,
+        });
     }
 
     Ok(DeepSearchPlan {
@@ -214,8 +265,34 @@ fn dedupe_queries_with_original(original: &str, alternatives: Vec<String>) -> Ve
 const BM25_PREFILTER_LIMIT: usize = 10;
 const MAX_CONTEXT_HINTS: usize = 15;
 
-fn bm25_context_hints(index_dir: &Path, query: &str) -> Vec<String> {
-    let results = match search_bm25(index_dir, query, BM25_PREFILTER_LIMIT) {
+/// Sanitize untrusted repository strings (symbol names, file paths) before
+/// embedding them into an LLM prompt: replace control chars/newlines with spaces
+/// and bound length.
+fn sanitize_hint_value(raw: &str) -> String {
+    const MAX_HINT_CHARS: usize = 120;
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_HINT_CHARS)
+        .collect()
+}
+
+fn bm25_context_hints(index_dir: &Path, query: &str, filters: &SearchFilters) -> Vec<String> {
+    let results = match (|| -> Result<Vec<SearchResult>> {
+        let bm25_index = Bm25Index::open_existing(&index_dir.join("bm25"))?;
+        let metadata_store = super::open_search_metadata(index_dir)?;
+        search_bm25_with_stores_and_filters(
+            &bm25_index,
+            &metadata_store,
+            query,
+            filters,
+            BM25_PREFILTER_LIMIT,
+        )
+    })() {
         Ok(r) => r,
         Err(e) => {
             debug!(error = %e, "BM25 pre-filter failed, continuing without context");
@@ -228,14 +305,20 @@ fn bm25_context_hints(index_dir: &Path, query: &str) -> Vec<String> {
 
     for r in &results {
         if let Some(ref sym) = r.symbol_name {
-            let hint = format!("symbol: {sym}");
+            let safe_sym = sanitize_hint_value(sym);
+            if !safe_sym.is_empty() {
+                let hint = format!("symbol: {safe_sym}");
+                if seen.insert(hint.clone()) {
+                    hints.push(hint);
+                }
+            }
+        }
+        let safe_path = sanitize_hint_value(&r.file_path);
+        if !safe_path.is_empty() {
+            let hint = format!("file: {safe_path}");
             if seen.insert(hint.clone()) {
                 hints.push(hint);
             }
-        }
-        let hint = format!("file: {}", r.file_path);
-        if seen.insert(hint.clone()) {
-            hints.push(hint);
         }
         if hints.len() >= MAX_CONTEXT_HINTS {
             break;

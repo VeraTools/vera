@@ -3,9 +3,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
+#[cfg(target_endian = "little")]
+use zerocopy::IntoBytes;
 
 use crate::embedding::EmbeddingProvider;
 
@@ -44,9 +47,10 @@ impl EmbeddingCheckpoint {
         let dir = sibling_index_dir(idx_dir, INDEX_RESUME_SUFFIX);
         std::fs::create_dir_all(&dir)?;
         let mut connection = Connection::open(dir.join("embeddings.db"))?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS vectors (
                  key BLOB PRIMARY KEY, vector BLOB NOT NULL
              ) WITHOUT ROWID;
@@ -119,7 +123,8 @@ impl EmbeddingCheckpoint {
     ) -> Vec<Option<Vec<f32>>> {
         let lookup = || -> Result<Vec<Option<Vec<f32>>>, CheckpointError> {
             let connection = self.connection()?;
-            let mut statement = connection.prepare("SELECT vector FROM vectors WHERE key = ?1")?;
+            let tx = connection.unchecked_transaction()?;
+            let mut statement = tx.prepare("SELECT vector FROM vectors WHERE key = ?1")?;
             let mut invalid_keys = Vec::new();
             let mut results = Vec::with_capacity(keys.len());
             let mut inferred_dim = expected_dim;
@@ -168,14 +173,17 @@ impl EmbeddingCheckpoint {
             }
             drop(statement);
             if ragged {
+                tx.execute("DELETE FROM vectors", [])?;
+                let _ = tx.commit();
                 return Err(CheckpointError::InvalidDimension);
             }
             if !invalid_keys.is_empty() {
-                let mut del = connection.prepare("DELETE FROM vectors WHERE key = ?1")?;
+                let mut del = tx.prepare("DELETE FROM vectors WHERE key = ?1")?;
                 for key in &invalid_keys {
                     del.execute([key.as_slice()])?;
                 }
             }
+            let _ = tx.commit();
             Ok(results)
         };
         if !self.0.disabled.load(Ordering::Relaxed) {
@@ -193,17 +201,52 @@ impl EmbeddingCheckpoint {
         vec![None; keys.len()]
     }
 
+    /// Look up cached embeddings off the async executor in a single read transaction.
+    pub(crate) async fn lookup_async(
+        &self,
+        keys: Vec<EmbeddingKey>,
+        expected_dim: Option<usize>,
+    ) -> Vec<Option<Vec<f32>>> {
+        if keys.is_empty() || self.0.disabled.load(Ordering::Relaxed) {
+            return vec![None; keys.len()];
+        }
+        let checkpoint = self.clone();
+        let len = keys.len();
+        match tokio::task::spawn_blocking(move || checkpoint.lookup_with_dim(&keys, expected_dim))
+            .await
+        {
+            Ok(results) => results,
+            Err(error) => {
+                self.disable(error);
+                vec![None; len]
+            }
+        }
+    }
+
     /// One transaction per completed batch, off the async executor.
     pub(crate) async fn store(&self, vectors: &[(EmbeddingKey, &[f32])]) {
         if vectors.is_empty() || self.0.disabled.load(Ordering::Relaxed) {
             return;
         }
-        let vectors: Vec<_> = vectors
+        let encoded: Vec<(EmbeddingKey, Vec<u8>)> = vectors
             .iter()
-            .map(|(key, vector)| (*key, vector.to_vec()))
+            .filter(|(_, vector)| !vector.is_empty() && vector.iter().all(|v| v.is_finite()))
+            .map(|(key, vector)| {
+                #[cfg(target_endian = "little")]
+                let bytes = vector.as_bytes().to_vec();
+                #[cfg(not(target_endian = "little"))]
+                let bytes: Vec<u8> = vector
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect();
+                (*key, bytes)
+            })
             .collect();
+        if encoded.is_empty() {
+            return;
+        }
         let checkpoint = self.clone();
-        let result = tokio::task::spawn_blocking(move || checkpoint.store_blocking(&vectors)).await;
+        let result = tokio::task::spawn_blocking(move || checkpoint.store_blocking(&encoded)).await;
         match result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => self.disable(error),
@@ -211,7 +254,7 @@ impl EmbeddingCheckpoint {
         }
     }
 
-    fn store_blocking(&self, vectors: &[(EmbeddingKey, Vec<f32>)]) -> Result<(), CheckpointError> {
+    fn store_blocking(&self, vectors: &[(EmbeddingKey, Vec<u8>)]) -> Result<(), CheckpointError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // A newer run with another model may have reset the checkpoint while
@@ -227,15 +270,9 @@ impl EmbeddingCheckpoint {
         {
             let mut statement = transaction
                 .prepare("INSERT OR IGNORE INTO vectors (key, vector) VALUES (?1, ?2)")?;
-            for (key, vector) in vectors {
-                if vector.is_empty() || !vector.iter().all(|value| value.is_finite()) {
-                    continue;
-                }
-                let bytes: Vec<u8> = vector
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect();
-                statement.execute(params![key.as_slice(), bytes])?;
+            for (key, bytes) in vectors {
+                statement.execute(params![key.as_slice(), bytes.as_slice()])?;
+            }
             }
         }
         transaction.commit()?;

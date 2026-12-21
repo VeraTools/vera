@@ -114,24 +114,22 @@ pub fn collect_stats(repo_path: &Path) -> Result<IndexStats> {
     let metadata_path = idx_dir.join("metadata.db");
     let metadata_store =
         MetadataStore::open_existing(&metadata_path).context("failed to open metadata store")?;
-    crate::indexing::freshness::ensure_index_complete(&idx_dir)?;
+    crate::indexing::freshness::ensure_index_complete_with_store(&idx_dir, &metadata_store)?;
 
-    // Collect counts.
-    let file_count = metadata_store
-        .file_count()
-        .context("failed to get file count")?;
-    let chunk_count = metadata_store
-        .chunk_count()
-        .context("failed to get chunk count")?;
+    let (file_count, chunk_count, raw_lang_stats, index_health) =
+        metadata_store.read_snapshot(|store| {
+            let file_count = store.file_count().context("failed to get file count")?;
+            let chunk_count = store.chunk_count().context("failed to get chunk count")?;
+            let raw_lang_stats = store
+                .language_stats()
+                .context("failed to get language stats")?;
+            let index_health = store.index_health().context("failed to get index health")?;
+            Ok((file_count, chunk_count, raw_lang_stats, index_health))
+        })?;
 
     // Compute index size on disk.
     let index_size_bytes = compute_dir_size(&idx_dir).context("failed to compute index size")?;
     let index_size_human = format_bytes(index_size_bytes);
-
-    // Collect language breakdown.
-    let raw_lang_stats = metadata_store
-        .language_stats()
-        .context("failed to get language stats")?;
 
     let languages: Vec<LanguageStat> = raw_lang_stats
         .into_iter()
@@ -148,9 +146,6 @@ pub fn collect_stats(repo_path: &Path) -> Result<IndexStats> {
             }
         })
         .collect();
-    let index_health = metadata_store
-        .index_health()
-        .context("failed to get index health")?;
 
     Ok(IndexStats {
         file_count,
@@ -180,20 +175,40 @@ pub fn collect_overview_filtered(
     let metadata_path = idx_dir.join("metadata.db");
     let store =
         MetadataStore::open_existing(&metadata_path).context("failed to open metadata store")?;
+    crate::indexing::freshness::ensure_index_complete_with_store(&idx_dir, &store)?;
 
     let index_size_bytes = compute_dir_size(&idx_dir)?;
     let index_size_human = format_bytes(index_size_bytes);
 
-    if exact_paths.is_none() {
-        return collect_full_overview(&store, index_size_human);
-    }
+    // Run overview queries inside a single consistent read snapshot.
+    // Both full and filtered overviews share the same 2-query aggregation path
+    // so metrics (`total_lines`, `top_directories`, `languages` ordering) agree.
+    let (summaries, symbol_type_totals) = store.read_snapshot(|store| match exact_paths {
+        None => {
+            let summaries = store.all_file_chunk_summaries()?;
+            let symbol_type_totals = store.symbol_type_stats()?;
+            Ok((summaries, symbol_type_totals))
+        }
+        Some(exact_paths) => {
+            let mut files = store.indexed_files()?;
+            files.retain(|path| {
+                let normalized: std::borrow::Cow<'_, str> = if path.contains('\\') {
+                    std::borrow::Cow::Owned(path.replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(path.as_str())
+                };
+                exact_paths.contains(path) || exact_paths.contains(normalized.as_ref())
+            });
+            if files.is_empty() {
+                return Ok((HashMap::new(), Vec::new()));
+            }
+            let summaries = store.file_chunk_summaries(&files)?;
+            let symbol_type_totals = store.symbol_type_counts(&files)?;
+            Ok((summaries, symbol_type_totals))
+        }
+    })?;
 
-    let mut files = store.indexed_files()?;
-    if let Some(exact_paths) = exact_paths {
-        files.retain(|path| exact_paths.contains(path));
-    }
-
-    if files.is_empty() {
+    if summaries.is_empty() {
         return Ok(ProjectOverview {
             file_count: 0,
             chunk_count: 0,
@@ -208,45 +223,49 @@ pub fn collect_overview_filtered(
         });
     }
 
-    // Two grouped queries replace one content-fetching query per file: the
-    // overview only needs counts, line spans, languages, and symbol types.
-    let summaries = store.file_chunk_summaries(&files)?;
-    let symbol_type_totals = store.symbol_type_counts(&files)?;
+    let mut included_files: Vec<String> = summaries.keys().cloned().collect();
+    included_files.sort();
 
     let mut language_files: BTreeMap<String, u64> = BTreeMap::new();
     let mut language_chunks: BTreeMap<String, u64> = BTreeMap::new();
     let mut top_directories: HashMap<String, u64> = HashMap::new();
-    let mut hotspots: Vec<(String, u64)> = Vec::with_capacity(files.len());
+    const HOTSPOT_LIMIT: usize = 10;
+    let mut hotspots: Vec<(String, u64)> = Vec::with_capacity(HOTSPOT_LIMIT + 1);
     let mut entry_points = Vec::new();
     let mut total_lines = 0u64;
     let mut chunk_count = 0u64;
 
-    for file in &files {
-        // Files retained by the filter but absent from the index contribute
-        // nothing, exactly as when their chunk fetch used to come back empty.
+    for file in &included_files {
         let Some(summary) = summaries.get(file) else {
             continue;
         };
 
         chunk_count += summary.chunk_count;
-        hotspots.push((file.clone(), summary.chunk_count));
+        let qualifies = hotspots.len() < HOTSPOT_LIMIT
+            || hotspots.last().is_some_and(|(last_path, last_count)| {
+                summary.chunk_count > *last_count
+                    || (summary.chunk_count == *last_count && file < last_path)
+            });
+        if qualifies {
+            hotspots.push((file.clone(), summary.chunk_count));
+            hotspots.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+            hotspots.truncate(HOTSPOT_LIMIT);
+        }
 
         if is_entry_point_path(file) {
             entry_points.push(file.clone());
         }
 
-        let top_dir = file
-            .split('/')
-            .next()
-            .filter(|dir| !dir.is_empty())
-            .unwrap_or(".")
-            .to_string();
-        *top_directories.entry(top_dir).or_default() += 1;
+        let top_dir = match file.split_once(['/', '\\']) {
+            Some((dir, _)) if !dir.is_empty() => dir,
+            _ => ".",
+        };
+        *top_directories.entry(top_dir.to_string()).or_default() += 1;
 
         *language_files.entry(summary.language.clone()).or_default() += 1;
         *language_chunks.entry(summary.language.clone()).or_default() += summary.chunk_count;
 
-        total_lines += summary.max_line_end as u64;
+        total_lines += u64::from(summary.max_line_end);
     }
 
     let mut languages: Vec<LanguageOverview> = language_chunks
@@ -296,67 +315,10 @@ pub fn collect_overview_filtered(
         .collect();
 
     entry_points.sort();
-    let conventions = detect_conventions_from_files(&files);
+    let conventions = detect_conventions_from_files(&included_files);
 
     Ok(ProjectOverview {
-        file_count: files.len() as u64,
-        chunk_count,
-        total_lines,
-        index_size_human,
-        languages,
-        top_directories,
-        symbol_types,
-        entry_points,
-        hotspots,
-        conventions,
-    })
-}
-
-fn collect_full_overview(
-    store: &MetadataStore,
-    index_size_human: String,
-) -> Result<ProjectOverview> {
-    let file_count = store.file_count()?;
-    let chunk_count = store.chunk_count()?;
-    let total_lines = store.total_lines()?;
-
-    let chunk_stats = store.language_stats()?;
-    let file_stats = store.language_file_counts()?;
-    let file_map: HashMap<&str, u64> = file_stats
-        .iter()
-        .map(|(lang, count)| (lang.as_str(), *count))
-        .collect();
-    let languages = chunk_stats
-        .iter()
-        .map(|(lang, chunks)| LanguageOverview {
-            language: lang.clone(),
-            files: file_map.get(lang.as_str()).copied().unwrap_or(0),
-            chunks: *chunks,
-        })
-        .collect();
-
-    let top_directories = store
-        .top_directories(15)?
-        .into_iter()
-        .map(|(directory, files)| DirectoryStat { directory, files })
-        .collect();
-
-    let symbol_types = store
-        .symbol_type_stats()?
-        .into_iter()
-        .map(|(symbol_type, count)| SymbolTypeStat { symbol_type, count })
-        .collect();
-
-    let entry_points = store.entry_points()?;
-    let hotspots = store
-        .hotspot_files(10)?
-        .into_iter()
-        .map(|(file_path, chunks)| HotspotFile { file_path, chunks })
-        .collect();
-    let conventions = detect_conventions_from_files(&store.indexed_files()?);
-
-    Ok(ProjectOverview {
-        file_count,
+        file_count: included_files.len() as u64,
         chunk_count,
         total_lines,
         index_size_human,
@@ -417,9 +379,12 @@ fn matches_convention_pattern(pattern: &str, files: &[Vec<String>]) -> bool {
     }
     files.iter().any(|components| {
         components.iter().any(|component| {
-            if pattern.starts_with('.') && component.len() >= pattern.len() {
-                let suffix = &component[component.len() - pattern.len()..];
-                suffix.eq_ignore_ascii_case(pattern)
+            if pattern.starts_with('.') {
+                let comp_bytes = component.as_bytes();
+                let pat_bytes = pattern.as_bytes();
+                comp_bytes.len() >= pat_bytes.len()
+                    && comp_bytes[comp_bytes.len() - pat_bytes.len()..]
+                        .eq_ignore_ascii_case(pat_bytes)
             } else {
                 component.eq_ignore_ascii_case(pattern)
             }
@@ -486,8 +451,10 @@ fn open_metadata(repo_path: &Path) -> Result<MetadataStore> {
     if !idx_dir.exists() {
         anyhow::bail!(crate::indexing::missing_index_message(repo_path));
     }
-    MetadataStore::open_existing(&idx_dir.join("metadata.db"))
-        .context("failed to open metadata store")
+    let store = MetadataStore::open_existing(&idx_dir.join("metadata.db"))
+        .context("failed to open metadata store")?;
+    crate::indexing::freshness::ensure_index_complete_with_store(&idx_dir, &store)?;
+    Ok(store)
 }
 
 /// Find all call sites that reference a given symbol name.
@@ -507,21 +474,39 @@ pub fn find_dead_symbols(repo_path: &Path) -> Result<Vec<DeadSymbol>> {
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-/// Recursively compute the total size of files in a directory.
+/// Recursively compute the total size of files in a directory without following symlinks
+/// inside the directory (the root path itself may be a symlink to a relocated index dir).
 fn compute_dir_size(dir: &Path) -> Result<u64> {
-    let mut total = 0u64;
-    if dir.is_file() {
-        return Ok(dir.metadata().map(|m| m.len()).unwrap_or(0));
+    let meta = match std::fs::metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect path: {}", dir.display()));
+        }
+    };
+    if meta.is_file() {
+        return Ok(meta.len());
     }
+    compute_dir_size_entries(dir)
+}
+
+fn compute_dir_size_entries(dir: &Path) -> Result<u64> {
+    let mut total = 0u64;
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("failed to read directory: {}", dir.display()))?;
     for entry in entries {
         let entry = entry.context("failed to read directory entry")?;
-        let path = entry.path();
-        if path.is_dir() {
-            total += compute_dir_size(&path)?;
-        } else {
-            total += path.metadata().map(|m| m.len()).unwrap_or(0);
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            total += compute_dir_size_entries(&entry.path())?;
+        } else if file_type.is_file() {
+            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
         }
     }
     Ok(total)
@@ -670,6 +655,10 @@ mod tests {
             &detect(&["src\\proto\\client.ts"]),
             "Protocol Buffers"
         ));
+
+        // Multibyte UTF-8 filenames shorter than or overlapping a dot-prefixed
+        // pattern byte length must never panic on byte slicing.
+        let _ = detect(&["é.rs", "ü.env", "日本語/файл.ts"]);
     }
 
     #[tokio::test]

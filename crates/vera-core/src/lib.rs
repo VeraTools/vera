@@ -9,7 +9,7 @@
 //! - [`parsing`] — Tree-sitter based source code parsing and AST extraction.
 //! - [`indexing`] — Building and maintaining the search index (BM25, vectors).
 //! - [`retrieval`] — Hybrid search, fusion, and reranking pipeline.
-//! - [`storage`] — Persistent storage backends (SQLite + sqlite-vec, Tantivy).
+//! - [`storage`] — Persistent storage backends (SQLite, flat SIMD vectors, Tantivy).
 //! - [`embedding`] — Embedding generation via external API providers.
 
 mod cancellation;
@@ -52,14 +52,3 @@ pub mod stats;
 
 #[cfg(test)]
 mod test_env;
-
-#[cfg(test)]
-pub(crate) mod test_serial {
-    use std::sync::Mutex;
-    pub static COUNTER_SERIAL: Mutex<()> = Mutex::new(());
-    pub fn counter_guard() -> std::sync::MutexGuard<'static, ()> {
-        COUNTER_SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}

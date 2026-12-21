@@ -79,6 +79,15 @@ pub(super) fn diversify_by_file(results: Vec<SearchResult>) -> Vec<SearchResult>
         return results;
     }
 
+    // Shift negative scores (produced by noise penalties) by `min_score` so
+    // multiplicative decay strictly lowers excess same-file chunks instead of
+    // moving negative values closer to zero.
+    let min_score = results
+        .iter()
+        .map(|r| r.score)
+        .filter(|score| score.is_finite())
+        .fold(0.0_f64, f64::min);
+
     let mut file_counts: HashMap<String, usize> = HashMap::new();
     let mut scored: Vec<(f64, usize, SearchResult)> = results
         .into_iter()
@@ -88,7 +97,11 @@ pub(super) fn diversify_by_file(results: Vec<SearchResult>) -> Vec<SearchResult>
             *count += 1;
             let effective_score = if *count > FILE_SATURATION_THRESHOLD {
                 let excess = (*count - FILE_SATURATION_THRESHOLD) as f64;
-                result.score * FILE_SATURATION_DECAY.powf(excess)
+                if result.score < 0.0 {
+                    min_score + (result.score - min_score) * FILE_SATURATION_DECAY.powf(excess)
+                } else {
+                    result.score * FILE_SATURATION_DECAY.powf(excess)
+                }
             } else {
                 result.score
             };
@@ -96,11 +109,44 @@ pub(super) fn diversify_by_file(results: Vec<SearchResult>) -> Vec<SearchResult>
         })
         .collect();
 
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.cmp(&b.1))
-    });
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 
     scored.into_iter().map(|(_, _, result)| result).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Language;
+
+    fn make(path: &str, score: f64, line: u32) -> SearchResult {
+        SearchResult {
+            file_path: path.to_string(),
+            line_start: line,
+            line_end: line + 5,
+            content: String::new(),
+            language: Language::Rust,
+            score,
+            symbol_name: None,
+            symbol_type: None,
+            part_index: None,
+        }
+    }
+
+    #[test]
+    fn diversify_by_file_penalizes_negative_duplicate_scores_monotonically() {
+        // Two chunks from file A with negative scores (-0.2, -0.3) and one from
+        // file B with -0.4: decaying A's duplicate must push it *below* A's first
+        // chunk and toward min_score (-0.4), never closer to 0.0.
+        let results = vec![
+            make("a.rs", -0.2, 1),
+            make("a.rs", -0.3, 10),
+            make("b.rs", -0.4, 1),
+        ];
+        let diversified = diversify_by_file(results);
+        assert_eq!(diversified[0].file_path, "a.rs");
+        assert_eq!(diversified[0].line_start, 1);
+        assert_eq!(diversified[1].file_path, "a.rs");
+        assert_eq!(diversified[1].line_start, 10);
+    }
 }

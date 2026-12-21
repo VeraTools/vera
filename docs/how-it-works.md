@@ -23,7 +23,7 @@ While parsing, Vera also records call sites, type relationships (`implements`, `
 
 **Keyword index (BM25).** A Tantivy full-text index over chunk content, symbol names, and file paths, with identifier-aware tokenization (so `parseConfig` and `parse_config` both match "parse config") and stemming. It is what makes exact names, config keys, and file names easy to find.
 
-**Vector index.** Each chunk is turned into an embedding, a list of numbers that places code with similar meaning close together. The query is embedded the same way, and Vera finds the nearest chunks with an exact scan over a memory-mapped vector file using SIMD instructions (by default; `VERA_VECTOR_SCAN=vec0` selects sqlite-vec instead). This finds "authentication middleware" even when the code never uses those words. With the default scan, `--lang` and `--path` filters skip ineligible chunks as the scan goes rather than filtering afterward.
+**Vector index.** Each chunk is turned into an embedding, a list of numbers that places code with similar meaning close together. The query is embedded the same way, and Vera finds the nearest chunks with an exact scan over a memory-mapped flat vector file using SIMD instructions. This finds "authentication middleware" even when the code never uses those words. By default, `--lang` and `--path` filters skip ineligible chunks as the scan goes rather than filtering afterward (falling back to post-filtering when filter-during-scan is disabled or unavailable).
 
 Neither index is enough alone. Keyword search misses code described in different words; embedding search is weak on exact identifiers. Running both covers each one's blind spots.
 
@@ -60,7 +60,7 @@ Everything for a project lives in `.vera/` at the project root:
 
 - a SQLite database with chunk metadata, file hashes, call sites, and parse health
 - a Tantivy directory for keyword search
-- the embeddings, stored in SQLite (`sqlite-vec`) and in a flat file that is memory-mapped for fast exact scans
+- the embeddings, stored in immutable generation-named flat files memory-mapped for fast exact SIMD scans alongside a compact SQLite rowid mapping (`vectors.db`)
 
 There is no database server, daemon, or background process. Downloaded models live in Vera's data directory (see [installation](installation.md#where-vera-keeps-files)).
 

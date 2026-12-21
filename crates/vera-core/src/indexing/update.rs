@@ -14,30 +14,27 @@
 //! 5. For deleted files: remove chunks, vectors, BM25 entries, and hashes
 //! 6. Return an UpdateSummary describing what changed
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use rayon::prelude::*;
-use sha2::{Digest, Sha256};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::CancellationToken;
 use crate::config::VeraConfig;
 use crate::discovery;
-use crate::embedding::{
-    EmbeddingError, EmbeddingProvider, EmbeddingRequestStats,
-    embed_chunks_concurrent_with_progress_and_cancellation,
-};
+use crate::embedding::{EmbeddingProvider, EmbeddingRequestStats};
 use crate::parsing;
 use crate::storage::bm25::Bm25Index;
-use crate::storage::metadata::{FileIndexState, FileIndexStatus, MetadataStore};
+use crate::storage::metadata::MetadataStore;
 use crate::storage::vector::VectorStore;
-use crate::types::Language;
 
 use super::checkpoint::EmbeddingCheckpoint;
+pub use super::ingest::content_hash;
+use super::ingest::{
+    PreparedFile, bounded_embedding_parallelism, embed_chunks_with_checkpoint, parse_paths_parallel,
+};
 use super::pipeline;
 use super::pipeline::FileError;
 use super::telemetry::{PhaseSecs, rounded_secs};
@@ -117,30 +114,9 @@ pub enum UpdateProgress {
     StorageDone,
 }
 
-/// Parsed update data held in memory until embedding has succeeded.
-struct PreparedFile {
-    path: String,
-    hash: String,
-    stamp: Option<String>,
+struct UpdatePreparedFile {
+    file: PreparedFile,
     modified: bool,
-    chunks: Vec<crate::types::Chunk>,
-    references: Vec<parsing::references::RawReference>,
-    type_relations: Vec<parsing::type_relations::RawTypeRelation>,
-    state: FileIndexState,
-}
-
-fn collect_prepared_results(
-    results: Vec<(PreparedFile, Option<FileError>)>,
-) -> (Vec<PreparedFile>, Vec<FileError>) {
-    let mut prepared_files = Vec::with_capacity(results.len());
-    let mut parse_errors = Vec::new();
-    for (prepared, parse_error) in results {
-        prepared_files.push(prepared);
-        if let Some(parse_error) = parse_error {
-            parse_errors.push(parse_error);
-        }
-    }
-    (prepared_files, parse_errors)
 }
 
 fn processed_file_counts(files: impl IntoIterator<Item = bool>) -> (usize, usize) {
@@ -153,82 +129,6 @@ fn processed_file_counts(files: impl IntoIterator<Item = bool>) -> (usize, usize
                 (modified, added + 1)
             }
         })
-}
-
-/// Compute a SHA-256 content hash for a file's contents.
-pub fn content_hash(content: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(content.as_bytes());
-    let hash = hasher.finalize();
-    hash.iter().fold(String::with_capacity(64), |mut s, b| {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
-pub(crate) fn detect_language_for_path(file_path: impl AsRef<Path>) -> Language {
-    let file_path = file_path.as_ref();
-    file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(Language::from_filename)
-        .unwrap_or_else(|| {
-            let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            Language::from_extension(ext)
-        })
-}
-
-pub(crate) fn hash_for_indexing_source_with_config(
-    content: &str,
-    rel_path: &str,
-    language: Language,
-    repo_root: &Path,
-    config: &crate::config::IndexingConfig,
-) -> String {
-    content_hash(&source_for_indexing_hash_with_config(
-        content, rel_path, language, repo_root, config,
-    ))
-}
-
-#[cfg(test)]
-pub(crate) fn hash_for_indexing_source(
-    content: &str,
-    rel_path: &str,
-    language: Language,
-    repo_root: &Path,
-    max_file_size_bytes: u64,
-) -> String {
-    let config = crate::config::IndexingConfig {
-        max_file_size_bytes,
-        ..Default::default()
-    };
-    hash_for_indexing_source_with_config(content, rel_path, language, repo_root, &config)
-}
-
-fn source_for_indexing_hash_with_config<'a>(
-    content: &'a str,
-    rel_path: &str,
-    language: Language,
-    repo_root: &Path,
-    config: &crate::config::IndexingConfig,
-) -> Cow<'a, str> {
-    if language != Language::Rst {
-        return Cow::Borrowed(content);
-    }
-
-    let absolute_path = repo_root.join(rel_path);
-    match parsing::sphinx::preprocess_rst_with_config(content, &absolute_path, repo_root, config) {
-        Ok(preprocessed) => Cow::Owned(preprocessed),
-        Err(err) => {
-            warn!(
-                file = %rel_path,
-                error = %err,
-                "failed to preprocess rst for hashing; falling back to raw source"
-            );
-            Cow::Borrowed(content)
-        }
-    }
 }
 
 /// Incrementally update the index for a repository.
@@ -367,40 +267,67 @@ where
         .canonicalize()
         .with_context(|| format!("failed to resolve path: {}", repo_path.display()))?;
 
-    let idx_dir = staged.map_or_else(
-        || pipeline::index_dir(&repo_root),
-        |(path, _)| path.to_path_buf(),
-    );
-    if !idx_dir.exists() {
-        bail!(super::missing_index_message(&repo_root));
+    let canonical_idx_dir = pipeline::index_dir(&repo_root);
+    let idx_dir = staged.map_or_else(|| canonical_idx_dir.clone(), |(path, _)| path.to_path_buf());
+    let is_staged = staged.is_some();
+    if !is_staged {
+        super::ensure_not_vera_home(&idx_dir)?;
+        let old_dir = pipeline::sibling_index_dir(&idx_dir, "old");
+        if !idx_dir.exists() && !old_dir.exists() {
+            bail!(super::missing_index_message(&repo_root));
+        }
     }
-
-    let _index_lock = if staged.is_none() {
-        Some(
-            crate::indexing::lock::IndexLock::acquire_blocking_for_index_dir(&idx_dir)
-                .context("failed to acquire index lock")?,
-        )
-    } else {
-        None
-    };
 
     info!(path = %repo_root.display(), "starting incremental update");
 
-    // ── 2. Discover current files on disk ────────────────────────
-    let discovery_start = Instant::now();
-    let metadata_path = idx_dir.join("metadata.db");
-    let metadata_store =
-        MetadataStore::open(&metadata_path).context("failed to open metadata store")?;
-    let stored = metadata_store.file_fingerprints()?;
-    let stamps = (!options.verify).then(|| super::freshness::known_stamps(&stored));
-    let disc = discovery::discover_files_with_stamps(
-        &repo_root,
-        &config.indexing,
-        cancellation,
-        stamps.as_ref(),
-    )
-    .context("file discovery failed")?;
-    phase_secs.discovery = rounded_secs(discovery_start.elapsed());
+    // ── 2. Lock, recover, open metadata, and discover files off the reactor ─
+    let (_index_lock, metadata_store, stored, disc, discovery_elapsed) = {
+        let idx_dir = idx_dir.clone();
+        let repo_root = repo_root.clone();
+        let indexing_config = config.indexing.clone();
+        let verify = options.verify;
+        let cancellation = cancellation.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let index_lock = if !is_staged {
+                let lock =
+                    crate::indexing::lock::IndexLock::acquire_blocking_for_index_dir_cancellable(
+                        &idx_dir,
+                        &cancellation,
+                    )
+                    .context("failed to acquire index lock")?;
+                pipeline::recover_index_directories(&idx_dir)
+                    .context("failed to recover index directories")?;
+                if !idx_dir.exists() {
+                    bail!(super::missing_index_message(&repo_root));
+                }
+                Some(lock)
+            } else {
+                None
+            };
+            let discovery_start = Instant::now();
+            let metadata_path = idx_dir.join("metadata.db");
+            let metadata_store =
+                MetadataStore::open(&metadata_path).context("failed to open metadata store")?;
+            let stored = metadata_store.file_fingerprints()?;
+            let disc = discovery::discover_files_with_fingerprints(
+                &repo_root,
+                &indexing_config,
+                &cancellation,
+                (!verify).then_some(&stored),
+            )
+            .context("file discovery failed")?;
+            Ok((
+                index_lock,
+                metadata_store,
+                stored,
+                disc,
+                discovery_start.elapsed(),
+            ))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("update setup task panicked: {error}"))??
+    };
+    phase_secs.discovery = rounded_secs(discovery_elapsed);
     on_progress(UpdateProgress::DiscoveryDone {
         file_count: disc.files.len(),
     });
@@ -491,28 +418,49 @@ where
         stored_dim = dim;
     }
 
-    let checkpoint = provider
-        .and_then(|provider| EmbeddingCheckpoint::for_provider(&idx_dir, provider, model_name));
+    // Store checkpoints at the canonical `<repo>/.vera.resume` so worktree
+    // seeds retain saved API embeddings even when the ephemeral staging dir drops.
+    let checkpoint = provider.and_then(|provider| {
+        EmbeddingCheckpoint::for_provider(&canonical_idx_dir, provider, model_name)
+    });
 
-    let vectorless_files = if full_text_only {
-        HashSet::new()
-    } else {
-        repair_vector_coverage(
-            &metadata_store,
-            &idx_dir.join("metadata.db"),
-            &idx_dir.join("vectors.db"),
-            stored_dim,
-        )?
+    let repairing = metadata_store
+        .get_index_meta(super::freshness::INDEX_COMPLETE_KEY)
+        .context("failed to read index completeness")?
+        .as_deref()
+        == Some("0");
+
+    let (metadata_store, disc, stored, vectorless_files, mut classified) = {
+        let idx_dir = idx_dir.clone();
+        let repo_root = repo_root.clone();
+        let max_file_size_bytes = config.indexing.max_file_size_bytes;
+        let verify = options.verify;
+        let cancellation = cancellation.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let vectorless_files = if full_text_only {
+                HashSet::new()
+            } else {
+                repair_vector_coverage(
+                    &metadata_store,
+                    &idx_dir.join("metadata.db"),
+                    &idx_dir.join("vectors.db"),
+                    stored_dim,
+                )?
+            };
+            let classified = super::freshness::classify_files(
+                &disc,
+                &stored,
+                &repo_root,
+                max_file_size_bytes,
+                verify,
+                &cancellation,
+            )?;
+            Ok((metadata_store, disc, stored, vectorless_files, classified))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("classification task panicked: {error}"))??
     };
 
-    let mut classified = super::freshness::classify_files(
-        &disc,
-        &stored,
-        &repo_root,
-        &config.indexing,
-        options.verify,
-        cancellation,
-    )?;
     // Unreadable discovered files are deliberately not removed or overwritten.
     let mut modified = classified.modified;
     classified.unchanged.retain(|path| {
@@ -533,24 +481,43 @@ where
     added.sort();
 
     let pending_files = modified.len() + added.len();
-    // Repairing an interrupted update must not defer files whose data it removed.
-    let repairing = metadata_store
-        .get_index_meta(super::freshness::INDEX_COMPLETE_KEY)
-        .context("failed to read index completeness")?
-        .as_deref()
-        == Some("0");
-    let files_to_process = options
-        .max_files
-        .filter(|_| !repairing)
-        .unwrap_or(pending_files)
-        .min(pending_files);
-    let modified_to_process = modified.len().min(files_to_process);
-    let added_to_process = added
-        .len()
-        .min(files_to_process.saturating_sub(modified_to_process));
-    let files_deferred = pending_files - modified_to_process - added_to_process;
-    modified.truncate(modified_to_process);
-    added.truncate(added_to_process);
+    let files_deferred = if let Some(max_files) = options.max_files {
+        if repairing {
+            // Repair must process every dirty or vectorless file so the index
+            // can return to a consistent state, while still respecting
+            // `max_files` for unrelated newly added or modified files.
+            let (mut must_repair, mut other_modified): (Vec<String>, Vec<String>) =
+                modified.into_iter().partition(|path| {
+                    vectorless_files.contains(path)
+                        || stored
+                            .get(path)
+                            .is_some_and(|fp| fp.content_hash.is_empty())
+                });
+            let remaining_budget = max_files.saturating_sub(must_repair.len());
+            let other_mod_take = other_modified.len().min(remaining_budget);
+            let added_take = added
+                .len()
+                .min(remaining_budget.saturating_sub(other_mod_take));
+            other_modified.truncate(other_mod_take);
+            added.truncate(added_take);
+            must_repair.extend(other_modified);
+            must_repair.sort();
+            modified = must_repair;
+            pending_files - modified.len() - added.len()
+        } else {
+            let files_to_process = max_files.min(pending_files);
+            let modified_to_process = modified.len().min(files_to_process);
+            let added_to_process = added
+                .len()
+                .min(files_to_process.saturating_sub(modified_to_process));
+            modified.truncate(modified_to_process);
+            added.truncate(added_to_process);
+            pending_files - modified_to_process - added_to_process
+        }
+    } else {
+        0
+    };
+    drop(stored);
 
     info!(
         modified = modified.len(),
@@ -578,97 +545,74 @@ where
         .map(|path| (path, true))
         .chain(added.iter().cloned().map(|path| (path, false)))
         .collect();
-    let mut prepared_files = Vec::new();
+    let files_to_index_len = files_to_index.len();
+    let mut prepared_files: Vec<UpdatePreparedFile> = Vec::new();
     let mut parse_errors = Vec::new();
     let mut files_unreadable = disc.error_skipped + classified.unreadable.len();
 
     if !files_to_index.is_empty() {
-        // Parse and chunk new/modified files. Tree-sitter parsing is CPU-bound,
-        // so this is parallelized with rayon (mirrors pipeline.rs's full-index
-        // path). Results are still staged in `PreparedFile` and written only
-        // after embedding succeeds. Parallelism here must not move any write
-        // earlier.
-        let parsed: Vec<Option<(PreparedFile, Option<FileError>)>> = files_to_index
-            .par_iter()
-            .map(
-                |(rel_path, is_modified)| {
-                    cancellation.check()?;
-                    let language = detect_language_for_path(rel_path);
-                    // Only selected files are read here. Certify precisely the
-                    // source parsed, not an earlier classification snapshot.
-                    let (content, stamp) = match super::file_stamp::read_source_with_stamp_at(
-                        &disc.root_dir, Path::new(rel_path),
-                    ) {
-                        Ok(read) => read,
-                        Err(error) => {
-                            warn!(file = %rel_path, %error, "failed to read file for update; preserving indexed data");
-                            return Ok(None);
-                        }
-                    };
-                    let normalized_source = source_for_indexing_hash_with_config(
-                        &content,
-                        rel_path,
-                        language,
-                        &repo_root,
-                        &config.indexing,
-                    );
-                    let hash = content_hash(&normalized_source);
-                    let stamp = stamp.filter(|_| language != Language::Rst);
-
-                    let src = if language == Language::Rst {
-                        normalized_source.as_ref()
-                    } else {
-                        content.as_str()
-                    };
-                    let (chunks, refs, type_relations, file_state, parse_error) =
-                        chunk_file_for_update(src, rel_path, language, config);
-
-                    debug!(
-                        file = %rel_path,
-                        chunks = chunks.len(),
-                        refs = refs.len(),
-                        type_relations = type_relations.len(),
-                        "parsed file"
-                    );
-
-                    Ok(Some((
-                        PreparedFile {
-                            path: rel_path.clone(),
-                            hash,
-                            stamp,
-                            modified: *is_modified,
-                            chunks,
-                            references: refs,
-                            type_relations,
-                            state: file_state,
-                        },
-                        parse_error,
-                    )))
-                },
-            )
-            .collect::<Result<_>>()?;
-        cancellation.check()?;
-
-        // `files_to_index` order is preserved by `collect`, so the sequential
-        // and parallel paths produce identical `prepared_files` ordering.
-        files_unreadable += parsed.iter().filter(|file| file.is_none()).count();
-        (prepared_files, parse_errors) =
-            collect_prepared_results(parsed.into_iter().flatten().collect());
+        // Parse and chunk new/modified files off the Tokio reactor. Results
+        // stay staged in memory and are written only after embedding succeeds.
+        let (parsed_prepared, parsed_errors, read_errors) = {
+            let root_dir = disc.root_dir.clone();
+            let repo_root = repo_root.clone();
+            let config = config.clone();
+            let cancellation = cancellation.clone();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let rel_paths: Vec<&str> = files_to_index.iter().map(|(p, _)| p.as_str()).collect();
+                let outcomes = parse_paths_parallel(
+                    &root_dir,
+                    &rel_paths,
+                    &repo_root,
+                    &config,
+                    &cancellation,
+                )?;
+                let (prepared, errors, unreadable) = super::ingest::collect_parsed_outcomes(
+                    outcomes
+                        .into_iter()
+                        .zip(files_to_index.into_iter().map(|(_, m)| m)),
+                    |file, meta| super::ingest::PreparedFileWithMeta { file, meta },
+                );
+                let prepared = prepared
+                    .into_iter()
+                    .map(|item| UpdatePreparedFile {
+                        file: item.file,
+                        modified: item.meta,
+                    })
+                    .collect();
+                Ok((prepared, errors, unreadable))
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("update parse task panicked: {error}"))??
+        };
+        files_unreadable += read_errors;
+        prepared_files = parsed_prepared;
+        parse_errors = parsed_errors;
     }
 
     let all_chunks: Vec<_> = prepared_files
         .iter_mut()
-        .flat_map(|file| file.chunks.drain(..))
+        .flat_map(|item| item.file.chunks.drain(..))
         .collect();
-    let file_states: Vec<_> = prepared_files
+    let files_with_tree_sitter_errors = prepared_files
         .iter()
-        .map(|file| file.state.clone())
-        .collect();
+        .filter(|item| {
+            item.file.state.status == crate::storage::metadata::FileIndexStatus::Indexed
+                && item.file.state.tree_has_error
+        })
+        .count();
+    let files_using_tier0_fallback = prepared_files
+        .iter()
+        .filter(|item| {
+            item.file.state.status == crate::storage::metadata::FileIndexStatus::Indexed
+                && item.file.state.tier0_fallback
+        })
+        .count();
     phase_secs.parse = rounded_secs(parse_start.elapsed());
 
-    if !files_to_index.is_empty() {
+    if files_to_index_len > 0 {
         on_progress(UpdateProgress::ParsingDone {
-            file_count: files_to_index.len(),
+            file_count: files_to_index_len,
             chunk_count: all_chunks.len(),
         });
     } else {
@@ -680,54 +624,31 @@ where
     }
 
     let mut embeddings = if let Some(provider) = provider.filter(|_| !all_chunks.is_empty()) {
-        let (batch_size, max_concurrent_requests) = config.embedding.bounded_parallelism();
-        if batch_size != config.embedding.batch_size
-            || max_concurrent_requests != config.embedding.max_concurrent_requests
-        {
-            info!(
-                configured_batch_size = config.embedding.batch_size,
-                configured_concurrency = config.embedding.max_concurrent_requests,
-                max_in_flight_inputs = config.embedding.max_in_flight_inputs,
-                batch_size,
-                max_concurrent_requests,
-                "clamped update embedding parallelism to the in-flight input bound"
-            );
-        }
+        let (batch_size, max_concurrent_requests) = bounded_embedding_parallelism(config, "update");
         let progress_cb = |done: usize, total: usize| {
             on_progress(UpdateProgress::EmbeddingProgress { done, total });
         };
-        progress_cb(0, all_chunks.len());
         let embed_start = Instant::now();
-        let embedding_result = embed_chunks_concurrent_with_progress_and_cancellation(
+        let embeddings = embed_chunks_with_checkpoint(
             provider,
             &all_chunks,
             batch_size,
             max_concurrent_requests,
             config.indexing.max_chunk_bytes,
-            cancellation.as_async_token(),
+            cancellation,
             checkpoint.as_ref(),
+            || if is_staged { "index" } else { "update" },
             progress_cb,
         )
         .await;
         phase_secs.embed = rounded_secs(embed_start.elapsed());
-        let embeddings = match embedding_result {
-            Ok(embeddings) => embeddings,
-            Err(error) => {
-                if matches!(error, EmbeddingError::Cancelled) {
-                    cancellation.check()?;
-                }
-                return Err(error).context(EmbeddingCheckpoint::failure_context(
-                    checkpoint.as_ref(),
-                    "update",
-                ));
-            }
-        };
+        let embeddings = embeddings?;
         on_progress(UpdateProgress::EmbeddingDone {
             count: embeddings.len(),
         });
         embeddings
     } else {
-        if !files_to_index.is_empty() {
+        if files_to_index_len > 0 {
             on_progress(UpdateProgress::EmbeddingDone { count: 0 });
         }
         Vec::new()
@@ -741,148 +662,203 @@ where
         super::truncate_embeddings(&mut embeddings, stored_dim)
     };
     let (processed_modified, processed_added) =
-        processed_file_counts(prepared_files.iter().map(|file| file.modified));
+        processed_file_counts(prepared_files.iter().map(|item| item.modified));
+    let deleted_count = deleted.len();
 
-    if !deleted.is_empty() || !prepared_files.is_empty() {
-        let vector_path = idx_dir.join("vectors.db");
-        let vector_store = if full_text_only {
-            None
-        } else {
-            Some(
-                VectorStore::open(&vector_path, final_stored_dim)
-                    .context("failed to open vector store for update")?,
-            )
-        };
-        let bm25_dir = idx_dir.join("bm25");
-        let bm25_index =
-            Bm25Index::open(&bm25_dir).context("failed to open BM25 index for update")?;
+    let total_chunks = {
+        let idx_dir = idx_dir.clone();
+        let indexing_config = config.indexing.clone();
+        let backfills = classified.backfills;
+        let cancellation = cancellation.clone();
+        tokio::task::spawn_blocking(move || -> Result<u64> {
+            if !deleted.is_empty() || !prepared_files.is_empty() {
+                let vector_path = idx_dir.join("vectors.db");
+                let vector_store = if full_text_only {
+                    None
+                } else {
+                    Some(
+                        VectorStore::open(&vector_path, final_stored_dim)
+                            .context("failed to open vector store for update")?,
+                    )
+                };
+                let bm25_dir = idx_dir.join("bm25");
+                let bm25_index = Bm25Index::open_existing(&bm25_dir)
+                    .context("failed to open BM25 index for update")?;
 
-        // Queue all BM25 deletions before additions in one writer lifecycle.
-        // Publish it before file hashes certify the replacement stores.
-        let mut bm25_deletions: Vec<&str> = deleted.iter().map(String::as_str).collect();
-        let cleanup_chunk_data: Vec<bool> = prepared_files
-            .iter()
-            .map(|file| {
-                if file.modified {
-                    return Ok(true);
+                let mut bm25_deletions: Vec<&str> = deleted.iter().map(String::as_str).collect();
+                let cleanup_chunk_data: Vec<bool> = prepared_files
+                    .iter()
+                    .map(|item| {
+                        if item.modified {
+                            return Ok(true);
+                        }
+                        metadata_store
+                            .has_chunks_by_file(&item.file.path)
+                            .with_context(|| {
+                                format!("failed to inspect existing chunks for {}", item.file.path)
+                            })
+                    })
+                    .collect::<Result<_>>()?;
+                bm25_deletions.extend(
+                    prepared_files
+                        .iter()
+                        .zip(&cleanup_chunk_data)
+                        .filter(|(_, cleanup)| **cleanup)
+                        .map(|(item, _)| item.file.path.as_str()),
+                );
+
+                // All parsing, embedding, and read-only cleanup discovery is complete.
+                // Writes below publish the prepared update and must run to completion.
+                cancellation.check()?;
+                let dirty_hashes: Vec<(&str, &str)> = prepared_files
+                    .iter()
+                    .map(|item| item.file.path.as_str())
+                    .chain(deleted.iter().map(String::as_str))
+                    .map(|path| (path, ""))
+                    .collect();
+                metadata_store.in_transaction(|store| {
+                    store
+                        .set_index_meta(super::freshness::INDEX_COMPLETE_KEY, "0")
+                        .context("failed to mark index update incomplete")?;
+                    store
+                        .set_file_hashes_batch_borrowed(&dirty_hashes)
+                        .context("failed to mark changed files for repair")?;
+                    Ok(())
+                })?;
+
+                bm25_index
+                    .replace_chunks(&bm25_deletions, &all_chunks)
+                    .context("failed to replace updated BM25 documents")?;
+
+                if let Some(vector_store) = &vector_store {
+                    let batch: Vec<(&str, &[f32])> = embeddings
+                        .iter()
+                        .map(|(id, vector)| (id.as_str(), vector.as_slice()))
+                        .collect();
+                    vector_store
+                        .replace_files_batch(&bm25_deletions, &batch)
+                        .context("failed to replace updated vectors")?;
                 }
-                metadata_store
-                    .has_chunks_by_file(&file.path)
-                    .with_context(|| format!("failed to inspect existing chunks for {}", file.path))
-            })
-            .collect::<Result<_>>()?;
-        bm25_deletions.extend(
-            prepared_files
-                .iter()
-                .zip(&cleanup_chunk_data)
-                .filter(|(_, cleanup)| **cleanup)
-                .map(|(file, _)| file.path.as_str()),
-        );
+                // Release raw embeddings before hydrating/writing metadata.
+                drop(embeddings);
 
-        // All parsing, embedding, and read-only cleanup discovery is complete.
-        // Writes below publish the prepared update and must run to completion.
-        cancellation.check()?;
-        metadata_store
-            .set_index_meta(super::freshness::INDEX_COMPLETE_KEY, "0")
-            .context("failed to mark index update incomplete")?;
-        // A blank hash never matches, so if these writes are interrupted the
-        // next update reprocesses each touched file (or removes it if it is
-        // gone) even when its contents were restored in the meantime.
-        let dirty_hashes: Vec<(&str, &str)> = prepared_files
-            .iter()
-            .map(|file| file.path.as_str())
-            .chain(deleted.iter().map(String::as_str))
-            .map(|path| (path, ""))
-            .collect();
-        metadata_store
-            .set_file_hashes_batch_borrowed(&dirty_hashes)
-            .context("failed to mark changed files for repair")?;
-        bm25_index
-            .replace_chunks(&bm25_deletions, &all_chunks)
-            .context("failed to replace updated BM25 documents")?;
+                let touched_paths: Vec<&str> = dirty_hashes.iter().map(|(path, _)| *path).collect();
+                let file_refs: Vec<(&str, &[parsing::references::RawReference])> = prepared_files
+                    .iter()
+                    .filter(|item| !item.file.references.is_empty())
+                    .map(|item| (item.file.path.as_str(), item.file.references.as_slice()))
+                    .collect();
+                let file_type_relations: Vec<(&str, &[parsing::type_relations::RawTypeRelation])> =
+                    prepared_files
+                        .iter()
+                        .filter(|item| !item.file.type_relations.is_empty())
+                        .map(|item| {
+                            (item.file.path.as_str(), item.file.type_relations.as_slice())
+                        })
+                        .collect();
+                let file_states: Vec<_> =
+                    prepared_files.iter().map(|item| item.file.state.clone()).collect();
+                let file_hashes: Vec<(&str, &str, Option<&str>)> = prepared_files
+                    .iter()
+                    .map(|item| {
+                        (
+                            item.file.path.as_str(),
+                            item.file.hash.as_str(),
+                            item.file.stamp.as_deref(),
+                        )
+                    })
+                    .collect();
 
-        // A previous attempt may have failed after writing one store but before
-        // committing the file hash. Cleaning every prepared path makes retries
-        // idempotent for both modified and newly added files. Keep deleted
-        // hashes until BM25 and vectors are cleaned, so a retry still finds
-        // deleted paths if publication stops between stores.
-        if let Some(vector_store) = &vector_store {
-            let prefixes: Vec<String> = bm25_deletions
-                .iter()
-                .map(|path| format!("{path}:"))
-                .collect();
-            let batch: Vec<(&str, &[f32])> = embeddings
-                .iter()
-                .map(|(id, vector)| (id.as_str(), vector.as_slice()))
-                .collect();
-            vector_store
-                .replace_batch(&prefixes, &batch)
-                .context("failed to replace updated vectors")?;
-        }
-        let touched_paths: Vec<&str> = dirty_hashes.iter().map(|(path, _)| *path).collect();
-        metadata_store
-            .cleanup_files(&touched_paths, &bm25_deletions, &deleted)
-            .context("failed to clean changed file metadata")?;
-        // Batched into a single transaction instead of up to two commits per
-        // file. This stays at the same point in the sequence as the per-file
-        // writes it replaces, so the "nothing is replaced until embedding
-        // succeeds" guarantee is unchanged.
-        let file_refs: Vec<(&str, &[parsing::references::RawReference])> = prepared_files
-            .iter()
-            .filter(|file| !file.references.is_empty())
-            .map(|file| (file.path.as_str(), file.references.as_slice()))
-            .collect();
-        let file_type_relations: Vec<(&str, &[parsing::type_relations::RawTypeRelation])> =
-            prepared_files
-                .iter()
-                .filter(|file| !file.type_relations.is_empty())
-                .map(|file| (file.path.as_str(), file.type_relations.as_slice()))
-                .collect();
-        metadata_store
-            .insert_parse_artifacts_batch_borrowed(&file_refs, &file_type_relations)
-            .context("failed to store references and type relations")?;
+                // Commit all metadata updates, stamp backfills, and (if clean)
+                // completeness certification in ONE atomic SQLite transaction so
+                // readers never observe a mid-commit cleanup_files -> insert_chunks gap.
+                let remaining_dirty: Vec<String> = metadata_store.in_transaction(|store| {
+                    store
+                        .cleanup_files(&touched_paths, &bm25_deletions, &deleted)
+                        .context("failed to clean changed file metadata")?;
+                    store
+                        .insert_parse_artifacts_batch_borrowed(&file_refs, &file_type_relations)
+                        .context("failed to store references and type relations")?;
+                    if !all_chunks.is_empty() {
+                        store
+                            .insert_chunks(&all_chunks)
+                            .context("failed to insert updated chunk metadata")?;
+                    }
+                    if !file_states.is_empty() {
+                        store
+                            .insert_file_states(&file_states)
+                            .context("failed to update file index states")?;
+                    }
+                    store
+                        .set_file_hashes_with_stamps(&file_hashes)
+                        .context("failed to update file hashes")?;
+                    store
+                        .backfill_file_stamps(&backfills)
+                        .context("failed to refresh unchanged file stamps")?;
+                    let dirty = store.dirty_file_paths()?;
+                    if dirty.is_empty() {
+                        super::freshness::record_index_snapshot(store, &indexing_config)
+                            .context("failed to update index freshness metadata")?;
+                    }
+                    Ok(dirty)
+                })?;
+                drop(all_chunks);
+                drop(prepared_files);
+                if !remaining_dirty.is_empty() {
+                    bail!(
+                        "index repair could not complete because {} dirty files remain unreadable ({}); fix readability and rerun `vera update` or `vera index --replace`",
+                        remaining_dirty.len(),
+                        remaining_dirty
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            } else {
+                drop(embeddings);
+                drop(all_chunks);
+                drop(prepared_files);
+                let remaining_dirty: Vec<String> = metadata_store.in_transaction(|store| {
+                    store
+                        .backfill_file_stamps(&backfills)
+                        .context("failed to refresh unchanged file stamps")?;
+                    let dirty = store.dirty_file_paths()?;
+                    if dirty.is_empty() {
+                        super::freshness::record_index_snapshot(store, &indexing_config)
+                            .context("failed to update index freshness metadata")?;
+                    }
+                    Ok(dirty)
+                })?;
+                if !remaining_dirty.is_empty() {
+                    bail!(
+                        "index repair could not complete because {} dirty files remain unreadable ({}); fix readability and rerun `vera update` or `vera index --replace`",
+                        remaining_dirty.len(),
+                        remaining_dirty
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
 
-        if !all_chunks.is_empty() {
             metadata_store
-                .insert_chunks(&all_chunks)
-                .context("failed to insert updated chunk metadata")?;
-        }
+                .chunk_count()
+                .context("failed to count chunks")
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("update storage task panicked: {error}"))??
+    };
 
-        if !file_states.is_empty() {
-            metadata_store
-                .insert_file_states(&file_states)
-                .context("failed to update file index states")?;
-        }
-        let file_hashes: Vec<(&str, &str, Option<&str>)> = prepared_files
-            .iter()
-            .map(|file| {
-                (
-                    file.path.as_str(),
-                    file.hash.as_str(),
-                    file.stamp.as_deref(),
-                )
-            })
-            .collect();
-        metadata_store
-            .set_file_hashes_with_stamps(&file_hashes)
-            .context("failed to update file hashes")?;
-    }
-
-    // ── 5. Get final counts ──────────────────────────────────────
-    metadata_store
-        .backfill_file_stamps(&classified.backfills)
-        .context("failed to refresh unchanged file stamps")?;
-    let total_chunks = metadata_store
-        .chunk_count()
-        .context("failed to count chunks")?;
-    super::freshness::record_index_snapshot(&metadata_store, &config.indexing)
-        .context("failed to update index freshness metadata")?;
     let embeddings_reused = checkpoint
         .as_ref()
         .map_or(0, EmbeddingCheckpoint::reused_count);
     drop(checkpoint);
-    if provider.is_some_and(EmbeddingProvider::checkpoints_embeddings) {
-        EmbeddingCheckpoint::remove(&idx_dir);
+    if files_deferred == 0 && provider.is_some_and(EmbeddingProvider::checkpoints_embeddings) {
+        EmbeddingCheckpoint::remove(&canonical_idx_dir);
     }
     on_progress(UpdateProgress::StorageDone);
     phase_secs.store = rounded_secs(store_start.elapsed());
@@ -894,10 +870,10 @@ where
     let summary = UpdateSummary {
         files_modified: processed_modified,
         files_added: processed_added,
-        files_deleted: deleted.len(),
+        files_deleted: deleted_count,
         files_unchanged: unchanged,
-        files_with_tree_sitter_errors: pipeline::count_tree_sitter_error_files(&file_states),
-        files_using_tier0_fallback: pipeline::count_tier0_fallback_files(&file_states),
+        files_with_tree_sitter_errors,
+        files_using_tier0_fallback,
         parse_errors,
         files_deferred,
         files_unreadable,
@@ -957,64 +933,6 @@ fn repair_vector_coverage(
     Ok(vectorless_files)
 }
 
-fn chunk_file_for_update(
-    src: &str,
-    rel_path: &str,
-    language: Language,
-    config: &VeraConfig,
-) -> (
-    Vec<crate::types::Chunk>,
-    Vec<parsing::references::RawReference>,
-    Vec<parsing::type_relations::RawTypeRelation>,
-    FileIndexState,
-    Option<FileError>,
-) {
-    let state =
-        |status: FileIndexStatus, tree_has_error: bool, tier0_fallback: bool, chunk_count: u64| {
-            FileIndexState {
-                file_path: rel_path.to_string(),
-                language: language.to_string(),
-                status,
-                tree_has_error,
-                tier0_fallback,
-                chunk_count,
-            }
-        };
-    match parsing::parse_file_full(src, rel_path, language, &config.indexing) {
-        Ok(parsing::ParsedFile {
-            chunks,
-            references: refs,
-            type_relations,
-            diagnostics,
-        }) => {
-            let chunk_count = chunks.len() as u64;
-            let mut file_state = state(
-                FileIndexStatus::Indexed,
-                diagnostics.tree_has_error,
-                diagnostics.used_tier0_fallback,
-                chunk_count,
-            );
-            if let Some(chunk) = chunks.first() {
-                file_state.language = chunk.language.to_string();
-            }
-            (chunks, refs, type_relations, file_state, None)
-        }
-        Err(err) => {
-            warn!(file = %rel_path, error = %err, "parse error during update");
-            (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                state(FileIndexStatus::ParseError, false, false, 0),
-                Some(FileError {
-                    file_path: rel_path.to_string(),
-                    error: err.to_string(),
-                }),
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "update_tests.rs"]
 mod tests;
@@ -1022,6 +940,7 @@ mod tests;
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
+    use crate::embedding::EmbeddingError;
     use crate::embedding::test_helpers::CheckpointProvider;
     use crate::indexing::index_repository;
     use tempfile::tempdir;
@@ -1219,7 +1138,8 @@ mod checkpoint_tests {
 
 #[cfg(test)]
 mod regression_tests {
-    use super::{content_hash, hash_for_indexing_source};
+    use super::super::ingest::hash_for_indexing_source;
+    use super::content_hash;
     use crate::config::VeraConfig;
     use crate::embedding::test_helpers::MockProvider;
     use crate::indexing::{
@@ -1409,20 +1329,13 @@ mod regression_tests {
             .unwrap();
         assert_eq!((summary.files_modified, summary.files_unchanged), (0, 2));
 
-        // Vectors without a chunk, mapped or not, are deleted and the
+        // Vectors without a matching metadata chunk are deleted and the
         // indexed chunks keep theirs.
         let store = VectorStore::open(&vector_path, 8).unwrap();
         store.insert("gone.rs:1:1", &[0.5; 8]).unwrap();
-        rusqlite::Connection::open(&vector_path)
-            .unwrap()
-            .execute(
-                "INSERT INTO vec_chunks (rowid, embedding) VALUES (9999, ?1)",
-                [vec![0u8; 8 * 4]],
-            )
-            .unwrap();
         assert_eq!(
             VectorStore::stored_chunk_count(&vector_path).unwrap(),
-            chunk_count + 2
+            chunk_count + 1
         );
         update_repository(dir.path(), &provider, &config, "mock-model")
             .await

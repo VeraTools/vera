@@ -12,9 +12,11 @@ use anyhow::Result;
 use crate::chunk_text::file_name;
 use crate::config::VeraConfig;
 use crate::retrieval::apply_filters;
+use crate::retrieval::file_scan::language_for_path;
 use crate::retrieval::query_utils::{
     content_declares_public_symbol, content_starts_with_impl, file_stem,
-    looks_like_compound_identifier, looks_like_filename, path_depth, result_key, trim_query_token,
+    is_capitalized_type_candidate, looks_like_compound_identifier, looks_like_filename, path_depth,
+    result_key, trim_query_token,
 };
 #[cfg(test)]
 use crate::retrieval::ranking::apply_query_ranking_with_filters;
@@ -22,8 +24,12 @@ use crate::retrieval::ranking::{
     RankingStage, apply_query_ranking_multi_query_with_config,
     apply_query_ranking_with_filters_and_config, is_path_weighted_query,
 };
+use crate::retrieval::search_service::SearchContext;
 use crate::storage::metadata::MetadataStore;
-use crate::types::{Chunk, SearchFilters, SearchResult, SymbolType};
+use crate::types::{Chunk, Language, SearchFilters, SearchResult, SymbolType};
+
+/// Maximum stem-matched files queried for supplemental definitions.
+const MAX_STEM_MATCHED_FILES: usize = 20;
 
 #[cfg(test)]
 pub(crate) fn augment_exact_match_candidates(
@@ -67,12 +73,12 @@ pub(crate) fn augment_exact_match_candidates_with_store_and_config(
     filters: &SearchFilters,
     config: &VeraConfig,
 ) -> Result<Vec<SearchResult>> {
-    let supplemental = collect_exact_match_candidates(store, indexed_files, query, 0)?;
+    let supplemental = collect_exact_match_candidates(store, indexed_files, query, 0, filters)?;
 
     // Concept matches only fire when no exact filename or identifier matched.
     // They join the pool tail so ranking signals can decide their position.
     let concept = if supplemental.is_empty() {
-        collect_concept_matched_files(store, indexed_files, query)?
+        collect_concept_matched_files(store, indexed_files, query, filters)?
             .into_iter()
             .map(|chunk| chunk.into_search_result(0.0))
             .collect()
@@ -112,14 +118,75 @@ pub fn augment_multi_query_exact_matches(
         return Ok(apply_filters(results, filters, result_limit));
     };
     let indexed_files = store.indexed_files()?;
+    augment_multi_query_exact_matches_with_store_and_config(
+        &store,
+        &indexed_files,
+        queries,
+        results,
+        filters,
+        &VeraConfig::default(),
+        result_limit,
+    )
+}
 
+/// Multi-query exact-match augmentation backed by `SearchContext`'s cached
+/// `SearchStores` and caller `VeraConfig`, offloaded to `spawn_blocking`.
+pub(crate) async fn augment_multi_query_exact_matches_with_context(
+    context: &SearchContext,
+    index_dir: &Path,
+    queries: &[String],
+    results: Vec<SearchResult>,
+    filters: &SearchFilters,
+    config: &VeraConfig,
+    result_limit: usize,
+) -> Result<Vec<SearchResult>> {
+    if queries.is_empty() {
+        return Ok(apply_filters(results, filters, result_limit));
+    }
+
+    let Ok(stores) = context.search_stores_async(index_dir).await else {
+        return Ok(apply_filters(results, filters, result_limit));
+    };
+    let queries_owned = queries.to_vec();
+    let filters_owned = filters.clone();
+    let config_owned = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let indexed_files = stores.indexed_files()?;
+        let store = stores
+            .bm25_metadata
+            .lock()
+            .map_err(|_| anyhow::anyhow!("BM25 metadata store lock poisoned"))?;
+        augment_multi_query_exact_matches_with_store_and_config(
+            &store,
+            &indexed_files,
+            &queries_owned,
+            results,
+            &filters_owned,
+            &config_owned,
+            result_limit,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("multi-query exact-match augmentation task panicked: {e}"))?
+}
+
+fn augment_multi_query_exact_matches_with_store_and_config(
+    store: &MetadataStore,
+    indexed_files: &[String],
+    queries: &[String],
+    results: Vec<SearchResult>,
+    filters: &SearchFilters,
+    config: &VeraConfig,
+    result_limit: usize,
+) -> Result<Vec<SearchResult>> {
     let mut per_query: Vec<std::vec::IntoIter<SearchResult>> = Vec::with_capacity(queries.len());
     let mut concept_candidates = Vec::new();
     for (query_index, query) in queries.iter().enumerate() {
-        let exact = collect_exact_match_candidates(&store, &indexed_files, query, query_index)?;
+        let exact =
+            collect_exact_match_candidates(store, indexed_files, query, query_index, filters)?;
         if exact.is_empty() {
             concept_candidates.extend(
-                collect_concept_matched_files(&store, &indexed_files, query)?
+                collect_concept_matched_files(store, indexed_files, query, filters)?
                     .into_iter()
                     .map(|chunk| chunk.into_search_result(0.0)),
             );
@@ -160,9 +227,30 @@ pub fn augment_multi_query_exact_matches(
         merged,
         RankingStage::Initial,
         filters,
-        &VeraConfig::default(),
+        config,
     );
     Ok(apply_filters(ranked, filters, result_limit))
+}
+
+/// Pre-filter an indexed file path before sorting/truncating supplemental lists.
+///
+/// `.h` headers can be indexed as C++ rather than C; allow `.h` through a
+/// `cpp` language filter so the subsequent chunk-level `filters.matches` makes
+/// the exact decision without starving C++ headers.
+fn file_matches_filters(filters: &SearchFilters, file_path: &str) -> bool {
+    let lang = language_for_path(file_path);
+    if filters.matches_file(file_path, lang) {
+        return true;
+    }
+    if lang == Language::C
+        && filters
+            .language
+            .as_deref()
+            .is_some_and(|requested| requested.eq_ignore_ascii_case("cpp"))
+    {
+        return filters.matches_file(file_path, Language::Cpp);
+    }
+    false
 }
 
 #[derive(Debug)]
@@ -185,6 +273,7 @@ pub(crate) fn collect_exact_match_candidates(
     indexed_files: &[String],
     query: &str,
     query_index: usize,
+    filters: &SearchFilters,
 ) -> Result<Vec<SearchResult>> {
     let mut candidates = Vec::new();
 
@@ -195,7 +284,10 @@ pub(crate) fn collect_exact_match_candidates(
     {
         let mut matching_files: Vec<String> = indexed_files
             .iter()
-            .filter(|path| file_name(path).eq_ignore_ascii_case(&filename))
+            .filter(|path| {
+                file_name(path).eq_ignore_ascii_case(&filename)
+                    && file_matches_filters(filters, path)
+            })
             .cloned()
             .collect();
         matching_files.sort_by(|a, b| path_depth(a).cmp(&path_depth(b)).then(a.cmp(b)));
@@ -235,8 +327,13 @@ pub(crate) fn collect_exact_match_candidates(
         // This catches definitions that weren't found by symbol name lookup,
         // e.g. when the file is sessions.py and the query is "Session".
         let seen_files: HashSet<String> = chunks.iter().map(|c| c.file_path.clone()).collect();
-        let stem_chunks =
-            collect_stem_matched_definitions(store, indexed_files, &identifier, &seen_files)?;
+        let stem_chunks = collect_stem_matched_definitions(
+            store,
+            indexed_files,
+            &identifier,
+            &seen_files,
+            filters,
+        )?;
         chunks.extend(stem_chunks);
 
         for chunk in chunks {
@@ -276,12 +373,13 @@ pub(crate) fn collect_stem_matched_definitions(
     indexed_files: &[String],
     identifier: &str,
     already_seen: &HashSet<String>,
+    filters: &SearchFilters,
 ) -> Result<Vec<crate::types::Chunk>> {
     let identifier_lower = identifier.to_ascii_lowercase();
-    let mut results = Vec::new();
+    let mut matched_files: Vec<&str> = Vec::new();
 
     for file_path in indexed_files {
-        if already_seen.contains(file_path.as_str()) {
+        if already_seen.contains(file_path.as_str()) || !file_matches_filters(filters, file_path) {
             continue;
         }
         let fname = file_name(file_path).to_ascii_lowercase();
@@ -294,15 +392,32 @@ pub(crate) fn collect_stem_matched_definitions(
             || (stem.len() >= 4 && identifier_lower.starts_with(stem))
             || (identifier_lower.len() >= 4 && stem.starts_with(&identifier_lower));
 
-        if !is_stem_match {
-            continue;
+        if is_stem_match {
+            matched_files.push(file_path.as_str());
         }
+    }
 
+    matched_files.sort_by(|a, b| path_depth(a).cmp(&path_depth(b)).then(a.cmp(b)));
+
+    let mut results = Vec::new();
+    let mut eligible_files = 0usize;
+    for file_path in matched_files {
+        if eligible_files >= MAX_STEM_MATCHED_FILES {
+            break;
+        }
         let chunks = store.get_chunks_by_file(file_path)?;
+        let mut added_for_file = false;
         for chunk in chunks {
             if is_definition_chunk(&chunk) {
-                results.push(chunk);
+                let candidate = chunk.clone().into_search_result(1.0);
+                if filters.matches(&candidate) {
+                    results.push(chunk);
+                    added_for_file = true;
+                }
             }
+        }
+        if added_for_file {
+            eligible_files += 1;
         }
     }
 
@@ -318,6 +433,7 @@ pub(crate) fn collect_concept_matched_files(
     store: &crate::storage::metadata::MetadataStore,
     indexed_files: &[String],
     query: &str,
+    filters: &SearchFilters,
 ) -> Result<Vec<crate::types::Chunk>> {
     let keywords: Vec<String> = query
         .split_whitespace()
@@ -335,6 +451,9 @@ pub(crate) fn collect_concept_matched_files(
     let mut matched_files = Vec::new();
 
     for file_path in indexed_files {
+        if !file_matches_filters(filters, file_path) {
+            continue;
+        }
         let fname = file_name(file_path).to_ascii_lowercase();
         let stem = file_stem(&fname);
         if stem.len() < 4 {
@@ -476,14 +595,43 @@ pub(crate) fn extract_exact_filename(query: &str) -> Option<String> {
 }
 
 pub(crate) fn extract_exact_identifier_case(query: &str) -> Option<String> {
-    let single_token_query = query.split_whitespace().count() == 1;
-    query
-        .split_whitespace()
+    const SYMBOL_CUES: &[&str] = &[
+        "class",
+        "struct",
+        "trait",
+        "interface",
+        "enum",
+        "function",
+        "method",
+        "definition",
+        "impl",
+    ];
+    let is_symbol_cue = |token: &str| {
+        SYMBOL_CUES
+            .iter()
+            .any(|cue| token.eq_ignore_ascii_case(cue))
+    };
+
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let single_token_query = tokens.len() == 1;
+    let trimmed_tokens: Vec<&str> = tokens
+        .into_iter()
         .map(trim_query_token)
         .filter(|token| !token.is_empty())
+        .collect();
+    let has_symbol_cue =
+        trimmed_tokens.len() <= 3 && trimmed_tokens.iter().any(|token| is_symbol_cue(token));
+
+    trimmed_tokens
+        .into_iter()
         .find(|token| {
+            if !single_token_query && is_symbol_cue(token) {
+                return false;
+            }
             (!looks_like_filename(token) || contains_namespace_separator(token))
-                && (looks_like_compound_identifier(token) || single_token_query)
+                && (looks_like_compound_identifier(token)
+                    || single_token_query
+                    || (has_symbol_cue && is_capitalized_type_candidate(token)))
         })
         .map(ToString::to_string)
 }
@@ -621,7 +769,9 @@ mod tests {
         store.insert_chunks(&[chunk]).unwrap();
 
         let files = store.indexed_files().unwrap();
-        let results = collect_exact_match_candidates(&store, &files, "Session", 0).unwrap();
+        let results =
+            collect_exact_match_candidates(&store, &files, "Session", 0, &SearchFilters::default())
+                .unwrap();
 
         assert!(results.is_empty());
     }
@@ -660,7 +810,14 @@ mod tests {
         let index_dir = crate::indexing::index_dir(dir.path());
         let store = MetadataStore::open(&index_dir.join("metadata.db")).unwrap();
         let files = store.indexed_files().unwrap();
-        let results = collect_exact_match_candidates(&store, &files, "MixerConsole", 0).unwrap();
+        let results = collect_exact_match_candidates(
+            &store,
+            &files,
+            "MixerConsole",
+            0,
+            &SearchFilters::default(),
+        )
+        .unwrap();
         assert!(
             !results.is_empty(),
             "exact-name augmentation must reach split symbol"

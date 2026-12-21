@@ -3,7 +3,8 @@
 use crate::chunk_text::file_name;
 use crate::retrieval::query_classifier::{QueryType, classify_query};
 use crate::retrieval::query_utils::{
-    looks_like_compound_identifier, looks_like_filename, trim_query_token,
+    is_capitalized_type_candidate, looks_like_compound_identifier, looks_like_filename,
+    trim_query_token,
 };
 use crate::types::SymbolType;
 
@@ -64,40 +65,65 @@ impl QueryFeatures {
             .iter()
             .find(|token| looks_like_filename(token) && !looks_like_qualified_identifier(token))
             .map(|token| file_name(token).to_string());
-        let exact_identifier = raw_tokens
-            .iter()
-            .map(|token| trim_query_token(token))
-            .find(|token| {
-                !token.is_empty()
-                    && (looks_like_qualified_identifier(token)
-                        || (!looks_like_filename(&token.to_ascii_lowercase())
-                            && looks_like_compound_identifier(token)))
-            })
-            .map(|token| token.to_ascii_lowercase())
-            .or_else(|| {
-                if query_type == QueryType::Identifier && cleaned_tokens.len() == 1 {
-                    cleaned_tokens
-                        .first()
-                        .filter(|token| {
-                            !looks_like_filename(token) || looks_like_qualified_identifier(token)
-                        })
-                        .cloned()
-                } else {
-                    None
-                }
-            });
-        let exact_identifier_case = exact_identifier.as_ref().and_then(|_| {
+        let requested_symbol_types = requested_symbol_types(&lower);
+        let mentions_definition = mentions_any(
+            &lower,
+            &[
+                "definition",
+                "definitions",
+                "define",
+                "declared",
+                "declaration",
+            ],
+        );
+        let mentions_implementation = mentions_any(
+            &lower,
+            &[
+                "implementation",
+                "implementations",
+                "impl",
+                "mounted",
+                "registration",
+            ],
+        );
+        let has_symbol_lookup_cue =
+            !requested_symbol_types.is_empty() || mentions_definition || mentions_implementation;
+        let allow_exact_identifier_in_query =
+            query_type == QueryType::Identifier || raw_tokens.len() <= 3 || has_symbol_lookup_cue;
+
+        let exact_identifier_raw: Option<String> = if allow_exact_identifier_in_query {
             raw_tokens
                 .iter()
                 .map(|token| trim_query_token(token))
                 .find(|token| {
                     !token.is_empty()
                         && (looks_like_qualified_identifier(token)
-                            || (!looks_like_filename(&token.to_ascii_lowercase())
-                                && looks_like_compound_identifier(token)))
+                            || (!looks_like_filename(token)
+                                && (looks_like_compound_identifier(token)
+                                    || (is_capitalized_type_candidate(token)
+                                        && (has_symbol_lookup_cue || raw_tokens.len() <= 2)))))
                 })
                 .map(ToString::to_string)
-        });
+                .or_else(|| {
+                    if query_type == QueryType::Identifier && raw_tokens.len() == 1 {
+                        raw_tokens
+                            .first()
+                            .map(|token| trim_query_token(token))
+                            .filter(|token| {
+                                !token.is_empty()
+                                    && (!looks_like_filename(token)
+                                        || looks_like_qualified_identifier(token))
+                            })
+                            .map(ToString::to_string)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        let exact_identifier = exact_identifier_raw.as_deref().map(str::to_ascii_lowercase);
+        let exact_identifier_case = exact_identifier_raw;
         let keywords = cleaned_tokens
             .iter()
             .filter(|token| {
@@ -112,10 +138,10 @@ impl QueryFeatures {
             .map(|token| trim_query_token(token).to_ascii_lowercase())
             .filter(|word| word.len() > 2 && !QUERY_STOPWORDS.contains(&word.as_str()))
             .collect();
-        let requested_symbol_types = requested_symbol_types(&lower);
 
-        // Extract CamelCase/snake_case identifiers embedded in NL queries.
-        // "How does StateManager handle transitions" → ["statemanager"]
+        // Extract CamelCase/snake_case identifiers embedded in NL queries,
+        // preserving original case so case-sensitive definition matching works.
+        // "How does StateManager handle transitions" → ["StateManager"]
         let embedded_symbols = if query_type == QueryType::NaturalLanguage {
             extract_embedded_symbols(&raw_tokens, exact_identifier.as_deref())
         } else {
@@ -179,26 +205,8 @@ impl QueryFeatures {
                 let t = trim_query_token(token);
                 t.eq_ignore_ascii_case("and") || t.eq_ignore_ascii_case("or")
             }),
-            mentions_implementation: mentions_any(
-                &lower,
-                &[
-                    "implementation",
-                    "implementations",
-                    "impl",
-                    "mounted",
-                    "registration",
-                ],
-            ),
-            mentions_definition: mentions_any(
-                &lower,
-                &[
-                    "definition",
-                    "definitions",
-                    "define",
-                    "declared",
-                    "declaration",
-                ],
-            ),
+            mentions_implementation,
+            mentions_definition,
             exact_filename,
             exact_identifier,
             keywords,
@@ -361,8 +369,8 @@ pub(super) fn split_camel_identifier(value: &str) -> Vec<String> {
 
 /// Extract CamelCase/camelCase identifiers embedded in NL queries.
 ///
-/// "How does StateManager handle transitions" → ["statemanager"]
-/// "Where is the parseConfig function" → ["parseconfig"]
+/// "How does StateManager handle transitions" → ["StateManager"]
+/// "Where is the parseConfig function" → ["parseConfig"]
 ///
 /// These are compound identifiers that contain mixed case transitions,
 /// indicating a specific code symbol the user is asking about.
@@ -379,19 +387,18 @@ pub(super) fn extract_embedded_symbols(
                 return None;
             }
             // Must have a case transition (CamelCase or camelCase).
-            let has_case_transition = trimmed
-                .as_bytes()
-                .windows(2)
-                .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase());
+            let has_case_transition = trimmed.as_bytes().windows(2).any(|pair| {
+                (pair[0].is_ascii_lowercase() || pair[0].is_ascii_digit())
+                    && pair[1].is_ascii_uppercase()
+            });
             if !has_case_transition {
                 return None;
             }
-            let lower = trimmed.to_ascii_lowercase();
             // Skip if this is already the exact_identifier (already boosted separately).
-            if exact_lower.as_deref() == Some(&lower) {
+            if exact_lower.as_deref() == Some(trimmed.to_ascii_lowercase().as_str()) {
                 return None;
             }
-            Some(lower)
+            Some(trimmed.to_string())
         })
         .collect()
 }
@@ -464,5 +471,26 @@ mod tests {
         assert!(!looks_like_qualified_identifier("config.toml"));
         assert!(looks_like_qualified_identifier("config.retrieval.rrf_k"));
         assert!(looks_like_qualified_identifier("crate::retrieval::hybrid"));
+    }
+
+    #[test]
+    fn capitalized_nl_queries_do_not_hijack_exact_identifier() {
+        let nl = QueryFeatures::from_query("How does error handling work in the pipeline?");
+        assert_eq!(nl.exact_identifier, None);
+        assert_eq!(nl.exact_identifier_case, None);
+
+        let embedded = QueryFeatures::from_query("How does StateManager handle transitions?");
+        assert_eq!(embedded.exact_identifier, None);
+        assert_eq!(embedded.embedded_symbols, vec!["StateManager"]);
+
+        let single = QueryFeatures::from_query("authenticate");
+        assert_eq!(single.exact_identifier.as_deref(), Some("authenticate"));
+        assert_eq!(
+            single.exact_identifier_case.as_deref(),
+            Some("authenticate")
+        );
+
+        assert!(looks_like_filename("Dockerfile"));
+        assert!(looks_like_filename("Makefile"));
     }
 }
