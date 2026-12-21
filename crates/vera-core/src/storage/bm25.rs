@@ -318,7 +318,13 @@ impl Bm25Index {
         );
         query_parser.set_field_boost(self.schema.filename, if path_weighted { 8.0 } else { 2.0 });
 
-        let (query, _errors) = query_parser.parse_query_lenient(&sanitized);
+        let (query, errors) = query_parser.parse_query_lenient(&sanitized);
+        if !errors.is_empty() {
+            tracing::debug!(
+                ?errors,
+                "BM25 query parsed leniently; some terms were dropped"
+            );
+        }
 
         let top_docs = searcher
             .search(&query, &TopDocs::with_limit(limit).order_by_score())

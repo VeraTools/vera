@@ -1,6 +1,10 @@
-# Storage: SQLite + sqlite-vec + Tantivy
+# Storage: SQLite + Flat SIMD Vectors + Tantivy
 
-Vera stores chunk metadata, embedding vectors (768-dim in this original evaluation setup; the current Blink Code default and Potion Code are 256-dim and stored dimensions are configurable), and a BM25 full-text index. We compared SQLite+sqlite-vec vs LanceDB for the metadata/vector layer. Tantivy handles BM25 in both cases. it's the obvious Rust choice there.
+> **Current backend:** SQLite (`metadata.db` and `vectors.db` catalog) + memory-mapped flat SIMD vector files (`vectors.<gen>.f32`, `vectors.<gen>.tombs`, `vectors.manifest`) + Tantivy BM25. The original SQLite + `sqlite-vec` vs LanceDB evaluation below is preserved as historical context; `sqlite-vec` has since been retired.
+
+## Historical evaluation: SQLite + sqlite-vec vs LanceDB
+
+Vera stores chunk metadata, embedding vectors (768-dim in this original evaluation setup; the current Blink Code default and Potion Code are 256-dim and stored dimensions are configurable), and a BM25 full-text index. We initially compared SQLite+sqlite-vec vs LanceDB for the metadata/vector layer. Tantivy handles BM25 in both cases; it's the obvious Rust choice there.
 
 ## Benchmarks
 
@@ -32,7 +36,7 @@ p50: 0.067ms, p95: 0.133ms.
 | Full build | ~40s | ~150s |
 | Async required | No | Yes |
 
-## Why SQLite wins
+## Why SQLite won the original comparison
 
 LanceDB is 5× faster at vector queries and 32× faster at writes, but SQLite's numbers are already well within budget (10ms vector query vs 500ms target, 1.3s index vs 60s target). What actually matters:
 
@@ -41,7 +45,7 @@ LanceDB is 5× faster at vector queries and 32× faster at writes, but SQLite's 
 - Single `.db` file. trivial to inspect, back up, or delete
 - rusqlite has 10+ years of production use
 
-## Trade-offs
+## Historical trade-offs (sqlite-vec)
 
 - 5× slower vector queries (10ms vs 2ms). irrelevant at Vera's scale
 - sqlite-vec is young (v0.1.x). small API surface makes it easy to replace later
