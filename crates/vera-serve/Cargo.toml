@@ -14,7 +14,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-axum = { version = "0.8", features = ["json", "macros"] }
+axum = { version = "0.8", features = ["json"] }
 
 [lints]
 workspace = true
