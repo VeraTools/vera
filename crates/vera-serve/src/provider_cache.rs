@@ -152,7 +152,7 @@ impl<T, E> ModelSlot<T, E> {
             let evicting_rx = {
                 let mut state = self.state.lock().await;
                 if let Some(rx) = state.evicting.as_ref() {
-                    if !*rx.borrow() {
+                    if !*rx.borrow() && rx.has_changed().is_ok() {
                         Some(rx.clone())
                     } else {
                         state.evicting = None;

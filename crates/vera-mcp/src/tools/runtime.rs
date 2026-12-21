@@ -419,6 +419,9 @@ fn search_context_key(
     } else if explicit_gpu_mem_limit_mb > 0 {
         normalized.embedding.gpu_mem_limit_mb = explicit_gpu_mem_limit_mb;
     }
+    // `SearchContext` does not depend on indexing `batch_size`, and VRAM probing
+    // can mutate it dynamically when free memory drops below 3072 MB.
+    normalized.embedding.batch_size = 0;
     let config_json = serde_json::to_string(&normalized).map_err(|error| {
         ToolCallResult::error(format!("Failed to serialize search configuration: {error}"))
     })?;
@@ -431,11 +434,14 @@ fn search_context_key(
             std::env::var("EMBEDDING_DOCUMENT_PREFIX").unwrap_or_default(),
         ),
         InferenceBackend::OnnxJina(_) => format!(
-            "model={}|rev={}|q={}",
+            "model={}|rev={}|q={}|d={}",
             vera_core::local_models::configured_local_model_name(),
-            std::env::var("VERA_LOCAL_MODEL_REVISION").unwrap_or_default(),
+            std::env::var(vera_core::local_models::LOCAL_EMBEDDING_REVISION_ENV)
+                .unwrap_or_default(),
             std::env::var(vera_core::local_models::LOCAL_EMBEDDING_QUERY_PREFIX_ENV)
                 .or_else(|_| std::env::var("VERA_EMBEDDING_QUERY_PREFIX"))
+                .unwrap_or_default(),
+            std::env::var(vera_core::local_models::LOCAL_EMBEDDING_DOCUMENT_PREFIX_ENV)
                 .unwrap_or_default(),
         ),
         InferenceBackend::PotionCode | InferenceBackend::BlinkCode => String::new(),

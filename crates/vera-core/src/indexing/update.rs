@@ -623,6 +623,7 @@ where
         on_progress(UpdateProgress::EmbeddingDone { count: 0 });
     }
 
+    let did_embed = provider.is_some() && !all_chunks.is_empty();
     let mut embeddings = if let Some(provider) = provider.filter(|_| !all_chunks.is_empty()) {
         let (batch_size, max_concurrent_requests) = bounded_embedding_parallelism(config, "update");
         let progress_cb = |done: usize, total: usize| {
@@ -853,7 +854,6 @@ where
         .map_err(|error| anyhow::anyhow!("update storage task panicked: {error}"))??
     };
 
-    let did_embed = provider.is_some() && !all_chunks.is_empty();
     let embeddings_reused = checkpoint
         .as_ref()
         .map_or(0, EmbeddingCheckpoint::reused_count);
@@ -919,7 +919,17 @@ fn repair_vector_coverage(
         Some(gaps) => gaps,
         None => (metadata_store.files_with_chunks()?, Vec::new()),
     };
-    let vectorless_files: HashSet<String> = missing.into_iter().collect();
+    let mut vectorless_files: HashSet<String> = missing.into_iter().collect();
+    if orphan_rowids.is_empty()
+        && VectorStore::open_existing_readonly(vector_path, stored_dim).is_err()
+    {
+        warn!(
+            path = %vector_path.display(),
+            "flat vector sidecar is missing or corrupt; clearing vectors and re-embedding"
+        );
+        let _ = std::fs::remove_file(vector_path);
+        vectorless_files.extend(metadata_store.files_with_chunks()?);
+    }
     if !orphan_rowids.is_empty() {
         warn!(
             vectors = orphan_rowids.len(),

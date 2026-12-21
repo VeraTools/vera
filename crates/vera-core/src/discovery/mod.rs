@@ -667,9 +667,10 @@ where
                 Err(err) => {
                     warn!("file discovery error: {err}");
                     local.errors += 1;
-                    local
-                        .error_prefixes
-                        .push(relative_error_prefix(ignore_error_path(&err), &root_for_worker));
+                    local.error_prefixes.push(relative_error_prefix(
+                        ignore_error_path(&err),
+                        &root_for_worker,
+                    ));
                 }
             }
             WalkState::Continue

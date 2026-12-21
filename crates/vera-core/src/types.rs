@@ -86,20 +86,6 @@ impl SearchFilters {
             && !generated_excluded
     }
 
-    /// Returns true when the only active filter is `include_generated == Some(false)`.
-    pub(crate) fn only_excludes_generated(&self) -> bool {
-        let scope_active = matches!(
-            self.scope,
-            Some(SearchScope::Source | SearchScope::Docs | SearchScope::Runtime)
-        );
-        self.include_generated == Some(false)
-            && !scope_active
-            && self.language.is_none()
-            && self.path_glob.is_empty()
-            && self.exact_paths.is_none()
-            && self.symbol_type.is_none()
-    }
-
     /// Check whether a file-level candidate matches active language/path filters.
     pub fn matches_file(&self, file_path: &str, language: Language) -> bool {
         if let Some(ref lang) = self.language

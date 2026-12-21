@@ -778,10 +778,12 @@ pub fn split_oversized_chunks(chunks: Vec<Chunk>, max_bytes: usize) -> Vec<Chunk
     }
 
     let mut result = Vec::with_capacity(chunks.len());
+    let mut starts_new_symbol = Vec::with_capacity(chunks.len());
     let mut needs_renumber = false;
 
     for chunk in chunks {
         if chunk.content.len() <= max_bytes {
+            starts_new_symbol.push(chunk.part_index == Some(1));
             result.push(chunk);
             continue;
         }
@@ -821,6 +823,7 @@ pub fn split_oversized_chunks(chunks: Vec<Chunk>, max_bytes: usize) -> Vec<Chunk
 
         if pieces.len() <= 1 {
             if let Some((line_start, line_end, content)) = pieces.into_iter().next() {
+                starts_new_symbol.push(chunk.part_index == Some(1));
                 result.push(Chunk {
                     line_start,
                     line_end,
@@ -835,9 +838,11 @@ pub fn split_oversized_chunks(chunks: Vec<Chunk>, max_bytes: usize) -> Vec<Chunk
             needs_renumber = true;
         }
 
+        let input_is_first_part = chunk.part_index == Some(1);
         for (idx, (line_start, line_end, content)) in pieces.into_iter().enumerate() {
             let part = (idx as u32) + 1;
             let part_index = chunk.symbol_name.as_ref().map(|_| part);
+            starts_new_symbol.push(idx == 0 && input_is_first_part);
             result.push(Chunk {
                 id: format!("{}:{part}", chunk.id),
                 file_path: chunk.file_path.clone(),
@@ -859,23 +864,13 @@ pub fn split_oversized_chunks(chunks: Vec<Chunk>, max_bytes: usize) -> Vec<Chunk
                 i += 1;
                 continue;
             }
-            fn base_id(id: &str) -> &str {
-                // Line-split chunks use `{file}:{idx}:{part}` and byte-split
-                // sub-chunks append another `:{sub}`, so compare logical symbol
-                // groups without merging adjacent overloaded methods that start
-                // fresh at a different `{idx}`.
-                let mut parts = id.rsplitn(3, ':');
-                let _ = parts.next();
-                parts.next().unwrap_or(id)
-            }
-            let group_id = base_id(&result[i].id).to_string();
             let mut j = i + 1;
             while j < result.len()
+                && !starts_new_symbol[j]
                 && result[j].part_index.is_some()
                 && result[j].file_path == result[i].file_path
                 && result[j].symbol_name == result[i].symbol_name
                 && result[j].symbol_type == result[i].symbol_type
-                && (result[j].part_index != Some(1) || base_id(&result[j].id) == group_id)
             {
                 j += 1;
             }

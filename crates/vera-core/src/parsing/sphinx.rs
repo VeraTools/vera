@@ -205,7 +205,11 @@ fn resolve_includes_recursive(
                 // symlinks escaping the repository must never probe ignore files.
                 let Some(cache_key) = canonical_rel_key(&include_rel, context.canonical_repo_root)
                 else {
-                    append_with_budget(&mut output, full_match.as_str(), &mut remaining_output_bytes);
+                    append_with_budget(
+                        &mut output,
+                        full_match.as_str(),
+                        &mut remaining_output_bytes,
+                    );
                     last_end = full_match.end();
                     continue;
                 };
@@ -277,10 +281,7 @@ fn resolve_includes_recursive(
 
         let text = replacement.as_deref().unwrap_or(full_match.as_str());
         append_with_budget(&mut output, text, &mut remaining_output_bytes);
-        if replacement.is_some()
-            && full_match.as_str().ends_with('\n')
-            && !text.ends_with('\n')
-        {
+        if replacement.is_some() && full_match.as_str().ends_with('\n') && !text.ends_with('\n') {
             append_with_budget(&mut output, "\n", &mut remaining_output_bytes);
         }
         last_end = full_match.end();

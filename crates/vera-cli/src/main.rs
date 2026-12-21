@@ -389,9 +389,6 @@ fn main() {
     };
 
     if let Err(err) = result {
-        if is_broken_pipe_error(&err) {
-            process::exit(0);
-        }
         eprintln!("Error: {err:#}");
         process::exit(1);
     }
@@ -421,14 +418,6 @@ fn install_broken_pipe_panic_hook() {
         }
         previous(info);
     }));
-}
-
-fn is_broken_pipe_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe)
-    })
 }
 
 fn is_stdout_broken_pipe_panic(payload: &str) -> bool {
@@ -1275,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn broken_pipe_detection_matches_unix_windows_and_io_errors_only() {
+    fn broken_pipe_detection_matches_unix_and_windows_stdout_panics() {
         assert!(is_stdout_broken_pipe_panic(
             "failed printing to stdout: Broken pipe (os error 32)"
         ));
@@ -1286,13 +1275,5 @@ mod tests {
             "failed printing to stdout: Permission denied (os error 13)"
         ));
         assert!(!is_stdout_broken_pipe_panic("Broken pipe (os error 32)"));
-
-        let pipe_err: anyhow::Error =
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe").into();
-        assert!(is_broken_pipe_error(&pipe_err));
-
-        let other_err: anyhow::Error =
-            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
-        assert!(!is_broken_pipe_error(&other_err));
     }
 }

@@ -136,8 +136,15 @@ pub(crate) fn is_self_referential_upstream(
                 || is_v4_wildcard(&norm_bind)
                 || is_v6_wildcard(&norm_bind)))
         || (is_v6_loopback(&up_host) && (is_localhost(&norm_bind) || is_v6_wildcard(&norm_bind)))
-        || ((is_v4_wildcard(&up_host) || is_v6_wildcard(&up_host))
-            && (is_v4_wildcard(&norm_bind) || is_v6_wildcard(&norm_bind)))
+        || (is_v4_wildcard(&up_host)
+            && (is_v4_loopback(&norm_bind)
+                || is_localhost(&norm_bind)
+                || is_v4_wildcard(&norm_bind)
+                || is_v6_wildcard(&norm_bind)))
+        || (is_v6_wildcard(&up_host)
+            && (is_v6_loopback(&norm_bind)
+                || is_localhost(&norm_bind)
+                || is_v6_wildcard(&norm_bind)))
 }
 
 fn validate_no_self_forwarding(

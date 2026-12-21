@@ -515,8 +515,7 @@ pub(super) fn is_excluded_by_ignore_rules(
 
     for parent in parents.into_iter().rev() {
         let parent_abs = canonical_root.join(parent);
-        if eval_ignore_decision(canonical_root, parent, &parent_abs, strategy, true)?
-            == Some(true)
+        if eval_ignore_decision(canonical_root, parent, &parent_abs, strategy, true)? == Some(true)
         {
             return Ok(true);
         }
@@ -537,7 +536,13 @@ fn eval_ignore_decision(
 ) -> Result<Option<bool>> {
     for decision in [
         explain_custom_ignore_match(canonical_root, relative, strategy.use_veraignore)?,
-        explain_named_ignore_match(canonical_root, relative, ".ignore", PathReason::DotIgnore, is_dir)?,
+        explain_named_ignore_match(
+            canonical_root,
+            relative,
+            ".ignore",
+            PathReason::DotIgnore,
+            is_dir,
+        )?,
         if strategy.use_gitignore {
             explain_named_ignore_match(
                 canonical_root,

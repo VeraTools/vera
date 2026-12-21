@@ -231,8 +231,10 @@ fn classify_launch_entry(
         fs::read_to_string(entry).ok()
     } else if !file_prefix_is_binary(entry) {
         // Large UTF-8 text script (>64 KiB): not a small Vera shim and not a
-        // compiled cargo binary — treat as unproven and leave untouched.
-        return None;
+        // compiled cargo binary — treat as unproven and flag if executable.
+        return is_executable(entry).then_some(LaunchEntry::Ambiguous(
+            "large text executable could not be verified as a Vera launcher",
+        ));
     } else {
         None
     };
@@ -1133,6 +1135,7 @@ mod tests {
         assert!(!is_vera_data_file(".DS_Store.tmp.9"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_empty_normalized_root_never_contains_a_target() {
         for root in ["", ".", "child/.."] {
@@ -2001,6 +2004,7 @@ mod tests {
     /// candidate set must track `cargo_bin` so an unreadable executable in a
     /// custom cargo bin is still recognized, while one in the default cargo
     /// bin is not when `CARGO_HOME` points elsewhere — and vice versa.
+    #[cfg(unix)]
     #[test]
     fn shim_candidates_track_non_default_cargo_home() {
         let home = Path::new("/home/u");

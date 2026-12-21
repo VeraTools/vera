@@ -1829,8 +1829,7 @@ fn cleanup_superseded_sidecars(sidecar_dir: &Path, active_flat: &str, active_tom
             continue;
         }
         let is_old_flat = name == FLAT_FILE_NAME || is_generated_sidecar_name(&name, ".f32");
-        let is_old_tomb =
-            name == TOMBSTONE_FILE_NAME || is_generated_sidecar_name(&name, ".tombs");
+        let is_old_tomb = name == TOMBSTONE_FILE_NAME || is_generated_sidecar_name(&name, ".tombs");
         if is_old_flat || is_old_tomb {
             let _ = fs::remove_file(entry.path());
         }

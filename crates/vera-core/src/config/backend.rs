@@ -105,10 +105,14 @@ impl FromStr for InferenceBackend {
     }
 }
 
+pub(crate) fn is_truthy_local_value(value: &str) -> bool {
+    matches!(value.trim(), "1" | "true")
+}
+
 /// Check if the local inference mode is active (legacy env var support).
 pub fn is_local_mode() -> bool {
     std::env::var("VERA_LOCAL")
-        .map(|v| v == "1" || v == "true")
+        .map(|v| is_truthy_local_value(&v))
         .unwrap_or(false)
 }
 

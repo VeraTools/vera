@@ -816,12 +816,12 @@ impl MetadataStore {
                 let lower = requested.to_ascii_lowercase();
                 match lower.as_str() {
                     "block" => None,
-                    "function" | "method" => Some(vec!["function".to_string(), "method".to_string()]),
-                    "class" | "struct" | "enum" | "trait" | "interface" | "module" | "impl"
-                    | "type_alias" | "typealias" | "constant" | "const" | "static"
-                    | "variable" | "field" | "property" | "namespace" | "record" => {
-                        Some(vec![lower])
+                    "function" | "method" => {
+                        Some(vec!["function".to_string(), "method".to_string()])
                     }
+                    "class" | "struct" | "enum" | "trait" | "interface" | "module" | "impl"
+                    | "type_alias" | "typealias" | "constant" | "const" | "static" | "variable"
+                    | "field" | "property" | "namespace" | "record" => Some(vec![lower]),
                     _ => return Ok(false),
                 }
             }

@@ -111,16 +111,16 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
         }
     };
     let active_indexing_json = serde_json::to_string(&config.indexing).ok();
-    let vector_coverage_clean = full_text_only
-        || matches!(
-            vera_core::storage::vector::VectorStore::coverage_gaps(
-                &index_dir.join("vectors.db"),
-                &index_dir.join("metadata.db"),
-            ),
-            Ok(Some((missing, orphans))) if missing.is_empty() && orphans.is_empty()
-        );
-    if !verify
-        && vector_coverage_clean
+    let can_try_fast_path = !verify && (full_text_only || backend != InferenceBackend::Api);
+    let fast_path_lock = if can_try_fast_path {
+        vera_core::indexing::lock::IndexLock::try_acquire_for_index_dir(&index_dir)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if can_try_fast_path
+        && fast_path_lock.is_some()
         && let Ok(freshness) = vera_core::indexing::detect_staleness(&repo_path, &config.indexing)
         && !freshness.is_stale()
         && let Ok(metadata) = vera_core::storage::metadata::MetadataStore::open_existing(
@@ -138,6 +138,8 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
             .flatten()
             .as_deref()
             == Some(vera_core::indexing::freshness::INDEX_FORMAT_VERSION)
+        && vera_core::indexing::freshness::ensure_index_chunking_compatible(&metadata, &repo_path)
+            .is_ok()
         && active_indexing_json.as_deref().is_some_and(|active| {
             metadata
                 .get_index_meta(vera_core::indexing::freshness::INDEXING_CONFIG_KEY)
@@ -146,26 +148,37 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
                 .as_deref()
                 == Some(active)
         })
-        && expected_model_name.as_deref().is_none_or(|model| {
-            metadata
-                .get_index_meta("model_name")
-                .ok()
-                .flatten()
-                .is_none_or(|stored| {
-                    vera_core::config::model_names_match_with_aliases(
-                        &stored,
-                        model,
-                        &config.embedding.model_aliases,
-                    )
-                })
-        })
-        && expected_document_prefix.as_deref().is_none_or(|active| {
-            metadata
-                .get_index_meta("document_prefix")
-                .ok()
-                .flatten()
-                .is_none_or(|stored| stored == active)
-        })
+        && (full_text_only
+            || expected_model_name.as_deref().is_some_and(|model| {
+                metadata
+                    .get_index_meta("model_name")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|stored| {
+                        vera_core::config::model_names_match_with_aliases(
+                            &stored,
+                            model,
+                            &config.embedding.model_aliases,
+                        )
+                    })
+            }))
+        && (full_text_only
+            || expected_document_prefix.as_deref().is_some_and(|active| {
+                metadata
+                    .get_index_meta("document_prefix")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    == active
+            }))
+        && (full_text_only
+            || matches!(
+                vera_core::storage::vector::VectorStore::coverage_gaps(
+                    &index_dir.join("vectors.db"),
+                    &index_dir.join("metadata.db"),
+                ),
+                Ok(Some((missing, orphans))) if missing.is_empty() && orphans.is_empty()
+            ))
     {
         let total_chunks = metadata.chunk_count().unwrap_or(0);
         let files_unchanged = metadata.file_count().unwrap_or(0) as usize;
@@ -197,6 +210,7 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
         }
         return Ok(());
     }
+    drop(fast_path_lock);
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| anyhow::anyhow!("failed to create async runtime: {e}"))?;

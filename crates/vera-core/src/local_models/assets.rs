@@ -502,7 +502,10 @@ pub(super) async fn ensure_model_file_impl_with_revision(
             }
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("failed to read cached SHA-256 sidecar {}", sidecar_path.display())
+                    format!(
+                        "failed to read cached SHA-256 sidecar {}",
+                        sidecar_path.display()
+                    )
                 });
             }
         },
@@ -819,10 +822,9 @@ async fn ensure_external_data_shards(
 
     let marker_path = shard_discovery_marker_path(primary_path);
     let payload = format!("count={discovered_shards}\n");
-    if let Err(error) = tokio::task::spawn_blocking(move || {
-        write_file_atomic(&marker_path, payload.as_bytes())
-    })
-    .await?
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || write_file_atomic(&marker_path, payload.as_bytes()))
+            .await?
     {
         tracing::warn!(
             error = %error,

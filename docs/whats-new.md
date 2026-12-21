@@ -2,6 +2,28 @@
 
 Release notes from v1.0 onward, newest first. Current benchmark results are on the [benchmarks page](benchmarks.md), and every command is described in the [feature guide](features.md). Upgrading from 1.x? Read the [v2 migration guide](migration-v2.md) first.
 
+## v3.0.0
+
+Breaking changes and upgrade notes:
+
+- **Index format v3 and flat SIMD vector storage:** Retired `sqlite-vec` dual storage in favor of authoritative generation-named flat SIMD vector files (`vectors.<gen>.f32`/`.tombs`) with atomic manifest publication, cutting `vectors.db` size by ~91% and speeding full indexing. `VERA_VECTOR_SCAN` is removed. Rebuild existing indexes with `vera index <path>`.
+- **Non-root Docker images:** All Docker images (`cpu`, `cuda`, `rocm`, `openvino`) now run as `USER vera` (UID 10001) with `VERA_HOME=/var/cache/vera`. On Linux hosts, pass `--user "$(id -u):$(id -g)"` to keep `.vera/` owned by you, and add `--group-add` for GPU device groups (`/dev/kfd`, `/dev/dri`). See [Docker](docker.md).
+- **`vera mcp` root restriction:** By default, `vera mcp` restricts `repo`, `repos`, and the legacy `path` argument of `get_stats`/`get_overview` to the server's workspace. Set `VERA_MCP_ALLOWED_ROOTS` (a `PATH`-separated list of directories or `*`) to allow external indexed repositories. See [MCP](mcp.md).
+- **Origin-bound saved credentials:** Saved API keys are now bound to the saved endpoint origin; overriding `*_MODEL_BASE_URL` to a different origin no longer inherits saved credentials.
+- **`vera serve` fail-closed auth:** Passing an empty `--api-key ""` or `VERA_SERVE_KEY=""` now fails at startup instead of silently disabling authentication.
+- **CLI contract hardening:** `vera doctor` exits 1 in API mode when no `EMBEDDING_MODEL_*` variables are set; `vera references --callees --receiver` is rejected at parse time; `vera upgrade --apply` requires verified `install.json` provenance; `vera agent` and `vera uninstall` refuse to modify or delete non-Vera directories.
+
+Improvements:
+
+- Release profile optimization (`thin` LTO, `codegen-units = 1`, symbol stripping) and trimmed workspace Cargo features.
+- Hardened CI, release recovery verification, archive safety checks (USTAR/zip bounds, symlink/traversal rejection), and Docker publishing.
+- Hardened npm and Python CLI wrappers (HTTPS enforcement, redirect downgrade prevention, atomic token-checked install locking, receipt integrity checks, warm-start caching).
+- Hardened ONNX Runtime archive extraction, streamed downloads, offline model loading, shard integrity pins, and DirectML verification.
+- Unified config store, hardware detection fixes, embedding single-flight coalescing via `watch` channels, checkpoint validation, bracket-safe HTTP secret redaction, and `local_provider` batch planning fixes.
+- Grammar FFI safety, chunker doc-comment and split-part fixes, inline attribute stripping for type relations, Sphinx include safety and ignore-policy parity, iterative globbing, corpus classification fixes, and CRLF truncation parity.
+- Atomic incremental updates, `PRAGMA synchronous=FULL` flat-vector durability, Windows mmap release before cleanup, `IndexLock` stdlib locking, worktree WAL backup seeding, native `scope`/`include_generated` filter-during-scan, reranker and regex fixes, and isolated `vera-eval` lane execution.
+- Shared `vera-mcp` runtime/provider caching, supervised cancellable file watcher, strict JSON-RPC framing, improved CLI signal handling, and refreshed agent skills docs.
+
 ## v2.6.0
 
 - MinishLab's int8 Blink Code model (`minishlab/blink-code-16M-int8`) is the default local backend for new setups: `vera setup --yes`, `vera backend --yes`, the setup wizard, and the CPU fallback when no usable GPU is detected all pick it. Saved Potion Code configs keep working, and `--potion-code` still selects Potion Code explicitly. The models use different embedding spaces, so rebuild each existing index with `vera index --replace .` when switching between them.

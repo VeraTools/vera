@@ -20,16 +20,17 @@ fn cached_live_gpu_info(
     cache: &Mutex<Option<(Instant, GpuInfo)>>,
     probe: impl FnOnce() -> GpuInfo,
 ) -> GpuInfo {
-    if let Ok(guard) = cache.lock()
-        && let Some((captured_at, info)) = guard.as_ref()
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some((captured_at, info)) = guard.as_ref()
         && captured_at.elapsed() < LIVE_GPU_INFO_TTL
     {
         return info.clone();
     }
     let fresh = probe();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
-    }
+    *guard = Some((Instant::now(), fresh.clone()));
     fresh
 }
 
@@ -230,6 +231,13 @@ fn parse_rocm_selector(dev: &str) -> RocmDeviceSelector {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         && let Ok(idx) = usize::from_str_radix(hex, 16)
+    {
+        return RocmDeviceSelector::Index(idx);
+    }
+    if trimmed.len() > 1
+        && trimmed.starts_with('0')
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(idx) = usize::from_str_radix(&trimmed[1..], 8)
     {
         return RocmDeviceSelector::Index(idx);
     }

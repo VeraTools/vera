@@ -631,17 +631,27 @@ where
     // Backend & VERA_LOCAL precedence: when `!force` and the shell explicitly
     // set a truthy `VERA_LOCAL` (`1` or `true`) without a valid `VERA_BACKEND`,
     // do not inject saved `VERA_BACKEND` over the shell's local-mode request.
-    let shell_backend_valid = current_env("VERA_BACKEND")
+    let raw_shell_backend = current_env("VERA_BACKEND");
+    let raw_shell_backend_trimmed = raw_shell_backend
         .as_deref()
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty());
+    let shell_backend_valid = raw_shell_backend_trimmed
         .and_then(|v| v.parse::<InferenceBackend>().ok())
         .is_some();
+    if let Some(invalid) = raw_shell_backend_trimmed
+        && !shell_backend_valid
+    {
+        tracing::warn!(
+            value = invalid,
+            "invalid VERA_BACKEND environment variable; ignoring"
+        );
+    }
     let shell_local_override = !force
         && !shell_backend_valid
         && current_env("VERA_LOCAL")
             .as_deref()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+            .is_some_and(super::backend::is_truthy_local_value);
 
     if let Some(backend) = config.backend {
         if !shell_local_override {

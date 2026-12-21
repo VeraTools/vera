@@ -737,10 +737,16 @@ fn run_worker_loop(
             Err(error) => {
                 warn!(error = %error, "Failed to refresh watcher runtime configuration");
                 let Some(prev) = last_runtime.clone() else {
-                    if should_update {
+                    #[cfg(target_os = "linux")]
+                    let has_retry_work = should_update || !dirs_to_watch.is_empty();
+                    #[cfg(not(target_os = "linux"))]
+                    let has_retry_work = should_update;
+                    if has_retry_work {
                         let (lock, cvar) = &**worker_state;
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        state.pending = true;
+                        state.pending |= should_update;
+                        #[cfg(target_os = "linux")]
+                        state.new_dirs.extend(dirs_to_watch);
                         if !state.shutdown {
                             let _ = cvar.wait_timeout(state, Duration::from_secs(1));
                         }
