@@ -136,11 +136,17 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 |---|---:|---|
 | `VERA_MCP_ALLOWED_ROOTS` | workspace only | `PATH`-separated list of directories (or `*`) permitted for `repo`, `repos`, and legacy `path` arguments in `vera mcp`. |
 | `VERA_MCP_IDLE_TIMEOUT_SECS` | 900 | Idle eviction timeout in seconds for cached local inference sessions in `vera mcp`; `0` disables eviction. |
+| `ORT_DYLIB_PATH` | auto-downloaded | Path to a preinstalled ONNX Runtime shared library for Jina ONNX or local reranker backends. |
 | `VERA_LOG` | warn | Sets the logging filter. |
 | `VERA_STALE_WARNING_ALWAYS` | unset | Prints the stale-index warning on every run. Otherwise an identical warning is shown at most once per 10 minutes per index; a changed file count warns right away. |
 | `VERA_NO_UPDATE_CHECK` | unset | Disables the daily GitHub update check when set to `1`. |
 | `VERA_USER_BIN_DIR` | platform default | Selects the user binary directory used by installers. |
 | `VERA_USER_HOME` | platform default | Overrides the user home used by the CLI. |
+
+### Local model overrides
+
+| Name | Default | What it does |
+|---|---:|---|
 | `VERA_LOCAL_EMBEDDING_DIM` | model default | Sets local embedding dimensionality. |
 | `VERA_LOCAL_EMBEDDING_DIR` | data directory | Sets the local embedding asset directory. |
 | `VERA_LOCAL_EMBEDDING_MAX_LENGTH` | model default | Sets the local model input length. |

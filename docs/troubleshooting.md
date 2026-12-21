@@ -120,7 +120,7 @@ A stderr warning ending in `using BM25-only search` or `falling back to BM25-onl
 
 - The embedding endpoint failed, for example an expired key or a provider outage. See [API mode](#api-mode).
 - The index was built with a different embedding model or document prefix than the active one, or with more dimensions than the active model returns. Rebuild with `vera index . --replace`.
-- The index has no stored vectors, for example because `.vera/vectors.db` or the flat vector sidecar files/manifest were deleted. Run `vera update .` to re-embed the missing files.
+- The index has no stored vectors, for example because the flat vector files or manifest (`vectors.*.f32` / `vectors.manifest`) were deleted. Run `vera update .` to re-embed the missing files.
 
 ### Reranker unavailable
 
@@ -130,17 +130,11 @@ A stderr warning ending in `using BM25-only search` or `falling back to BM25-onl
 vera config set retrieval.reranking_enabled false
 ```
 
+If an API reranker is configured but reranking is still off, enable it with `vera config set retrieval.reranking_enabled true` (or re-run `vera setup --api`).
+
 To check reranking for a query, run `vera search "<query>" --json --rerank-status`. The output includes `reranked`, `reranker`, and `rerank_fallback_reason`.
 
 ## API mode
-
-### Reranking does not run after API setup
-
-Before v2.1.4, `vera setup --api` saved the reranker endpoint, including for the Qwen preset, but left reranking off. `vera doctor` warns about this. Run setup again, or turn reranking on directly:
-
-```bash
-vera config set retrieval.reranking_enabled true
-```
 
 ### Setup or requests fail
 
@@ -225,8 +219,12 @@ With CoreML, the reranker runs on CPU because no reranker ONNX export works with
 - Make sure `vera` is on the client's `PATH`. If the client runs with a restricted environment, set `command` to the absolute path of the binary.
 - Run `vera mcp` in a terminal to confirm it starts, then check the client's MCP logs.
 
+### External `repo` or `repos` is rejected
+
+By default `vera mcp` restricts `repo`, `repos`, and legacy `path` arguments to the server's workspace. Set `VERA_MCP_ALLOWED_ROOTS` to a `PATH`-separated list (`:` on Unix, `;` on Windows) of allowed directories (or `*`) and index the external directory first with `vera index <repo>`.
+
+### Read-only MCP tools return `no index found`
+
+Read-only tools (`get_stats`, `get_overview`, `regex_search`, and `explain_path`) never auto-index or seed worktrees. Run `vera index .` first, or call `search_code` / `structural_search` / `find_references` in the workspace to trigger auto-indexing.
+
 See [MCP](mcp.md) for client configuration.
-
-## Privacy
-
-With a local backend, and no API reranker or completion endpoint configured, no code leaves your machine. API mode sends queries and chunk text to the configured embedding endpoint. An API reranker receives queries and candidate chunks. With `--deep` and a completion endpoint, Vera sends the query plus symbol names and file paths from a quick keyword search to that endpoint. The update check contacts GitHub once a day; disable it with `VERA_NO_UPDATE_CHECK=1`.

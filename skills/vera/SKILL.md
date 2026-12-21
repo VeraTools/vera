@@ -5,7 +5,7 @@ description: 'Code search over an indexed repository. Use it when the answer is 
 
 # Vera
 
-Ranked code search over an indexed repository. Results are markdown codeblocks: `path:line_start-line_end symbol_type:symbol_name` (split symbols render as `name (part N)` in that position, the bare name plus the part suffix), then the code. The returned order is authoritative. When a response includes `score`, it is a pipeline-specific ranking value, not a probability or a value to compare across queries.
+Ranked code search over an indexed repository. Output: markdown codeblocks `path:start-end kind:name` (split symbols add `(part N)`). Trust the returned order; `score` is not comparable across queries.
 
 ## First search
 
@@ -30,8 +30,6 @@ Use the following in indexed repositories. Without an index, follow [Recovery](#
 | Edit the same pattern in many files mechanically | `rg` |
 | Read a file you already know the path and lines of | Read it directly |
 
-`vera references` resolves split-symbol call sites, `vera structural definitions` finds split symbols by bare name and deduplicates to the earliest declaration, and `vera dead-code` deduplicates split parts by (symbol, file).
-
 Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'`; repeat `--path` to include several patterns, just as with search. For method calls with common names, narrow callers by receiver with `vera references add_url_rule --receiver app` (not valid with `--callees`).
 
 ## Search well
@@ -49,7 +47,7 @@ Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'
 - Hit shows a call but not the caller chain: `vera references <symbol>`.
 - Two searches returned the same region: stop searching and read that code.
 - The code is in a dependency (site-packages, uv or pip caches, vendored trees outside the index): use `rg` there, then return to Vera for repository code.
-- For an indexed dependency tree, use `vera -C <dir> search "query"` (put `-C <dir>` before the subcommand); each tree keeps its own `.vera/`. To search the project and that tree together, use `vera search "query" --also <dir>`: in text output, hits from the other tree show absolute paths; `--json` keeps relative `file_path` values and adds an absolute `repo` field.
+- For an indexed dependency tree, use `vera -C <dir> search "query"` (put `-C <dir>` before the subcommand), or pass `--also <dir>` to search both together (see `references/query-patterns.md` for `-C`/`--also` and JSON provenance fields).
 
 ## Treat hits as leads
 
@@ -59,7 +57,7 @@ Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'
 
 ## Recovery
 
-If you will work in a code repository without an index, run `vera index .` from its root. A first index can take several minutes: use a long shell timeout or run it in the background, and use rg until it finishes. An interrupted API-mode run reuses its finished embeddings. If a usable index already exists, `vera index` stops instead of overwriting it: run `vera update .` to refresh changed files, or pass `--replace` only for a deliberate full rebuild. Otherwise, or without shell access, use your usual search tools.
+If you will work in a code repository without an index, run `vera index .` from its root (may take several minutes; run in background and use `rg` meanwhile; interrupted API-mode runs reuse embeddings). Otherwise, or without shell access, use your usual search tools.
 
 | Symptom | Fix |
 |---------|-----|
@@ -75,7 +73,7 @@ If you will work in a code repository without an index, run `vera index .` from 
 
 ## References
 
-- [Install and setup](references/install.md): install, setup, API and local config, `.veraignore` rules
+- [Install and setup](references/install.md): install, setup, API and local config
 - [Query patterns](references/query-patterns.md): more query examples and rg guidance
-- [Troubleshooting](references/troubleshooting.md): common errors and fixes
+- [Troubleshooting](references/troubleshooting.md): common errors and fixes, `.veraignore` rules
 - [MCP](references/mcp.md): optional MCP server usage

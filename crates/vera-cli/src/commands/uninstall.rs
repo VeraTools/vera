@@ -1687,12 +1687,19 @@ mod tests {
     #[test]
     fn an_ambiguous_shim_is_reported_and_blocks_the_complete_claim() {
         let roots = roots();
-        let shim = roots.user_bin_dir.join("vera");
-        fs::write(
-            &shim,
-            "#!/bin/sh\nexec /opt/veracrypt/bin/veracrypt \"$@\"\n",
-        )
-        .unwrap();
+        let (shim_name, shim_contents) = if cfg!(windows) {
+            (
+                "vera.cmd",
+                "@echo off\r\n\"C:\\Program Files\\VeraCrypt\\veracrypt.exe\" %*\r\n",
+            )
+        } else {
+            (
+                "vera",
+                "#!/bin/sh\nexec /opt/veracrypt/bin/veracrypt \"$@\"\n",
+            )
+        };
+        let shim = roots.user_bin_dir.join(shim_name);
+        fs::write(&shim, shim_contents).unwrap();
 
         let (stdout, stderr) = uninstall(&roots, true);
 

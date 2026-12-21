@@ -2,6 +2,8 @@
 
 A tour of what Vera can do, grouped by task. For writing good queries, see the [query guide](query-guide.md). For every setting, see [configuration](configuration.md).
 
+[Search](#search) · [Navigate code](#navigate-code) · [Indexing](#indexing) · [Output](#output) · [HTTP inference server](#http-inference-server-vera-serve) · [Maintenance](#maintenance)
+
 ## Search
 
 ### Search by behavior or by name
@@ -194,7 +196,9 @@ To search your project and other indexed trees in one call, repeat `--also`:
 vera search "retry backoff" --also ~/.cargo/registry/src
 ```
 
-Each index is searched with its own mode (hybrid or keyword-only) and the same filters; absolute `--path` filters are rewritten for each tree. Scores from different indexes are not comparable, so results are merged by rank, and the current project gets a one-place head start: its first two results come before the other tree's first. Results from another tree show absolute paths, and `--json` adds a `repo` field to every result while `file_path` stays relative to its tree. When only one distinct index ends up searched (for example, `--also` names the current project), output keeps the single-index format. Up to 8 indexes can be searched at once. `--also` never creates an index for the extra trees (the current project keeps the usual first-run prompt) and cannot be combined with `--changed`, `--since`, or `--base`. A directory that is missing or not indexed stops the search with an error. If an extra index fails during the search, a warning goes to stderr and the other results are still shown. With `--deep` and a completion endpoint, the query is expanded once and reused for every index; without one, each index follows symbols on its own.
+- **Ranking & output:** Each index is searched with its own mode (hybrid or keyword-only) and the same filters; absolute `--path` filters are rewritten for each tree. Results are merged by rank with a one-place head start for the current project (its first two hits appear before the other tree's first). Hits from another tree show absolute paths; `--json` adds `repo` while keeping `file_path` relative to its tree. If only one distinct index is searched, output keeps the single-index format.
+- **Limits & errors:** Up to 8 indexes can be searched at once. `--also` never creates indexes for extra trees and cannot be combined with `--changed`, `--since`, or `--base`. A missing or unindexed directory fails the search; a runtime failure in an extra index warns on stderr while returning the other results.
+- **Deep search:** With `--deep` and a completion endpoint, query expansion runs once and is reused across all indexes; without one, each index follows symbols independently.
 
 ### Choosing what gets indexed
 
@@ -234,21 +238,13 @@ Search output has no length limit by default. Set `retrieval.max_output_chars` (
 
 ## Agent integration
 
-- **Skill files (recommended for shell-capable agents).** `vera agent install` writes the Vera skill to `.agents/skills/` and client-specific skill directories, globally or per project. Agents see a short discovery summary and load full command instructions on demand, including routing rules for when `vera search`, `vera structural`, `vera references`, `rg`, or direct file reads fit best. See [installation](installation.md#set-up-agent-skills).
-- **Project instructions.** In a terminal, the installer can maintain a short Vera routing block in a repository's `AGENTS.md`, `CLAUDE.md`, or editor rules file between `<!-- vera:begin -->` and `<!-- vera:end -->` markers.
-- **Keeping skills current.** `vera agent sync` refreshes outdated skill copies and managed project sections. Upgrades run this automatically.
-- **MCP server.** `vera mcp` exposes `search_code`, `regex_search`, `structural_search`, `find_references`, `get_overview`, `explain_path`, and `get_stats` over stdio, auto-indexing on first search and watching for file changes while running. See [MCP](mcp.md).
+For shell-capable agents, install the Vera skill (`vera agent install`) and keep project routing sections current with `vera agent sync`; for MCP clients, run `vera mcp`. See [Installation](installation.md#set-up-agent-skills) and [MCP](mcp.md).
 
 ## Models and backends
 
-- **Local CPU (default).** Blink Code (`minishlab/blink-code-16M-int8`) runs on any supported CPU after a one-time ~17 MB download, with no GPU, ONNX Runtime, or API account. Potion Code (`--potion-code`) remains supported; switching between them requires `vera index --replace .`.
-- **API mode.** Any OpenAI-compatible embedding endpoint plus optional generic or Voyage-style reranking. Pairing `qwen/qwen3-embedding-8b` and `qwen/qwen3-reranker-8b` (built-in OpenRouter preset, or separate OpenAI-compatible hosts) produced our highest measured retrieval and agent context-efficiency results.
-- **Local GPU / custom ONNX.** Jina ONNX backends for CUDA, ROCm, CoreML, DirectML, and OpenVINO, plus custom Hugging Face or local ONNX models. Batch sizes adapt to sequence length and memory; `--low-vram` forces conservative settings on small GPUs.
-- **Switching.** `vera backend` changes the backend without rerunning the full setup wizard.
+Blink Code (CPU) is the default; API mode (OpenAI-compatible embeddings + optional reranking), Potion Code, and Jina ONNX GPU backends are also supported. Switch anytime with `vera backend`; see [Models and backends](models.md).
 
-Details and measurements: [models and backends](models.md).
-
-### HTTP inference server
+## HTTP inference server (`vera serve`)
 
 ```bash
 vera serve --port 3000
@@ -272,4 +268,4 @@ Vera itself can be one of those clients. Opening an index takes milliseconds, bu
 
 ## Platforms
 
-Native binaries for Linux (x86_64, aarch64), macOS (x86_64, Apple Silicon), and Windows (x86_64), plus a static musl build for Linux systems without glibc. Install through npm, Bun, uv, pip, a prebuilt archive, Docker, or from source. See [installation](installation.md).
+Native binaries for Linux (x86_64, aarch64, musl), macOS (x86_64, Apple Silicon), and Windows (x86_64) via npm, Bun, uv, pip, archives, Docker, or source. See [Installation](installation.md).

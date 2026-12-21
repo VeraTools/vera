@@ -2,9 +2,7 @@
 
 `vera mcp` runs a Model Context Protocol server over standard input and output, using JSON-RPC.
 
-For agents that already have shell access (such as Claude Code, OpenCode, Codex, Factory Droid, and Cursor), the CLI paired with the Vera skill (`vera agent install`) is usually a lighter fit: the skill exposes a short discovery summary up front, loads command details on demand rather than exposing seven MCP tool schemas in clients that load MCP definitions upfront, and guides when to use `vera search`, `vera structural`, `vera references`, `rg`, or direct file reads (see [Installation](installation.md#set-up-agent-skills)).
-
-`vera mcp` is built for clients centered on MCP tools, environments without general shell execution, and teams standardizing on shared MCP server configurations.
+For agents with shell access, the CLI plus the Vera skill (`vera agent install`) is usually lighter: it loads details on demand instead of registering seven MCP tool schemas upfront (see [Installation](installation.md#set-up-agent-skills)). Use `vera mcp` when your client centers on MCP tools, lacks shell execution, or shares an MCP config across the team.
 
 ## Tools
 
@@ -24,21 +22,41 @@ A search result can include a second text block with warnings: the index is stal
 
 ### Querying another index
 
-All seven tools accept an optional `repo` string: an indexed repository root or any directory inside one, absolute or relative to the server's working directory. By default, `vera mcp` restricts `repo`, `repos`, and the legacy `path` repository argument of `get_stats` and `get_overview` to the server's own workspace (its working directory and ancestor index root, if any). To allow querying external indexed repositories (such as dependency trees or sibling repos), set `VERA_MCP_ALLOWED_ROOTS` in the MCP server environment to a `PATH`-separated list of allowed directories (or `*` to permit any already-indexed directory). Build an external repository's index first with `vera index <repo>`. For example, pass these arguments to `search_code`:
+- **Allowing external roots:** By default, `vera mcp` restricts `repo`, `repos`, and the legacy `path` repository argument of `get_stats`/`get_overview` to the server's workspace (its working directory and ancestor index root, if any). Set `VERA_MCP_ALLOWED_ROOTS` to a `PATH`-separated list (`:` on Unix, `;` on Windows), or `*`, to allow external indexed repositories. Run `vera index <repo>` first.
+- **Single `repo`:** All seven tools accept an optional `repo` string (absolute or relative to the server's working directory). A different repository is never auto-indexed, worktree-seeded, or watched; filters, relative paths, and staleness checks use that repository.
+- **Multi-repo `repos`:** `search_code` accepts `repos` (up to 8 total indexes merged by rank with a one-place head start for the main repository). Each result gains a `repo` field while `file_path` stays relative to that root. Entries must fall within allowed roots and cannot be combined with git scopes; a repository that fails during search is reported in warnings while other results still return.
+
+Allow external roots in your MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "vera": {
+      "command": "vera",
+      "args": ["mcp"],
+      "env": {
+        "VERA_MCP_ALLOWED_ROOTS": "/path/to/deps:/path/to/other-repo"
+      }
+    }
+  }
+}
+```
+
+Or with Claude Code:
+
+```bash
+claude mcp add -e VERA_MCP_ALLOWED_ROOTS=/path/to/deps:/path/to/other-repo vera -- vera mcp
+```
+
+Example `search_code` arguments:
 
 ```json
 {"repo":"/home/user/.cargo/registry/src","query":"retry backoff"}
 ```
 
-A different repository is never auto-indexed, worktree-seeded, or watched. Omitting `repo`, or selecting the server's working directory, keeps the normal auto-index and watcher behavior. Filters, relative file paths, and staleness checks use the selected repository. The existing project `path` argument on `get_stats` and `get_overview` remains supported; `repo` takes precedence.
-
-`search_code` also accepts `repos`, an array of additional indexed repositories to search alongside `repo` (up to 8 indexes in total):
-
 ```json
 {"query":"retry backoff","repos":["/home/user/.cargo/registry/src"]}
 ```
-
-Results are merged by rank with a one-place head start for the main repository, and every result gains a `repo` field naming its repository root; `file_path` stays relative to that root. If only one distinct repository ends up searched, results keep the single-repository format. Entries in `repos` are never auto-indexed or worktree-seeded, must fall within the allowed roots, and cannot be combined with git scopes. An entry that is missing, disallowed, or not indexed returns an error; a repository that fails during the search is reported in the warnings block while the other results are still returned.
 
 ## Runtime lifecycle
 

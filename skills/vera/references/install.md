@@ -43,11 +43,11 @@ export EMBEDDING_MODEL_API_KEY=your-key
 vera setup --api --yes
 ```
 
-Optional reranker: enter it during interactive setup, or set `RERANKER_MODEL_BASE_URL`, `RERANKER_MODEL_ID`, and `RERANKER_MODEL_API_KEY` before running `vera setup --api --yes`.
+Optional reranker: enter it during interactive setup, or set `RERANKER_MODEL_BASE_URL`, `RERANKER_MODEL_ID`, and `RERANKER_MODEL_API_KEY` before running `vera setup --api --yes`. Saved API keys are origin-bound (`scheme://host:port`); overriding `*_MODEL_BASE_URL` to a different origin requires exporting `*_API_KEY` or re-running `vera setup --api`.
 
 ## Skill Management
 
-Running `vera agent install` with no flags opens an interactive prompt where you choose the install scope (global, project, or both) and select agents in a paged checklist. Installed clients are preselected. Space toggles a choice; Enter continues. Empty selection changes nothing, and unselected installations remain intact. Use the explicit removal command to uninstall.
+For non-interactive installs, pass `--client` and `--scope` (omitting flags opens an interactive selector). Empty selection changes nothing; use `vera agent remove` to uninstall.
 
 ```sh
 vera agent install                              # interactive: choose scope + agents

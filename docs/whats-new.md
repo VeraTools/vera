@@ -15,14 +15,11 @@ Breaking changes and upgrade notes:
 
 Improvements:
 
-- Release profile optimization (`thin` LTO, `codegen-units = 1`, symbol stripping) and trimmed workspace Cargo features.
-- Hardened CI, release recovery verification, archive safety checks (USTAR/zip bounds, symlink/traversal rejection), and Docker publishing.
-- Hardened npm and Python CLI wrappers (HTTPS enforcement, redirect downgrade prevention, atomic token-checked install locking, receipt integrity checks, warm-start caching).
-- Hardened ONNX Runtime archive extraction, streamed downloads, offline model loading, shard integrity pins, and DirectML verification.
-- Unified config store, hardware detection fixes, embedding single-flight coalescing via `watch` channels, checkpoint validation, bracket-safe HTTP secret redaction, and `local_provider` batch planning fixes.
-- Grammar FFI safety, chunker doc-comment and split-part fixes, inline attribute stripping for type relations, Sphinx include safety and ignore-policy parity, iterative globbing, corpus classification fixes, and CRLF truncation parity.
-- Atomic incremental updates, `PRAGMA synchronous=FULL` flat-vector durability, Windows mmap release before cleanup, `IndexLock` stdlib locking, worktree WAL backup seeding, native `scope`/`include_generated` filter-during-scan, reranker and regex fixes, and isolated `vera-eval` lane execution.
-- Shared `vera-mcp` runtime/provider caching, supervised cancellable file watcher, strict JSON-RPC framing, improved CLI signal handling, and refreshed agent skills docs.
+- **Performance & smaller binaries:** Release builds enable thin LTO, single-codegen-unit optimization, and symbol stripping with trimmed Cargo features; concurrent embedding requests are coalesced to avoid duplicate work.
+- **Durability & reliability:** Flat vector updates sync atomically before publishing manifests, Windows releases memory maps before cleanup, cross-process index locks use standard-library file locks, and linked worktrees seed via consistent WAL backups.
+- **Packaging & supply-chain hardening:** npm/Python CLI wrappers enforce HTTPS with redirect-downgrade protection and receipt checks; release tooling, archive extraction, and ONNX Runtime downloads verify bounds, symlinks, and integrity pins (including DirectML).
+- **Parsing & search accuracy:** Improved C/C++ and doc-comment chunking, inline attribute stripping for type relations, Sphinx include handling, native filter-during-scan for `scope`/`include_generated`, and safer error/secret redaction.
+- **MCP & CLI polish:** `vera mcp` shares one runtime and cached local provider across requests with cancellable file watchers and strict JSON-RPC framing; updated agent skills and refreshed documentation.
 
 ## v2.6.0
 
