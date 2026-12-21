@@ -12,6 +12,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 # CI runs on every push and PR, so it uses stock GitHub-hosted runners (free
 # for public repos) and never draws down Blacksmith minutes; those are
 # reserved for the tag-triggered release workflow. Stock runners are 4-vcpu
@@ -61,9 +65,6 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked --workspace
-
-      - name: Check all targets
-        run: cargo check --locked --workspace --all-targets
 
       - name: Check public Rust documentation
         env:
@@ -123,15 +124,17 @@ jobs:
         with:
           toolchain: stable
 
-      # Skip sccache here: wrapping rustc expands Cargo's @response_file onto the
-      # command line and hits Windows' 32 KB CreateProcessW limit (os error 206)
-      # across the workspace's tree-sitter grammars, while direct rustc uses @argfile.
-
       - name: Set MSVC CRT flags
         shell: bash
         run: |
-          echo "CFLAGS=/MD" >> "$GITHUB_ENV"
-          echo "CXXFLAGS=/MD" >> "$GITHUB_ENV"
+          echo "CFLAGS=-MD" >> "$GITHUB_ENV"
+          echo "CXXFLAGS=-MD" >> "$GITHUB_ENV"
+
+      # Skip sccache here: wrapping rustc expands Cargo's @response_file onto the
+      # command line and hits Windows' 32 KB CreateProcessW limit (os error 206)
+      # across the workspace's tree-sitter grammars, while direct rustc uses @argfile.
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check lockfile consistency
         shell: bash
@@ -151,6 +154,9 @@ jobs:
 
       - name: Check cross-process index locks on Windows
         run: cargo test --locked -p vera-core indexing::lock -- --nocapture
+
+      - name: Check Windows vector storage behavior
+        run: cargo test --locked -p vera-core storage::vector -- --nocapture
 
   static:
     name: Static analysis

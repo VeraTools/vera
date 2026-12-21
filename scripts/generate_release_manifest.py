@@ -57,7 +57,8 @@ def build_manifest(release_dir: Path, tag: str, repo: str) -> dict[str, object]:
             raise ValueError(f"unsupported or duplicate archive: {archive_path.name}")
         if not archive_path.is_file() or archive_path.is_symlink():
             raise ValueError(f"archive must be a regular file: {archive_path.name}")
-        checksum = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        with archive_path.open("rb") as source:
+            checksum = hashlib.file_digest(source, "sha256").hexdigest()
         assets[target] = {
             "archive": archive_path.name,
             "download_url": f"https://github.com/{repo}/releases/download/{tag}/{archive_path.name}",

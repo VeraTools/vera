@@ -11,14 +11,24 @@
 FROM ubuntu:24.04@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl \
+    ca-certificates \
     # Intel compute runtime and OpenVINO dependencies
-    ocl-icd-libopencl1 intel-opencl-icd \
-    && rm -rf /var/lib/apt/lists/*
+    ocl-icd-libopencl1 intel-opencl-icd && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --system --uid 10001 --create-home --home-dir /home/vera --shell /usr/sbin/nologin vera && \
+    if getent group video >/dev/null; then usermod -aG video vera; fi && \
+    if getent group render >/dev/null; then usermod -aG render vera; fi && \
+    install -d -m 1777 /var/cache/vera && \
+    install -d -o vera -g vera /workspace
 
 COPY dist/vera /usr/local/bin/vera
 
-ENV VERA_LOCAL=1 VERA_BACKEND=onnx-jina-openvino
+ENV VERA_LOCAL=1 \
+    VERA_BACKEND=onnx-jina-openvino \
+    VERA_HOME=/var/cache/vera
+
+WORKDIR /workspace
+USER vera
 
 ENTRYPOINT ["vera"]
 CMD ["mcp"]
