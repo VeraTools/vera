@@ -40,6 +40,14 @@ pub fn run(
     rewrite_absolute_path_filters(&cwd, &mut filters.path_glob);
 
     if callees {
+        if receiver.is_some() {
+            anyhow::bail!("--receiver cannot be used with --callees (callers only)");
+        }
+        if (compact || raw) && !json {
+            eprintln!(
+                "warning: --compact and --raw only apply to caller lookups and are ignored with --callees"
+            );
+        }
         let mut results = vera_core::stats::find_callees(&cwd, symbol)?;
         results.retain(|result| {
             filters.matches_file(&result.file_path, vera_core::types::Language::Unknown)
@@ -92,7 +100,8 @@ pub fn run(
 /// different definitions. Naming the receivers makes that ambiguity visible
 /// and points at `--receiver` for narrowing it.
 fn print_receiver_hint(index_dir: &std::path::Path, symbol: &str) -> Result<()> {
-    let store = vera_core::storage::metadata::MetadataStore::open(&index_dir.join("metadata.db"))?;
+    let store =
+        vera_core::storage::metadata::MetadataStore::open_existing(&index_dir.join("metadata.db"))?;
     let receivers = store.caller_qualifiers(symbol)?;
     if receivers.len() < 2 {
         return Ok(());
@@ -102,7 +111,7 @@ fn print_receiver_hint(index_dir: &std::path::Path, symbol: &str) -> Result<()> 
         .take(5)
         .map(|(name, count)| format!("{name} ({count})"))
         .collect();
-    println!(
+    eprintln!(
         "\nCalled through {} receivers: {}. Narrow with --receiver <name>.",
         receivers.len(),
         listed.join(", ")

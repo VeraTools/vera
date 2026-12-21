@@ -1,4 +1,5 @@
-//! Non-blocking update hints printed to stderr after command execution.
+//! Post-command update hints printed to stderr after command execution
+//! (with 24h cache and 1h failure backoff so lookups stay fast in steady state).
 //!
 //! Two checks:
 //! 1. **Skill staleness** — compares binary version against `.version` files
@@ -17,6 +18,9 @@ use serde::{Deserialize, Serialize};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Backoff window after a failed GitHub release lookup so offline runs do not
+/// stall for 5 seconds on every CLI invocation.
+const FAILURE_BACKOFF: Duration = Duration::from_secs(60 * 60);
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(5);
 const REPO: &str = "VeraTools/Vera";
 
@@ -82,10 +86,25 @@ pub fn current_version() -> &'static str {
     CURRENT_VERSION
 }
 
+/// Whether `CI` environment variable indicates a non-interactive CI run.
+fn is_ci_env() -> bool {
+    std::env::var("CI").is_ok_and(|value| {
+        let v = value.trim();
+        !v.is_empty() && !v.eq_ignore_ascii_case("0") && !v.eq_ignore_ascii_case("false")
+    })
+}
+
 /// Run all update checks and print hints to stderr. Never fails — errors are
 /// silently swallowed so the user's actual command output is never disrupted.
+///
+/// Passive nudges only run on interactive terminals outside CI and never mutate
+/// installed skill files on disk.
 pub fn print_nudges() {
-    if std::env::var("VERA_NO_UPDATE_CHECK").is_ok() {
+    use std::io::IsTerminal;
+    if std::env::var("VERA_NO_UPDATE_CHECK").is_ok()
+        || is_ci_env()
+        || !should_print_binary_hint(std::io::stderr().is_terminal())
+    {
         return;
     }
     check_skill_staleness();
@@ -112,16 +131,10 @@ fn check_skill_staleness() {
         return;
     }
 
-    // Auto-sync stale skills silently instead of nagging the user.
-    match crate::commands::agent::sync_skills_only() {
-        Ok(()) => {}
-        Err(_) => {
-            // Fall back to a hint if auto-sync fails.
-            if let Some(hint) = format_skill_staleness_hint(&stale_installs, cwd.as_deref(), &home)
-            {
-                eprintln!("{hint}");
-            }
-        }
+    // Never silently mutate or overwrite skill files during passive commands;
+    // advise the user to run `vera agent sync` explicitly.
+    if let Some(hint) = format_skill_staleness_hint(&stale_installs, cwd.as_deref(), &home) {
+        eprintln!("{hint}");
     }
 }
 
@@ -231,10 +244,19 @@ fn describe_skill_install(path: &Path, cwd: Option<&Path>, home: &Path) -> Skill
 
 #[derive(Debug, Serialize, Deserialize)]
 struct UpdateCache {
-    latest_version: String,
+    #[serde(default)]
+    latest_version: Option<String>,
     checked_at_secs: u64,
     #[serde(default)]
     install_method: Option<String>,
+    /// Distinguishes a cached "unknown"/"ambiguous" outcome from an older cache
+    /// file that never stored install-method resolution.
+    #[serde(default)]
+    install_method_status: Option<String>,
+    /// Timestamp of the last failed remote lookup so offline invocations back
+    /// off instead of timing out synchronously on every command.
+    #[serde(default)]
+    last_failed_at_secs: Option<u64>,
 }
 
 fn cache_path() -> Option<PathBuf> {
@@ -252,10 +274,18 @@ fn should_print_binary_hint(stderr_is_terminal: bool) -> bool {
 
 fn check_binary_staleness() {
     use std::io::IsTerminal;
-    let status = binary_version_status(false);
+    if !should_print_binary_hint(std::io::stderr().is_terminal()) || is_ci_env() {
+        return;
+    }
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Passive nudges never spawn npm/bun/pip/uv subprocesses.
+    let status =
+        binary_version_status_inner(cache_path(), false, now, &resolve_install_method_passive);
     if let Some(latest) = status.latest_version.as_deref()
         && status.update_available()
-        && should_print_binary_hint(std::io::stderr().is_terminal())
     {
         print_binary_nudge(latest, &status);
     }
@@ -281,16 +311,17 @@ pub fn binary_version_status(force_refresh: bool) -> BinaryVersionStatus {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    binary_version_status_inner(cache_path(), force_refresh, now, &resolve_install_method)
+    let resolver: &dyn Fn() -> InstallMethodResolution = if force_refresh {
+        &resolve_install_method
+    } else {
+        &resolve_install_method_passive
+    };
+    binary_version_status_inner(cache_path(), force_refresh, now, resolver)
 }
 
 /// `binary_version_status` with the cache location, the clock and the install
 /// method fallback injected, so tests can drive it without touching `~/.vera`
 /// or spawning package managers.
-///
-/// `resolve` is only called when the cache cannot answer. That matters: the
-/// fallback ends in `detect_install_methods`, which spawns `npm`, `bun`, `pip`
-/// and `uv`, and `print_nudges` runs synchronously before the process exits.
 fn binary_version_status_inner(
     cache_file: Option<PathBuf>,
     force_refresh: bool,
@@ -303,42 +334,86 @@ fn binary_version_status_inner(
 
     let cached = load_cache(&cache_file);
 
-    if !force_refresh
-        && let Some(cached) = cached.as_ref()
-        && now.saturating_sub(cached.checked_at_secs) < CHECK_INTERVAL.as_secs()
-    {
-        let resolution = cached_install_method(cached).unwrap_or_else(resolve);
-        return status_from(
-            Some(cached.latest_version.clone()),
-            resolution,
-            VersionCheckSource::Cache,
-        );
+    if !force_refresh && let Some(cached) = cached.as_ref() {
+        let fresh_version = cached.latest_version.is_some()
+            && now.saturating_sub(cached.checked_at_secs) < CHECK_INTERVAL.as_secs();
+        if fresh_version {
+            let resolution = cached_install_method(cached).unwrap_or_else(resolve);
+            return status_from(
+                cached.latest_version.clone(),
+                resolution,
+                VersionCheckSource::Cache,
+            );
+        }
+        let in_failure_backoff = cached
+            .last_failed_at_secs
+            .is_some_and(|failed_at| now.saturating_sub(failed_at) < FAILURE_BACKOFF.as_secs());
+        if in_failure_backoff {
+            let resolution = cached_install_method(cached).unwrap_or_else(resolve);
+            let source = if cached.latest_version.is_some() {
+                VersionCheckSource::Cache
+            } else {
+                VersionCheckSource::Unavailable
+            };
+            return status_from(cached.latest_version.clone(), resolution, source);
+        }
     }
 
     let resolution = resolve();
 
     if let Some(latest) = fetch_latest_version() {
         let cache = UpdateCache {
-            latest_version: latest.clone(),
+            latest_version: Some(latest.clone()),
             checked_at_secs: now,
             install_method: resolution.install_method.clone(),
+            install_method_status: Some(install_method_status_tag(resolution.source).to_string()),
+            last_failed_at_secs: None,
         };
         let _ = save_cache(&cache_file, &cache);
         return status_from(Some(latest), resolution, VersionCheckSource::Live);
     }
 
-    if let Some(cached) = cached {
-        return BinaryVersionStatus {
-            current_version: CURRENT_VERSION,
-            latest_version: Some(cached.latest_version),
-            install_method: cached.install_method.or(resolution.install_method),
-            install_method_source: resolution.source,
-            detected_install_methods: resolution.detected_install_methods,
-            source: VersionCheckSource::Cache,
-        };
+    // Record failure backoff so offline commands do not stall for 5 seconds on
+    // every subsequent invocation. Keep any previously cached install method
+    // when passive resolution found none.
+    let preserved_latest = cached.as_ref().and_then(|c| c.latest_version.clone());
+    let preserved_checked_at = cached.as_ref().map_or(0, |c| c.checked_at_secs);
+    let effective_resolution = if resolution.install_method.is_some() {
+        resolution
+    } else if let Some(cached_resolution) = cached.as_ref().and_then(cached_install_method) {
+        cached_resolution
+    } else {
+        resolution
+    };
+    let backoff_cache = UpdateCache {
+        latest_version: preserved_latest.clone(),
+        checked_at_secs: preserved_checked_at,
+        install_method: effective_resolution.install_method.clone(),
+        install_method_status: Some(
+            install_method_status_tag(effective_resolution.source).to_string(),
+        ),
+        last_failed_at_secs: Some(now),
+    };
+    let _ = save_cache(&cache_file, &backoff_cache);
+
+    if let Some(latest) = preserved_latest {
+        return status_from(
+            Some(latest),
+            effective_resolution,
+            VersionCheckSource::Cache,
+        );
     }
 
-    status_from(None, resolution, VersionCheckSource::Unavailable)
+    status_from(None, effective_resolution, VersionCheckSource::Unavailable)
+}
+
+fn install_method_status_tag(source: InstallMethodSource) -> &'static str {
+    match source {
+        InstallMethodSource::Provenance => "provenance",
+        InstallMethodSource::Heuristic => "heuristic",
+        InstallMethodSource::Ambiguous => "ambiguous",
+        InstallMethodSource::Unknown => "unknown",
+    }
 }
 
 fn status_from(
@@ -357,22 +432,33 @@ fn status_from(
 }
 
 /// Rebuild an install method resolution from a cache entry, so a fresh cache
-/// answers without re-running detection.
-///
-/// The source is reported as `Heuristic`. `save_cache` only ever stores a
-/// method that `resolve_install_method` returned as `Some`, which narrows the
-/// original source to `Provenance` or `Heuristic`, but the cache does not
-/// record which, so this reports the weaker of the two. `can_apply_update` and
-/// `suggested_update_command` treat them identically; the only callers that
-/// surface the distinction, `vera upgrade` and `vera doctor`, pass
-/// `force_refresh = true` and never reach this branch.
+/// answers without re-running detection — including cached `"unknown"` and
+/// `"ambiguous"` outcomes.
 fn cached_install_method(cached: &UpdateCache) -> Option<InstallMethodResolution> {
-    let method = cached.install_method.clone()?;
-    Some(InstallMethodResolution {
-        detected_install_methods: vec![method.clone()],
-        install_method: Some(method),
-        source: InstallMethodSource::Heuristic,
-    })
+    if let Some(method) = cached.install_method.clone() {
+        let source = match cached.install_method_status.as_deref() {
+            Some("provenance") => InstallMethodSource::Provenance,
+            _ => InstallMethodSource::Heuristic,
+        };
+        return Some(InstallMethodResolution {
+            detected_install_methods: vec![method.clone()],
+            install_method: Some(method),
+            source,
+        });
+    }
+    match cached.install_method_status.as_deref() {
+        Some("unknown") => Some(InstallMethodResolution {
+            install_method: None,
+            detected_install_methods: Vec::new(),
+            source: InstallMethodSource::Unknown,
+        }),
+        Some("ambiguous") => Some(InstallMethodResolution {
+            install_method: None,
+            detected_install_methods: Vec::new(),
+            source: InstallMethodSource::Ambiguous,
+        }),
+        _ => None,
+    }
 }
 
 pub fn suggested_update_command(install_method: Option<&str>, version: Option<&str>) -> String {
@@ -466,7 +552,10 @@ fn fetch_latest_version() -> Option<String> {
     })
 }
 
-pub fn resolve_install_method() -> InstallMethodResolution {
+/// Passive install-method lookup that reads only local Vera state files
+/// (`install.json` and `config.json`) without spawning external package
+/// managers (`npm`, `bun`, `pip`, `uv`).
+fn resolve_install_method_passive() -> InstallMethodResolution {
     if let Ok(provenance) = crate::state::load_install_provenance()
         && let Some(method) = provenance.install_method
     {
@@ -485,6 +574,19 @@ pub fn resolve_install_method() -> InstallMethodResolution {
             install_method: Some(method),
             source: InstallMethodSource::Heuristic,
         };
+    }
+
+    InstallMethodResolution {
+        install_method: None,
+        detected_install_methods: Vec::new(),
+        source: InstallMethodSource::Unknown,
+    }
+}
+
+pub fn resolve_install_method() -> InstallMethodResolution {
+    let passive = resolve_install_method_passive();
+    if passive.install_method.is_some() {
+        return passive;
     }
 
     let detected_install_methods = detect_install_methods();
@@ -539,11 +641,15 @@ pub fn supported_update_methods() -> &'static [&'static str] {
     &["npm", "bun", "pip", "uv"]
 }
 
-pub fn apply_update(method: &str, version: &str) -> Result<()> {
+pub fn apply_update_with_output(
+    method: &str,
+    version: &str,
+    redirect_stdout_to_stderr: bool,
+) -> Result<()> {
     let steps = update_steps(method, Some(version))
         .ok_or_else(|| anyhow!("unsupported install method: {method}"))?;
     for (program, args) in &steps {
-        run_update_step(program, args)?;
+        run_update_step(program, args, redirect_stdout_to_stderr)?;
     }
     Ok(())
 }
@@ -558,16 +664,33 @@ fn command_succeeds(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn run_update_step(program: &str, args: &[String]) -> Result<()> {
+fn run_update_step(program: &str, args: &[String], redirect_stdout_to_stderr: bool) -> Result<()> {
     // No stdin: the wrapper's `install` then skips the interactive agent
     // selector, and the upgraded binary refreshes installed skills itself.
-    let status = Command::new(shell_command(program))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .with_context(|| format!("failed to start `{program}`"))?;
+    let status = if redirect_stdout_to_stderr {
+        let mut child = Command::new(shell_command(program))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("failed to start `{program}`"))?;
+        if let Some(mut stdout) = child.stdout.take() {
+            let mut stderr = std::io::stderr();
+            let _ = std::io::copy(&mut stdout, &mut stderr);
+        }
+        child
+            .wait()
+            .with_context(|| format!("failed waiting on `{program}`"))?
+    } else {
+        Command::new(shell_command(program))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .with_context(|| format!("failed to start `{program}`"))?
+    };
     if status.success() {
         Ok(())
     } else {
@@ -605,11 +728,8 @@ fn load_cache(path: &Path) -> Option<UpdateCache> {
 }
 
 fn save_cache(path: &Path, cache: &UpdateCache) -> Option<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).ok()?;
-    }
     let data = serde_json::to_string(cache).ok()?;
-    fs::write(path, data).ok()
+    crate::helpers::write_file_atomic(path, data.as_bytes()).ok()
 }
 
 #[cfg(test)]
@@ -769,13 +889,72 @@ mod tests {
         save_cache(
             &path,
             &UpdateCache {
-                latest_version: "99.0.0".to_string(),
+                latest_version: Some("99.0.0".to_string()),
                 checked_at_secs,
                 install_method: install_method.map(str::to_string),
+                install_method_status: None,
+                last_failed_at_secs: None,
             },
         )
         .expect("cache written");
         path
+    }
+
+    #[test]
+    fn cached_unknown_status_skips_re_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let checked_at = 1_700_000_000;
+        let path = dir.path().join("update-check.json");
+        save_cache(
+            &path,
+            &UpdateCache {
+                latest_version: Some("99.0.0".to_string()),
+                checked_at_secs: checked_at,
+                install_method: None,
+                install_method_status: Some("unknown".to_string()),
+                last_failed_at_secs: None,
+            },
+        )
+        .unwrap();
+
+        let calls = Cell::new(0);
+        let status = binary_version_status_inner(
+            Some(path),
+            false,
+            checked_at + 60,
+            &counting_resolver(&calls),
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(status.install_method_source, InstallMethodSource::Unknown);
+    }
+
+    #[test]
+    fn failure_backoff_prevents_repeated_network_stalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed_at = 1_700_000_000;
+        let path = dir.path().join("update-check.json");
+        save_cache(
+            &path,
+            &UpdateCache {
+                latest_version: None,
+                checked_at_secs: 0,
+                install_method: None,
+                install_method_status: Some("unknown".to_string()),
+                last_failed_at_secs: Some(failed_at),
+            },
+        )
+        .unwrap();
+
+        let calls = Cell::new(0);
+        let status = binary_version_status_inner(
+            Some(path),
+            false,
+            failed_at + 60,
+            &counting_resolver(&calls),
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(status.source, VersionCheckSource::Unavailable);
+        assert_eq!(status.latest_version, None);
     }
 
     #[test]

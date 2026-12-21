@@ -24,11 +24,13 @@ use crate::tools;
 
 /// Maximum number of bytes in one newline-delimited JSON-RPC request frame.
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// Upper bound on bytes discarded while draining an oversized frame before closing the session.
+const MAX_DRAIN_BYTES: usize = MAX_FRAME_SIZE * 4;
 
 enum FrameRead {
     EndOfStream,
     Complete,
-    TooLarge { drain_to_newline: bool },
+    TooLarge { already_drained: bool },
 }
 
 /// Read one newline-delimited frame without allowing the input buffer to grow
@@ -49,9 +51,9 @@ fn read_frame(reader: &mut dyn BufRead, frame: &mut Vec<u8>) -> io::Result<Frame
         if let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
             let frame_bytes = newline + 1;
             if frame_bytes > MAX_FRAME_SIZE.saturating_sub(frame.len()) {
-                reader.consume(newline);
+                reader.consume(frame_bytes);
                 return Ok(FrameRead::TooLarge {
-                    drain_to_newline: true,
+                    already_drained: true,
                 });
             }
             frame.extend_from_slice(&buffer[..frame_bytes]);
@@ -62,10 +64,8 @@ fn read_frame(reader: &mut dyn BufRead, frame: &mut Vec<u8>) -> io::Result<Frame
         if buffer.len() > MAX_FRAME_SIZE.saturating_sub(frame.len()) {
             let consumed = buffer.len();
             reader.consume(consumed);
-            // There is no delimiter in the buffered input, so waiting for one
-            // could hang forever on a peer that keeps the frame open.
             return Ok(FrameRead::TooLarge {
-                drain_to_newline: false,
+                already_drained: false,
             });
         }
 
@@ -76,8 +76,10 @@ fn read_frame(reader: &mut dyn BufRead, frame: &mut Vec<u8>) -> io::Result<Frame
 }
 
 /// Discard the remainder of an oversized frame so the next newline-delimited
-/// message can still be processed.
+/// message can still be processed, closing the session if the stream never
+/// terminates within `MAX_DRAIN_BYTES`.
 fn drain_frame(reader: &mut dyn BufRead) -> io::Result<bool> {
+    let mut drained: usize = 0;
     loop {
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
@@ -89,6 +91,14 @@ fn drain_frame(reader: &mut dyn BufRead) -> io::Result<bool> {
         }
         let consumed = buffer.len();
         reader.consume(consumed);
+        drained = drained.saturating_add(consumed);
+        if drained > MAX_DRAIN_BYTES {
+            tracing::warn!(
+                drained,
+                "Closing MCP session after unbounded oversized frame"
+            );
+            return Ok(false);
+        }
     }
 }
 
@@ -111,14 +121,13 @@ pub fn run_server(reader: &mut dyn BufRead, writer: &mut dyn Write) {
                 break;
             }
             Ok(FrameRead::Complete) => {}
-            Ok(FrameRead::TooLarge { drain_to_newline }) => {
+            Ok(FrameRead::TooLarge { already_drained }) => {
                 tracing::warn!("Rejected oversized JSON-RPC message");
                 let err = RpcError::new(Value::Null, PARSE_ERROR, "Parse error: message too large");
-                write_message(writer, &err);
-                if !drain_to_newline {
+                if !write_message(writer, &err) {
                     break;
                 }
-                if !drain_frame(reader).unwrap_or(false) {
+                if !already_drained && !drain_frame(reader).unwrap_or(false) {
                     break;
                 }
                 continue;
@@ -134,7 +143,9 @@ pub fn run_server(reader: &mut dyn BufRead, writer: &mut dyn Write) {
             Err(e) => {
                 tracing::warn!(error = %e, "JSON-RPC message was not valid UTF-8");
                 let err = RpcError::new(Value::Null, PARSE_ERROR, "Parse error: invalid UTF-8");
-                write_message(writer, &err);
+                if !write_message(writer, &err) {
+                    break;
+                }
                 continue;
             }
         };
@@ -148,16 +159,34 @@ pub fn run_server(reader: &mut dyn BufRead, writer: &mut dyn Write) {
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to parse JSON-RPC message");
                 let err = RpcError::new(Value::Null, PARSE_ERROR, format!("Parse error: {e}"));
-                write_message(writer, &err);
+                if !write_message(writer, &err) {
+                    break;
+                }
                 continue;
             }
         };
+
+        // Reject explicit `"id": null` (and non-string/number ids) instead of
+        // silently dropping them as notifications.
+        if matches!(&msg.id, Some(id) if !(id.is_string() || id.is_number())) {
+            let err = RpcError::new(
+                Value::Null,
+                INVALID_REQUEST,
+                "Invalid request id: expected string or number",
+            );
+            if !write_message(writer, &err) {
+                break;
+            }
+            continue;
+        }
 
         // Validate jsonrpc version.
         if msg.jsonrpc.as_deref() != Some("2.0") {
             if let Some(id) = msg.id {
                 let err = RpcError::new(id, INVALID_REQUEST, "Invalid JSON-RPC version");
-                write_message(writer, &err);
+                if !write_message(writer, &err) {
+                    break;
+                }
             }
             continue;
         }
@@ -168,7 +197,9 @@ pub fn run_server(reader: &mut dyn BufRead, writer: &mut dyn Write) {
                 // No method — not a valid request or notification.
                 if let Some(id) = msg.id {
                     let err = RpcError::new(id, INVALID_REQUEST, "Missing method");
-                    write_message(writer, &err);
+                    if !write_message(writer, &err) {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -176,7 +207,7 @@ pub fn run_server(reader: &mut dyn BufRead, writer: &mut dyn Write) {
 
         // Handle notifications (no id) — fire and forget.
         if msg.id.is_none() {
-            handle_notification(method, &mut initialized);
+            handle_notification(method, initialized);
             continue;
         }
 
@@ -184,61 +215,64 @@ pub fn run_server(reader: &mut dyn BufRead, writer: &mut dyn Write) {
         let params = msg.params.unwrap_or(Value::Null);
 
         // Dispatch request by method.
-        match method {
+        let wrote = match method {
             "initialize" => {
                 let result = handle_initialize(&params);
                 initialized = true;
                 let resp = RpcResponse::new(id, serde_json::to_value(result).unwrap());
-                write_message(writer, &resp);
+                write_message(writer, &resp)
             }
             "ping" => {
                 let resp = RpcResponse::new(id, serde_json::json!({}));
-                write_message(writer, &resp);
+                write_message(writer, &resp)
             }
             "tools/list" => {
                 if !initialized {
                     let err = RpcError::new(id, INVALID_REQUEST, "Server not initialized");
-                    write_message(writer, &err);
-                    continue;
+                    write_message(writer, &err)
+                } else {
+                    let defs = tools::tool_definitions();
+                    let result = ToolsListResult { tools: defs };
+                    let resp = RpcResponse::new(id, serde_json::to_value(result).unwrap());
+                    write_message(writer, &resp)
                 }
-                let defs = tools::tool_definitions();
-                let result = ToolsListResult { tools: defs };
-                let resp = RpcResponse::new(id, serde_json::to_value(result).unwrap());
-                write_message(writer, &resp);
             }
             "tools/call" => {
                 if !initialized {
                     let err = RpcError::new(id, INVALID_REQUEST, "Server not initialized");
-                    write_message(writer, &err);
-                    continue;
-                }
+                    write_message(writer, &err)
+                } else {
+                    let tool_name = params.get("name").and_then(|v| v.as_str());
+                    let tool_args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(serde_json::json!({}));
 
-                let tool_name = params.get("name").and_then(|v| v.as_str());
-                let tool_args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(serde_json::json!({}));
-
-                let call_result = match tool_name {
-                    Some(name) => tools::handle_tool_call(name, &tool_args),
-                    None => {
-                        let err = RpcError::new(
-                            id,
-                            INVALID_PARAMS,
-                            "Missing 'name' in tools/call params",
-                        );
-                        write_message(writer, &err);
-                        continue;
+                    match tool_name {
+                        Some(name) => {
+                            let call_result = tools::handle_tool_call(name, &tool_args);
+                            let resp =
+                                RpcResponse::new(id, serde_json::to_value(call_result).unwrap());
+                            write_message(writer, &resp)
+                        }
+                        None => {
+                            let err = RpcError::new(
+                                id,
+                                INVALID_PARAMS,
+                                "Missing 'name' in tools/call params",
+                            );
+                            write_message(writer, &err)
+                        }
                     }
-                };
-
-                let resp = RpcResponse::new(id, serde_json::to_value(call_result).unwrap());
-                write_message(writer, &resp);
+                }
             }
             _ => {
                 let err = RpcError::new(id, METHOD_NOT_FOUND, format!("Unknown method: {method}"));
-                write_message(writer, &err);
+                write_message(writer, &err)
             }
+        };
+        if !wrote {
+            break;
         }
     }
 }
@@ -261,11 +295,16 @@ fn handle_initialize(_params: &Value) -> InitializeResult {
 }
 
 /// Handle notifications (messages without an `id`).
-fn handle_notification(method: &str, initialized: &mut bool) {
+fn handle_notification(method: &str, initialized: bool) {
     match method {
         "notifications/initialized" => {
-            tracing::info!("Client sent initialized notification");
-            *initialized = true;
+            if initialized {
+                tracing::info!("Client sent initialized notification");
+            } else {
+                tracing::warn!(
+                    "Ignoring notifications/initialized received before initialize request"
+                );
+            }
         }
         "notifications/cancelled" => {
             tracing::debug!("Received cancellation notification (ignored)");
@@ -277,15 +316,19 @@ fn handle_notification(method: &str, initialized: &mut bool) {
 }
 
 /// Serialize and write a JSON-RPC message followed by a newline.
-fn write_message<T: serde::Serialize>(writer: &mut dyn Write, msg: &T) {
+/// Returns `false` if writing or flushing to the client failed.
+fn write_message<T: serde::Serialize>(writer: &mut dyn Write, msg: &T) -> bool {
     match serde_json::to_string(msg) {
         Ok(json) => {
             if let Err(e) = writeln!(writer, "{json}") {
                 tracing::error!(error = %e, "Failed to write response");
+                return false;
             }
             if let Err(e) = writer.flush() {
                 tracing::error!(error = %e, "Failed to flush output");
+                return false;
             }
+            true
         }
         Err(e) => {
             tracing::error!(error = %e, "Failed to serialize response");
@@ -293,8 +336,7 @@ fn write_message<T: serde::Serialize>(writer: &mut dyn Write, msg: &T) {
             let fallback = format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":{INTERNAL_ERROR},\"message\":\"Serialization error\"}}}}"
             );
-            let _ = writeln!(writer, "{fallback}");
-            let _ = writer.flush();
+            writeln!(writer, "{fallback}").is_ok() && writer.flush().is_ok()
         }
     }
 }
@@ -583,5 +625,81 @@ mod tests {
         assert_eq!(responses.len(), 2);
         let result = &responses[1];
         assert_eq!(result["result"]["isError"], true);
+    }
+
+    #[test]
+    fn oversized_multi_buffer_frame_is_drained_without_killing_session() {
+        let input = format!(
+            "{}\n{}\n",
+            "x".repeat(MAX_FRAME_SIZE + 32 * 1024),
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+        );
+        let mut reader = std::io::BufReader::new(Cursor::new(input));
+        let mut output = Vec::new();
+
+        run_server(&mut reader, &mut output);
+
+        let responses: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["error"]["code"], PARSE_ERROR);
+        assert_eq!(responses[1]["id"], 1);
+    }
+
+    #[test]
+    fn explicit_null_id_returns_invalid_request_instead_of_dropping() {
+        let responses = run_session(&[
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        ]);
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["error"]["code"], INVALID_REQUEST);
+        assert_eq!(responses[1]["id"], 1);
+    }
+
+    #[test]
+    fn initialized_notification_without_initialize_does_not_bypass_handshake() {
+        let responses = run_session(&[
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+        ]);
+
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["error"]["code"], INVALID_REQUEST);
+        assert!(
+            responses[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not initialized")
+        );
+    }
+
+    #[test]
+    fn write_error_stops_server_loop() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+        );
+        let mut reader = std::io::BufReader::new(Cursor::new(input));
+        let mut writer = FailingWriter;
+        run_server(&mut reader, &mut writer);
+        // Should stop after the first write failure rather than draining the rest of stdin.
+        let mut remaining = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut remaining).unwrap();
+        assert!(remaining.contains("\"id\":2"));
     }
 }

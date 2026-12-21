@@ -25,6 +25,7 @@ use cli::{Cli, Commands};
 
 fn main() {
     helpers::timing::mark_process_start();
+    install_broken_pipe_panic_hook();
     // Initialize tracing subscriber (logs go to stderr).
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -62,14 +63,6 @@ fn main() {
             err.exit();
         }
     };
-    #[cfg(unix)]
-    if !matches!(cli.command, Commands::Mcp | Commands::Serve { .. }) {
-        // Let `vera stats | head` end quietly, as other CLI tools do, instead of
-        // panicking on a closed stdout. Servers keep Rust's default so a client
-        // that disconnects mid-write cannot kill them.
-        // SAFETY: SIG_DFL is a valid disposition and no handler state is shared.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-    }
     if let Some(directory) = &cli.directory
         && let Err(err) = std::env::set_current_dir(directory)
     {
@@ -90,6 +83,7 @@ fn main() {
                 | Commands::Backend { .. }
                 | Commands::Repair { .. }
                 | Commands::Config { .. }
+                | Commands::Mcp
                 | Commands::Uninstall
         );
         if tolerates_broken_config {
@@ -394,15 +388,55 @@ fn main() {
         }
     };
 
-    // Print update hints after the command runs (skip for MCP/agent/uninstall).
-    if show_nudges {
-        update_check::print_nudges();
-    }
-
     if let Err(err) = result {
+        if is_broken_pipe_error(&err) {
+            process::exit(0);
+        }
         eprintln!("Error: {err:#}");
         process::exit(1);
     }
+
+    // Print update hints only after a successful command run (skip for
+    // MCP/serve/agent/uninstall/upgrade/backend and JSON output).
+    if show_nudges {
+        update_check::print_nudges();
+    }
+}
+
+/// Keep Rust's default `SIGPIPE = SIG_IGN` (so network socket keep-alive closes
+/// in `reqwest`/`mio` never terminate `index`/`update`/`search`/`watch` with
+/// `SIGPIPE`), while letting piped commands like `vera stats | head` exit
+/// cleanly with status 0 on both Unix and Windows when stdout closes early.
+fn install_broken_pipe_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if is_stdout_broken_pipe_panic(payload) {
+            process::exit(0);
+        }
+        previous(info);
+    }));
+}
+
+fn is_broken_pipe_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+fn is_stdout_broken_pipe_panic(payload: &str) -> bool {
+    payload.starts_with("failed printing to stdout:")
+        && (payload.contains("Broken pipe")
+            || payload.contains("The pipe is being closed")
+            || payload.contains("os error 32")
+            || payload.contains("os error 232"))
 }
 
 /// `vera structural` takes one query term. Agents sometimes pass several
@@ -1238,5 +1272,27 @@ mod tests {
         let val =
             commands::config::get_config_value(&config, "retrieval.reranking_enabled").unwrap();
         assert_eq!(val, serde_json::json!(false));
+    }
+
+    #[test]
+    fn broken_pipe_detection_matches_unix_windows_and_io_errors_only() {
+        assert!(is_stdout_broken_pipe_panic(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(is_stdout_broken_pipe_panic(
+            "failed printing to stdout: The pipe is being closed. (os error 232)"
+        ));
+        assert!(!is_stdout_broken_pipe_panic(
+            "failed printing to stdout: Permission denied (os error 13)"
+        ));
+        assert!(!is_stdout_broken_pipe_panic("Broken pipe (os error 32)"));
+
+        let pipe_err: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe").into();
+        assert!(is_broken_pipe_error(&pipe_err));
+
+        let other_err: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
+        assert!(!is_broken_pipe_error(&other_err));
     }
 }

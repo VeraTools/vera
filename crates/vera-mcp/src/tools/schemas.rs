@@ -65,7 +65,7 @@ fn project_path_prop() -> Value {
 fn repo_prop() -> Value {
     serde_json::json!({
         "type": "string",
-        "description": "Repository root to query instead of the server's working directory. It must already have an index (`vera index <repo>`); use it for a second index such as a dependency source tree."
+        "description": "Repository root to query instead of the server's working directory. It must already have an index (`vera index <repo>`) and be within the server workspace or VERA_MCP_ALLOWED_ROOTS."
     })
 }
 
@@ -73,7 +73,7 @@ fn repo_prop() -> Value {
 fn limit_prop(what: &str, default: usize) -> Value {
     serde_json::json!({
         "type": "integer",
-        "description": format!("Maximum number of {what} (default: {default})")
+        "description": format!("Maximum number of {what} (default: {default}, clamped to 1..=200)")
     })
 }
 
@@ -112,7 +112,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "queries": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Multiple search queries to run in parallel and merge. Use 2-3 varied queries to capture different aspects (e.g., ['OAuth token refresh', 'JWT expiry handling', 'auth middleware']). Results are deduplicated and reranked."
+                        "description": "Multiple search queries to run and merge via reciprocal rank fusion. Use 2-3 varied queries to capture different aspects (e.g., ['OAuth token refresh', 'JWT expiry handling', 'auth middleware']). Results are deduplicated and reranked."
                     },
                     "intent": {
                         "type": "string",
@@ -195,7 +195,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "context": {
                         "type": "integer",
-                        "description": "Context lines before and after each match (default: 2)"
+                        "description": "Context lines before and after each match (default: 2, clamped to 0..=50)"
                     },
                     "scope": scope_prop(),
                     "include_generated": include_generated_prop(),

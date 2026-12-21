@@ -1,6 +1,3 @@
-#![cfg(unix)]
-
-use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 
 #[test]
@@ -17,5 +14,9 @@ fn closed_stdout_ends_quietly_instead_of_panicking() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
-    assert_eq!(output.status.signal(), Some(libc::SIGPIPE));
+    assert!(
+        output.status.success(),
+        "expected clean exit on closed stdout, got {:?}; stderr: {stderr}",
+        output.status
+    );
 }

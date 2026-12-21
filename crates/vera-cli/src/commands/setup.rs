@@ -464,7 +464,7 @@ fn configure_backend_with_api_setup(
         if let Some(path) = report.indexed_path.as_deref() {
             println!("  Indexed path:         {path}");
         }
-        if effective_backend == InferenceBackend::Api {
+        if persist_state && effective_backend == InferenceBackend::Api {
             println!();
             println!("  Your API settings are saved in the config file above.");
             println!("  You can remove any EMBEDDING_MODEL_* / RERANKER_MODEL_* env vars");
@@ -1014,6 +1014,11 @@ fn prompt_reranker_protocol_settings_for_preset(
         if trimmed.is_empty() {
             None
         } else {
+            if vera_core::config::is_reserved_reranker_task_field(&trimmed) {
+                bail!(
+                    "reranker task field '{trimmed}' is reserved by the reranker request payload"
+                );
+            }
             Some(trimmed)
         }
     } else {
@@ -1048,7 +1053,8 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>, A
         let api_key: String = cliclack::password("OpenRouter API key")
             .mask('▪')
             .interact()?;
-        if api_key.trim().is_empty() {
+        let api_key = api_key.trim().to_string();
+        if api_key.is_empty() {
             bail!("OpenRouter API key is required");
         }
         let embedding = ApiSetupInput {
@@ -1082,6 +1088,7 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>, A
     let embedding_api_key: String = cliclack::password("Embedding API key")
         .mask('▪')
         .interact()?;
+    let embedding_api_key = embedding_api_key.trim().to_string();
     if embedding_api_key.is_empty() {
         bail!("embedding API key is required");
     }
@@ -1116,6 +1123,7 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>, A
                 .mask('▪')
                 .allow_empty()
                 .interact()?;
+        let reranker_api_key = reranker_api_key.trim().to_string();
         let reranker_api_key = if reranker_api_key.is_empty() {
             embedding_api_key
         } else {

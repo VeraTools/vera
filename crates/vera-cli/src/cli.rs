@@ -64,11 +64,13 @@ pub enum Commands {
                       The server reads JSON-RPC messages from stdin and writes responses \
                       to stdout. Logs go to stderr.\n\n\
                       Exposed tools:\n  \
-                       search_code      — Hybrid search (auto-indexes and watches on first use)\n  \
-                       get_stats        — Index statistics and health\n  \
-                       get_overview     — Project summary for onboarding\n  \
-                       regex_search     — Regex search over indexed files\n  \
-                       explain_path     — Explain why a file is or is not indexed\n\n\
+                       search_code       — Hybrid search (auto-indexes and watches on first use)\n  \
+                       get_stats         — Index statistics and health\n  \
+                       get_overview      — Project summary for onboarding\n  \
+                       regex_search      — Regex search over indexed files\n  \
+                       structural_search — Definitions, env reads, routes, SQL sites, and impls\n  \
+                       find_references   — Indexed caller and callee lookups\n  \
+                       explain_path      — Explain why a file is or is not indexed\n\n\
                       Examples:\n  \
                       vera mcp                       # Start MCP server on stdio")]
     Mcp,
@@ -562,7 +564,7 @@ pub enum Commands {
         #[arg(long)]
         callees: bool,
         /// Only calls made through this receiver, as in `app.symbol()`.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", conflicts_with = "callees")]
         receiver: Option<String>,
         /// Filter by file path glob pattern. Repeatable; patterns are combined with OR semantics.
         #[arg(long)]

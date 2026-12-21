@@ -22,9 +22,10 @@ fn shim_candidates(home: &Path, user_bin_dir: Option<&Path>, cargo_bin: &Path) -
 }
 
 #[cfg(windows)]
-fn platform_shim_dirs(home: &Path, _cargo_bin: &Path) -> [PathBuf; 2] {
+fn platform_shim_dirs(home: &Path, cargo_bin: &Path) -> [PathBuf; 3] {
     [
         home.join("AppData").join("Roaming").join("npm"),
+        cargo_bin.to_path_buf(),
         home.join("AppData")
             .join("Local")
             .join("Programs")
@@ -152,15 +153,40 @@ fn shim_target(text: &str) -> Option<String> {
 /// already uses to find the installed executable. Containment in the guarded
 /// binary cache qualifies as well, even without a recorded path.
 ///
-/// That second arm carries weight: step 2 removes the Vera home before this
-/// runs, so a chain through an intermediate link inside it, such as
-/// `PATH/vera -> ~/.vera/bin/current -> <recorded binary>`, resolves only as far as
-/// the link that has just been deleted. Requiring an exact match against the
-/// recorded path would leave that alias on PATH. A rejected data directory
-/// grants no ownership through containment.
+/// That second arm carries weight: containment in the guarded binary cache
+/// recognizes intermediate symlinks inside `~/.vera/bin` (such as
+/// `PATH/vera -> ~/.vera/bin/current -> <recorded binary>`) even when no exact
+/// match to `install.json` is available. A rejected data directory grants no
+/// ownership through containment.
 fn is_our_binary(target: &Path, recorded: Option<&Path>, bin_root: Option<&Path>) -> bool {
     recorded.is_some_and(|recorded| lexically_normalize(target) == lexically_normalize(recorded))
         || bin_root.is_some_and(|root| is_inside(target, root))
+}
+
+/// Maximum size of a text launcher shim we read into memory for inspection.
+/// Real shims are ~100 bytes; capping full reads at 64 KiB avoids loading large
+/// ELF/Mach-O/PE binaries via `read_to_string`.
+const MAX_SHIM_INSPECT_BYTES: u64 = 64 * 1024;
+
+/// Return `true` when the file prefix looks like binary data (contains a NUL
+/// byte or invalid UTF-8 outside a boundary-split trailing scalar).
+fn file_prefix_is_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let slice = &buf[..n];
+    if slice.contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(slice) {
+        Ok(_) => false,
+        Err(err) => err.error_len().is_some(),
+    }
 }
 
 /// Recognizes a candidate path as a removable Vera launcher or a launcher that
@@ -178,33 +204,46 @@ fn classify_launch_entry(
     bin_root: Option<&Path>,
     recorded: Option<&Path>,
 ) -> Option<LaunchEntry> {
-    let read_as_text = fs::read_to_string(entry);
-    let launches_vera = read_as_text
-        .as_deref()
-        .ok()
-        .and_then(shim_target)
-        .is_some_and(|target| is_our_binary(Path::new(&target), recorded, bin_root));
-    if launches_vera {
-        return Some(LaunchEntry::Shim);
-    }
+    let meta = fs::symlink_metadata(entry).ok()?;
 
-    // A symlink is classified by its complete target chain, not by the text
-    // reached through it. This keeps a dangling link into Vera's home
-    // removable after step 2 and lets a foreign Vera-looking link be reported.
-    if symlink_points_at_vera(entry, bin_root, recorded) {
-        return Some(LaunchEntry::Shim);
-    }
-    if let Some(resolved) = resolve_symlink_chain(entry) {
-        if symlink_chain_mentions_vera(entry) || mentions_vera(&resolved.to_string_lossy()) {
-            return Some(LaunchEntry::Ambiguous(
-                "symlink mentions Vera but resolves outside its data dir",
-            ));
+    // A symlink is classified by its complete target chain, never by calling
+    // `read_to_string` through it.
+    if meta.file_type().is_symlink() {
+        if symlink_points_at_vera(entry, bin_root, recorded) {
+            return Some(LaunchEntry::Shim);
+        }
+        if let Some(resolved) = resolve_symlink_chain(entry) {
+            if symlink_chain_mentions_vera(entry) || mentions_vera(&resolved.to_string_lossy()) {
+                return Some(LaunchEntry::Ambiguous(
+                    "symlink mentions Vera but resolves outside its data dir",
+                ));
+            }
+            return None;
         }
         return None;
     }
 
-    if let Ok(contents) = read_as_text.as_deref() {
-        if text_mentions_vera(contents) {
+    if !meta.is_file() {
+        return None;
+    }
+
+    let read_as_text = if meta.len() <= MAX_SHIM_INSPECT_BYTES {
+        fs::read_to_string(entry).ok()
+    } else if !file_prefix_is_binary(entry) {
+        // Large UTF-8 text script (>64 KiB): not a small Vera shim and not a
+        // compiled cargo binary — treat as unproven and leave untouched.
+        return None;
+    } else {
+        None
+    };
+
+    if let Some(contents) = read_as_text.as_deref() {
+        let launches_vera = shim_target(contents)
+            .is_some_and(|target| is_our_binary(Path::new(&target), recorded, bin_root));
+        if launches_vera {
+            return Some(LaunchEntry::Shim);
+        }
+        if mentions_vera(contents) {
             return Some(LaunchEntry::Ambiguous(
                 "mentions Vera but is not a recognized launcher",
             ));
@@ -216,10 +255,8 @@ fn classify_launch_entry(
     // is where the file sits: `cargo install` writes to `~/.cargo/bin`, so an
     // unreadable executable named `vera` there is a cargo artifact by
     // construction. In the other candidate directories it is just somebody
-    // else's program with the same name. Checking the executable *format*
-    // would not help, because any binary named `vera` passes that too.
-    let is_executable_binary =
-        fs::symlink_metadata(entry).is_ok_and(|meta| meta.is_file()) && is_executable(entry);
+    // else's program with the same name.
+    let is_executable_binary = is_executable(entry);
     let is_cargo_binary = entry
         .parent()
         .is_some_and(|parent| is_cargo_bin_dir(parent, cargo_bin))
@@ -237,104 +274,6 @@ fn classify_launch_entry(
 /// Whether a value names Vera, without treating case as an ownership signal.
 fn mentions_vera(value: &str) -> bool {
     value.to_ascii_lowercase().contains("vera")
-}
-
-/// Whether text contains a Vera-looking launch or mention that needs review.
-///
-/// Program-position scanning keeps the ownership parser from mistaking a Vera
-/// path in a comment or argument for the launched program. The whole-text
-/// fallback is intentional for reporting: even a comment-only mention is an
-/// unproven launcher and must not be silently ignored.
-fn text_mentions_vera(text: &str) -> bool {
-    let mentions_in_program_position = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !is_comment_line(line))
-        .filter_map(launched_program)
-        .any(|program| mentions_vera(&program));
-    mentions_in_program_position || mentions_vera(text)
-}
-
-/// Whether a launcher line is a comment in any of the shells that write shims.
-///
-/// `sh` uses `#`; batch uses `::`, `rem`, and `@rem`, none of which are
-/// case-sensitive. A comment that happens to name the data directory must not
-/// count as evidence that this launcher runs it.
-fn is_comment_line(line: &str) -> bool {
-    let line = line.trim_start();
-    if line.starts_with('#') || line.starts_with("::") {
-        return true;
-    }
-    let lowered = line.to_ascii_lowercase();
-    let lowered = lowered.strip_prefix('@').unwrap_or(&lowered);
-    lowered == "rem" || lowered.starts_with("rem ") || lowered.starts_with("rem\t")
-}
-
-/// The program a launcher line executes, if the line executes one.
-///
-/// Only the program position counts. A foreign launcher can pass our binary
-/// path as an argument, and that is not our shim. Leading `exec`, `call`,
-/// `start`, `cmd /c` and environment assignments are skipped because every
-/// shim shape shipped today puts one of them before the program.
-fn launched_program(line: &str) -> Option<String> {
-    // Strip a trailing sh comment. Batch comment lines are handled by
-    // `is_comment_line`; batch has no inline comment form worth modelling.
-    let line = match line.find(" #") {
-        Some(at) => &line[..at],
-        None => line,
-    };
-
-    for token in launcher_tokens(line) {
-        let bare = token.trim_start_matches('@');
-        let lowered = bare.to_ascii_lowercase();
-        let is_prelude = matches!(
-            lowered.as_str(),
-            "" | "exec" | "call" | "start" | "cmd" | "/c" | "/d" | "sh" | "-c"
-        );
-        // `VAR=value` prefixes, but not a path that happens to contain `=`.
-        let is_assignment = !bare.contains(std::path::MAIN_SEPARATOR) && bare.contains('=');
-        if is_prelude || is_assignment {
-            continue;
-        }
-        return Some(token);
-    }
-    None
-}
-
-/// Split a launcher line into candidate path tokens, keeping quoted runs whole.
-///
-/// `split_whitespace` alone would tear a quoted path containing spaces apart,
-/// so a real shim under such a home directory would stop being recognized.
-fn launcher_tokens(line: &str) -> impl Iterator<Item = String> + '_ {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-
-    for ch in line.chars() {
-        match quote {
-            Some(open) if ch == open => {
-                quote = None;
-                tokens.push(std::mem::take(&mut current));
-            }
-            Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-                quote = Some(ch);
-            }
-            None if ch.is_whitespace() => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            None => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens.into_iter()
 }
 
 /// Resolves `.` and `..` textually. Used instead of `canonicalize` because the
@@ -571,18 +510,34 @@ fn holds_only_versioned_releases(bin: &Path) -> Result<bool> {
 }
 
 /// An override may name a shared directory. Delete it only when every entry
-/// has a name and file type Vera creates, including its atomic-write temps.
+/// has a name and file type Vera creates (no symlinks inside), and whenever
+/// generic subdirectories (`bin`, `models`, `lib`, `venv`) are present, at
+/// least one Vera metadata/receipt file (`config.json`, `credentials.json`,
+/// `install.json`, `update-check.json`, `adaptive-batch-scaler.json`) proves
+/// the directory actually belongs to Vera.
 fn contains_only_vera_files(dir: &Path) -> Result<bool> {
+    let mut saw_generic_dir = false;
+    let mut saw_vera_marker = false;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Ok(false);
+        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let ours = if kind.is_dir() && name == "bin" {
+            saw_generic_dir = true;
             holds_only_versioned_releases(&entry.path())?
         } else if kind.is_dir() {
+            saw_generic_dir = true;
             matches!(name.as_ref(), "models" | "lib" | "venv")
+                && contains_symlinks_recursive(&entry.path(), 64)
+                    .is_ok_and(|has_symlinks| !has_symlinks)
         } else if kind.is_file() {
+            if name != ".DS_Store" && is_vera_data_file(&name) {
+                saw_vera_marker = true;
+            }
             is_vera_data_file(&name)
         } else {
             false
@@ -591,7 +546,64 @@ fn contains_only_vera_files(dir: &Path) -> Result<bool> {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(!(saw_generic_dir && !saw_vera_marker))
+}
+
+fn contains_symlinks_recursive(dir: &Path, max_depth: usize) -> Result<bool> {
+    if max_depth == 0 {
+        return Ok(true);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            return Ok(true);
+        }
+        if ft.is_dir() && contains_symlinks_recursive(&entry.path(), max_depth - 1)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Remove a directory best-effort on Windows when the currently running
+/// executable resides inside it (`ERROR_ACCESS_DENIED`), deleting all unlocked
+/// files and subdirectories before returning the first locked error.
+fn remove_dir_best_effort(dir: &Path) -> Result<()> {
+    if let Err(err) = fs::remove_dir_all(dir) {
+        if !cfg!(windows) {
+            return Err(err.into());
+        }
+        let mut first_err: Option<std::io::Error> = None;
+        fn prune_tree(path: &Path, first_err: &mut Option<std::io::Error>) {
+            let Ok(entries) = fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let is_dir = entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
+                if is_dir {
+                    prune_tree(&p, first_err);
+                    if let Err(e) = fs::remove_dir(&p)
+                        && first_err.is_none()
+                    {
+                        *first_err = Some(e);
+                    }
+                } else if let Err(e) = fs::remove_file(&p)
+                    && first_err.is_none()
+                {
+                    *first_err = Some(e);
+                }
+            }
+        }
+        prune_tree(dir, &mut first_err);
+        if let Err(e) = fs::remove_dir(dir) {
+            return Err(first_err.unwrap_or(e).into());
+        }
+    }
+    Ok(())
 }
 
 fn run_at(
@@ -636,47 +648,24 @@ fn run_at(
         agent::write_removed_skill_locations(&skill_removal, stdout)?;
     }
 
-    // 2. Remove Vera data directory (binary cache, models, libs, config, credentials).
-    if data_exists {
-        if owned_data {
-            // `remove_dir_all` would unlink a symlinked home and keep the data
-            // the guard just read, so remove the target and then the link.
-            fs::remove_dir_all(fs::canonicalize(vera_home)?)?;
-            if vera_home.symlink_metadata().is_ok() {
-                // Windows directory links are removed as directories.
-                fs::remove_file(vera_home).or_else(|_| fs::remove_dir(vera_home))?;
-            }
-            removed.push("vera data dir");
-            if !json_output {
-                writeln!(stderr, "  Removed {}", vera_home.display())?;
-            }
-        } else {
-            let reason = "contains files Vera did not create";
-            writeln!(stderr, "  Left in place: {}: {reason}", vera_home.display())?;
-            left_in_place.push((vera_home.to_path_buf(), reason));
-        }
-    }
-
-    // 3. Remove the PATH shim or cargo-installed launcher binary (#212).
-    let mut removed_any_entry = false;
-    // Removals that were skipped: the trailing report must name what stayed
-    // instead of claiming a complete uninstall.
+    // Removals that failed: recorded instead of aborting early so every cleanup
+    // phase still runs and the final JSON/text report names what survived.
     let mut leftover_failures: Vec<(PathBuf, anyhow::Error)> = Vec::new();
-    // Entries whose ownership cannot be proven are deliberately never passed
-    // to `remove_file`, but they still make the uninstall incomplete.
+
+    // 2. Remove the PATH shim or cargo-installed launcher binary (#212).
+    // Runs BEFORE removing `vera_home` so that on Windows—where the running
+    // `vera.exe` inside `vera_home\bin` is locked—PATH shims are still cleanly
+    // removed and reported.
+    let mut removed_any_entry = false;
     for dir in shim_candidates(home, user_bin_dir, cargo_bin) {
         for name in entry_names() {
             let entry = dir.join(name);
-            // `exists` follows the link and so reports `false` for a broken
-            // one, which left a dangling Vera symlink on PATH while the run
-            // still claimed a complete uninstall. Ask about the link itself.
             if entry.symlink_metadata().is_err() {
                 continue;
             }
             let Some(kind) =
                 classify_launch_entry(&entry, cargo_bin, bin_root.as_deref(), recorded_binary)
             else {
-                // Not ours: leave it alone silently, as before.
                 continue;
             };
             if let Some(reason) = kind.left_in_place_reason() {
@@ -704,6 +693,41 @@ fn run_at(
                     leftover_failures.push((entry.clone(), error.into()));
                 }
             }
+        }
+    }
+
+    // 3. Remove Vera data directory (binary cache, models, libs, config, credentials).
+    if data_exists {
+        if owned_data {
+            let remove_result = fs::canonicalize(vera_home)
+                .map_err(anyhow::Error::from)
+                .and_then(|target| remove_dir_best_effort(&target))
+                .and_then(|()| {
+                    if vera_home.symlink_metadata().is_ok() {
+                        // Windows directory links are removed as directories.
+                        fs::remove_file(vera_home)
+                            .or_else(|_| fs::remove_dir(vera_home))
+                            .map_err(anyhow::Error::from)
+                    } else {
+                        Ok(())
+                    }
+                });
+            match remove_result {
+                Ok(()) => {
+                    removed.push("vera data dir");
+                    if !json_output {
+                        writeln!(stderr, "  Removed {}", vera_home.display())?;
+                    }
+                }
+                Err(error) => {
+                    writeln!(stderr, "  Left in place: {}: {error}", vera_home.display())?;
+                    leftover_failures.push((vera_home.to_path_buf(), error));
+                }
+            }
+        } else {
+            let reason = "contains files Vera did not create";
+            writeln!(stderr, "  Left in place: {}: {reason}", vera_home.display())?;
+            left_in_place.push((vera_home.to_path_buf(), reason));
         }
     }
 
@@ -829,6 +853,7 @@ mod tests {
         let path = home.join(".claude").join("skills").join("vera");
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("SKILL.md"), "test").unwrap();
+        fs::write(path.join(".version"), env!("CARGO_PKG_VERSION")).unwrap();
         path
     }
 
@@ -984,6 +1009,20 @@ mod tests {
         let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(document["complete"], true);
         assert_eq!(document["removed"], serde_json::json!(["vera data dir"]));
+    }
+
+    #[test]
+    fn generic_models_or_venv_dir_without_vera_marker_is_left_in_place() {
+        let roots = roots();
+        fs::create_dir_all(roots.vera_home.join("models")).unwrap();
+        fs::create_dir_all(roots.vera_home.join("venv")).unwrap();
+        fs::write(roots.vera_home.join("models/weights.bin"), "user data").unwrap();
+
+        let (stdout, _) = uninstall(&roots, true);
+
+        assert!(roots.vera_home.join("models/weights.bin").exists());
+        let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(document["complete"], false);
     }
 
     #[test]
@@ -1289,6 +1328,7 @@ mod tests {
         let path = home.join(".gemini").join("skills").join("vera");
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("SKILL.md"), "test").unwrap();
+        fs::write(path.join(".version"), env!("CARGO_PKG_VERSION")).unwrap();
         let parent = home.join(".gemini").join("skills");
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
         parent
@@ -1622,24 +1662,6 @@ mod tests {
             ),
             Some(LaunchEntry::ForeignBinary)
         ));
-    }
-
-    #[test]
-    fn launcher_parser_skips_comments_and_arguments_when_finding_programs() {
-        assert!(is_comment_line("  # Vera launcher"));
-        assert!(is_comment_line(" REM Vera launcher"));
-        assert!(is_comment_line(" @REM Vera launcher"));
-        assert!(is_comment_line(" :: Vera launcher"));
-        assert!(!is_comment_line(" remote Vera launcher"));
-
-        assert_eq!(
-            launched_program("VERA_LOG=warn exec \"/opt/vera/bin/vera\" \"$@\""),
-            Some("/opt/vera/bin/vera".to_owned())
-        );
-        assert_eq!(
-            launched_program("exec /usr/bin/backup --runner \"/opt/vera/bin/vera\""),
-            Some("/usr/bin/backup".to_owned())
-        );
     }
 
     #[cfg(unix)]

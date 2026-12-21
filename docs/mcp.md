@@ -18,19 +18,19 @@ For agents that already have shell access (such as Claude Code, OpenCode, Codex,
 | `find_references` | Callers or callees from Vera's stored reference data. |
 | `explain_path` | Why a path is or is not indexed: ignore rules, binary detection, size, or default exclusions. |
 
-If neither the server's working directory nor any parent directory has an index, the first call to `search_code`, `structural_search`, or `find_references` builds one and starts a file watcher. Search, references, and overview also accept git scopes that limit results to changed files.
+If neither the server's working directory nor any parent directory has an index, the first call to `search_code`, `structural_search`, or `find_references` builds one (or seeds a linked git worktree from its indexed main checkout) and starts a file watcher. Read-only tools (`get_stats`, `get_overview`, `regex_search`, and `explain_path`) never auto-index or seed worktrees. Search, references, and overview also accept git scopes that limit results to changed files. Result `limit` values are clamped to `1..=200` and `regex_search` `context` lines are clamped to `0..=50`.
 
 A search result can include a second text block with warnings: the index is stale, semantic search was unavailable so results are keyword-only, or the reranker failed so results are not reranked. Each warning names its cause; see [Troubleshooting](troubleshooting.md#keyword-only-results).
 
 ### Querying another index
 
-All seven tools accept an optional `repo` string: an indexed repository root or any directory inside one, absolute or relative to the server's working directory. Build its index first with `vera index <repo>`. For example, pass these arguments to `search_code`:
+All seven tools accept an optional `repo` string: an indexed repository root or any directory inside one, absolute or relative to the server's working directory. By default, `vera mcp` restricts `repo`, `repos`, and `path` arguments to the server's own workspace (its working directory and ancestor index root, if any). To allow querying external indexed repositories (such as dependency trees or sibling repos), set `VERA_MCP_ALLOWED_ROOTS` in the MCP server environment to a `PATH`-separated list of allowed directories (or `*` to permit any already-indexed directory). Build an external repository's index first with `vera index <repo>`. For example, pass these arguments to `search_code`:
 
 ```json
 {"repo":"/home/user/.cargo/registry/src","query":"retry backoff"}
 ```
 
-A different repository is never auto-indexed or watched. Omitting `repo`, or selecting the server's working directory, keeps the normal auto-index and watcher behavior. Filters, relative file paths, and staleness checks use the selected repository. The existing project `path` argument on `get_stats` and `get_overview` remains supported; `repo` takes precedence.
+A different repository is never auto-indexed, worktree-seeded, or watched. Omitting `repo`, or selecting the server's working directory, keeps the normal auto-index and watcher behavior. Filters, relative file paths, and staleness checks use the selected repository. The existing project `path` argument on `get_stats` and `get_overview` remains supported; `repo` takes precedence.
 
 `search_code` also accepts `repos`, an array of additional indexed repositories to search alongside `repo` (up to 8 indexes in total):
 
@@ -38,7 +38,11 @@ A different repository is never auto-indexed or watched. Omitting `repo`, or sel
 {"query":"retry backoff","repos":["/home/user/.cargo/registry/src"]}
 ```
 
-Results are merged by rank with a one-place head start for the main repository, and every result gains a `repo` field naming its repository root; `file_path` stays relative to that root. If only one distinct repository ends up searched, results keep the single-repository format. Entries in `repos` are never auto-indexed and cannot be combined with git scopes. An entry that is missing or not indexed returns an error; a repository that fails during the search is reported in the warnings block while the other results are still returned.
+Results are merged by rank with a one-place head start for the main repository, and every result gains a `repo` field naming its repository root; `file_path` stays relative to that root. If only one distinct repository ends up searched, results keep the single-repository format. Entries in `repos` are never auto-indexed or worktree-seeded, must fall within the allowed roots, and cannot be combined with git scopes. An entry that is missing, disallowed, or not indexed returns an error; a repository that fails during the search is reported in the warnings block while the other results are still returned.
+
+## Runtime lifecycle
+
+`vera mcp` shares one Tokio runtime and loaded embedding provider across search, auto-indexing, worktree seeding, and background file watchers (capped at 8 active watchers, LRU-evicted). When the client closes stdin, all active watchers cancel in-flight updates cooperatively and join before exit. For local models, cached inference sessions (including the cross-encoder reranker) are evicted automatically once unused for at least 15 minutes (checked every 15 minutes); override with `VERA_MCP_IDLE_TIMEOUT_SECS` (`0` disables idle eviction).
 
 ## Client setup
 

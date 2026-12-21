@@ -113,9 +113,25 @@ pub fn is_local_mode() -> bool {
 }
 
 fn backend_from_env() -> Option<InferenceBackend> {
-    std::env::var("VERA_BACKEND")
-        .ok()
-        .and_then(|value| InferenceBackend::from_str(&value).ok())
+    static WARNED_INVALID_BACKEND: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let raw = std::env::var("VERA_BACKEND").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match InferenceBackend::from_str(trimmed) {
+        Ok(backend) => Some(backend),
+        Err(error) => {
+            WARNED_INVALID_BACKEND.get_or_init(|| {
+                tracing::warn!(
+                    value = %trimmed,
+                    error = %error,
+                    "invalid VERA_BACKEND environment variable; ignoring"
+                );
+            });
+            None
+        }
+    }
 }
 
 impl VeraConfig {
@@ -195,6 +211,15 @@ impl VeraConfig {
 
 /// Resolve the effective inference backend from a CLI flag or environment.
 pub fn resolve_backend(backend: Option<InferenceBackend>) -> InferenceBackend {
+    resolve_backend_with_saved(backend, None)
+}
+
+/// Resolve the effective inference backend with precedence:
+/// CLI flag > `VERA_BACKEND` > `VERA_LOCAL=1` > `saved_backend` > `Api`.
+pub fn resolve_backend_with_saved(
+    backend: Option<InferenceBackend>,
+    saved_backend: Option<InferenceBackend>,
+) -> InferenceBackend {
     if let Some(b) = backend {
         return b;
     }
@@ -205,7 +230,7 @@ pub fn resolve_backend(backend: Option<InferenceBackend>) -> InferenceBackend {
     if is_local_mode() {
         return InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu);
     }
-    InferenceBackend::Api
+    saved_backend.unwrap_or(InferenceBackend::Api)
 }
 
 #[cfg(test)]
@@ -293,6 +318,72 @@ mod tests {
         assert_eq!(
             resolve_backend(None),
             InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu)
+        );
+    }
+
+    #[test]
+    fn resolve_backend_with_saved_precedence() {
+        run_env_test(
+            "config::backend::tests::resolve_backend_with_saved_wins_over_api_probe",
+            &[("VERA_BACKEND", None), ("VERA_LOCAL", None)],
+        );
+        run_env_test(
+            "config::backend::tests::resolve_backend_with_saved_loses_to_local_probe",
+            &[("VERA_BACKEND", None), ("VERA_LOCAL", Some("1"))],
+        );
+        run_env_test(
+            "config::backend::tests::resolve_backend_with_saved_falls_through_blank_or_invalid_probe",
+            &[("VERA_BACKEND", Some("   ")), ("VERA_LOCAL", None)],
+        );
+        run_env_test(
+            "config::backend::tests::resolve_backend_with_saved_falls_through_blank_or_invalid_probe",
+            &[
+                ("VERA_BACKEND", Some("not-a-backend")),
+                ("VERA_LOCAL", None),
+            ],
+        );
+        run_env_test(
+            "config::backend::tests::resolve_backend_with_saved_loses_to_env_probe",
+            &[
+                ("VERA_BACKEND", Some(" blink-code-cpu ")),
+                ("VERA_LOCAL", None),
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "driven by resolve_backend_with_saved_precedence"]
+    fn resolve_backend_with_saved_wins_over_api_probe() {
+        assert_eq!(
+            resolve_backend_with_saved(None, Some(InferenceBackend::PotionCode)),
+            InferenceBackend::PotionCode
+        );
+    }
+
+    #[test]
+    #[ignore = "driven by resolve_backend_with_saved_precedence"]
+    fn resolve_backend_with_saved_loses_to_local_probe() {
+        assert_eq!(
+            resolve_backend_with_saved(None, Some(InferenceBackend::PotionCode)),
+            InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu)
+        );
+    }
+
+    #[test]
+    #[ignore = "driven by resolve_backend_with_saved_precedence"]
+    fn resolve_backend_with_saved_falls_through_blank_or_invalid_probe() {
+        assert_eq!(
+            resolve_backend_with_saved(None, Some(InferenceBackend::PotionCode)),
+            InferenceBackend::PotionCode
+        );
+    }
+
+    #[test]
+    #[ignore = "driven by resolve_backend_with_saved_precedence"]
+    fn resolve_backend_with_saved_loses_to_env_probe() {
+        assert_eq!(
+            resolve_backend_with_saved(None, Some(InferenceBackend::PotionCode)),
+            InferenceBackend::BlinkCode
         );
     }
 }

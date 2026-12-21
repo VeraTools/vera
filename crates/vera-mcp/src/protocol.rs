@@ -19,6 +19,16 @@ pub const INTERNAL_ERROR: i64 = -32603;
 
 // ── Incoming messages ───────────────────────────────────────────
 
+/// Deserialize a present `id` field as `Some(value)` — including `"id": null`
+/// as `Some(Value::Null)` — so absent `id` (a JSON-RPC notification) stays
+/// distinguishable from an explicit null id.
+fn deserialize_present_id<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// A JSON-RPC message received from the client.
 ///
 /// Can be a request (has `id` + `method`), notification (has `method`, no `id`),
@@ -26,6 +36,7 @@ pub const INTERNAL_ERROR: i64 = -32603;
 #[derive(Debug, Deserialize)]
 pub struct RpcMessage {
     pub jsonrpc: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_id")]
     pub id: Option<Value>,
     pub method: Option<String>,
     pub params: Option<Value>,

@@ -28,51 +28,101 @@ pub fn finish_prompt_command(result: anyhow::Result<()>, message: &str) -> anyho
     }
 }
 
-/// Install the process interrupt handler and return a future for its first event.
-#[cfg(unix)]
-pub fn wait_for_interrupt(
-    runtime: &tokio::runtime::Handle,
-) -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
-    let _guard = runtime.enter();
-    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    Ok(async move {
-        signal.recv().await;
-    })
+/// Process interrupt stream covering `SIGINT` and `SIGTERM` on Unix, and
+/// `Ctrl-C` on Windows. Supports awaiting multiple signals so a second
+/// interrupt can force-exit cleanly.
+pub struct InterruptSignal {
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
 }
 
-/// Install the process interrupt handler and return a future for its first event.
-#[cfg(windows)]
-pub fn wait_for_interrupt(
-    runtime: &tokio::runtime::Handle,
-) -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
-    let _guard = runtime.enter();
-    let mut signal = tokio::signal::windows::ctrl_c()?;
-    Ok(async move {
-        signal.recv().await;
-    })
+impl InterruptSignal {
+    /// Wait for the next interrupt or termination signal.
+    pub async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigint.recv() => {}
+                _ = self.sigterm.recv() => {}
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = self.ctrl_c.recv().await;
+        }
+    }
 }
 
-/// Cancel a spawned operation when signalled, then wait for it to stop safely.
-///
-/// The operation runs separately so the signal handler is active during synchronous discovery
-/// and parsing. If publication has already started, this waits for and returns its real result.
-pub async fn cancel_task_on_signal<T, Signal>(
-    mut task: tokio::task::JoinHandle<anyhow::Result<T>>,
-    signal: Signal,
+/// Install process interrupt handlers (`SIGINT` + `SIGTERM` on Unix; `Ctrl-C` on Windows).
+pub fn wait_for_interrupt(runtime: &tokio::runtime::Handle) -> std::io::Result<InterruptSignal> {
+    let _guard = runtime.enter();
+    #[cfg(unix)]
+    {
+        let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        Ok(InterruptSignal { sigint, sigterm })
+    }
+    #[cfg(windows)]
+    {
+        let ctrl_c = tokio::signal::windows::ctrl_c()?;
+        Ok(InterruptSignal { ctrl_c })
+    }
+}
+
+trait InterruptSource {
+    fn recv(&mut self) -> impl std::future::Future<Output = ()>;
+}
+
+impl InterruptSource for InterruptSignal {
+    fn recv(&mut self) -> impl std::future::Future<Output = ()> {
+        InterruptSignal::recv(self)
+    }
+}
+
+/// Cancel a spawned operation on the first interrupt/termination signal, then
+/// wait for it to stop safely. A second interrupt while cancelling exits
+/// immediately with status 130 so Ctrl-C is never swallowed.
+pub async fn cancel_task_on_signal<T>(
+    task: tokio::task::JoinHandle<anyhow::Result<T>>,
+    signal: InterruptSignal,
     cancellation: vera_core::CancellationToken,
     operation_name: &str,
+) -> anyhow::Result<T> {
+    cancel_task_on_signal_with(task, signal, cancellation, operation_name, || {
+        std::process::exit(130)
+    })
+    .await
+}
+
+async fn cancel_task_on_signal_with<T, S, ForceExit>(
+    mut task: tokio::task::JoinHandle<anyhow::Result<T>>,
+    mut signal: S,
+    cancellation: vera_core::CancellationToken,
+    operation_name: &str,
+    on_second_signal: ForceExit,
 ) -> anyhow::Result<T>
 where
-    Signal: std::future::Future<Output = ()>,
+    S: InterruptSource,
+    ForceExit: FnOnce() -> anyhow::Result<T>,
 {
-    tokio::pin!(signal);
-
     let result = tokio::select! {
         biased;
         result = &mut task => result,
-        _ = &mut signal => {
+        _ = signal.recv() => {
             cancellation.cancel();
-            task.await
+            eprintln!("Cancelling {operation_name}... press Ctrl-C again to force exit.");
+            tokio::select! {
+                biased;
+                result = &mut task => result,
+                _ = signal.recv() => {
+                    task.abort();
+                    return on_second_signal();
+                }
+            }
         },
     };
 
@@ -297,16 +347,37 @@ mod tests {
         for _ in 0..64 {
             let task = tokio::spawn(async { Err::<(), _>(anyhow::anyhow!("provider failed")) });
             tokio::task::yield_now().await;
-            let error = cancel_task_on_signal(
+            let error = cancel_task_on_signal_with(
                 task,
-                std::future::ready(()),
+                TestSignals {
+                    first: Some(Box::pin(std::future::ready(()))),
+                    second: Some(Box::pin(std::future::pending())),
+                },
                 vera_core::CancellationToken::new(),
                 "test operation",
+                || anyhow::bail!("test operation interrupted"),
             )
             .await
             .unwrap_err();
 
             assert_eq!(error.to_string(), "provider failed");
+        }
+    }
+
+    struct TestSignals {
+        first: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+        second: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    }
+
+    impl InterruptSource for TestSignals {
+        async fn recv(&mut self) {
+            if let Some(fut) = self.first.take() {
+                fut.await;
+            } else if let Some(fut) = self.second.take() {
+                fut.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
@@ -327,10 +398,44 @@ mod tests {
             let _ = started_rx.await;
         };
 
-        let error = cancel_task_on_signal(task, signal, cancellation, "test operation")
-            .await
-            .unwrap_err();
+        let error = cancel_task_on_signal_with(
+            task,
+            TestSignals {
+                first: Some(Box::pin(signal)),
+                second: Some(Box::pin(std::future::pending())),
+            },
+            cancellation,
+            "test operation",
+            || anyhow::bail!("test operation interrupted"),
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error.to_string(), "operation cancelled safely");
+    }
+
+    #[tokio::test]
+    async fn second_signal_aborts_hung_cancellation() {
+        let cancellation = vera_core::CancellationToken::new();
+        let task = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            Ok::<(), anyhow::Error>(())
+        });
+
+        let error = cancel_task_on_signal_with(
+            task,
+            TestSignals {
+                first: Some(Box::pin(std::future::ready(()))),
+                second: Some(Box::pin(std::future::ready(()))),
+            },
+            cancellation.clone(),
+            "test operation",
+            || anyhow::bail!("test operation interrupted"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(cancellation.is_cancelled());
+        assert!(error.to_string().contains("interrupted"));
     }
 }

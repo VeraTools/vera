@@ -102,6 +102,7 @@ pub fn execute(
         .canonicalize()
         .with_context(|| format!("failed to resolve path: {path}"))?;
     if !dry_run {
+        ensure_index_does_not_overlap_vera_home(&repo_root)?;
         vera_core::indexing::ensure_replaceable(&repo_root, replace)?;
     }
 
@@ -265,4 +266,70 @@ pub fn execute(
     reporter.print_failure(&result);
 
     result.context("indexing failed").map(Some)
+}
+
+/// Refuse to create or replace an index whose `.vera/` directory (or sibling
+/// transaction directory such as `.vera.build` / `.vera.old` / `.vera.resume`)
+/// would equal or contain `VERA_HOME` (for example `vera index ~` when legacy
+/// `~/.vera` holds `config.json`, `credentials.json`, and downloaded models).
+fn ensure_index_does_not_overlap_vera_home(repo_root: &Path) -> anyhow::Result<()> {
+    let Ok(vera_home) = state::vera_dir() else {
+        return Ok(());
+    };
+    ensure_index_does_not_overlap_home_dir(repo_root, &vera_home)
+}
+
+fn ensure_index_does_not_overlap_home_dir(
+    repo_root: &Path,
+    vera_home: &Path,
+) -> anyhow::Result<()> {
+    let idx_dir = vera_core::indexing::index_dir(repo_root);
+    let base_name = idx_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(".vera");
+    let home_canon = vera_home
+        .canonicalize()
+        .unwrap_or_else(|_| vera_home.to_path_buf());
+    for candidate in std::iter::once(idx_dir.clone()).chain(
+        ["build", "old", "resume", "lock"]
+            .into_iter()
+            .map(|suffix| idx_dir.with_file_name(format!("{base_name}.{suffix}"))),
+    ) {
+        let candidate_canon = candidate.canonicalize().unwrap_or(candidate);
+        if candidate_canon == home_canon || home_canon.starts_with(&candidate_canon) {
+            bail!(
+                "Refusing to index {} because its index path ({}) overlaps VERA_HOME ({}).",
+                repo_root.display(),
+                candidate_canon.display(),
+                home_canon.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vera_home_overlap_guard_blocks_index_and_transaction_paths_but_allows_nested_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Direct overlap with `.vera` and transaction sibling `.vera.build` are rejected.
+        assert!(ensure_index_does_not_overlap_home_dir(&repo, &repo.join(".vera")).is_err());
+        assert!(ensure_index_does_not_overlap_home_dir(&repo, &repo.join(".vera.build")).is_err());
+        assert!(ensure_index_does_not_overlap_home_dir(&repo, &repo.join(".vera/nested")).is_err());
+
+        // Indexing a repo nested under VERA_HOME (e.g. VERA_HOME=$HOME, repo=~/proj) is allowed.
+        assert!(ensure_index_does_not_overlap_home_dir(&repo, dir.path()).is_ok());
+
+        // Sibling non-overlapping VERA_HOME is allowed.
+        let sibling_home = dir.path().join("vera-home");
+        std::fs::create_dir_all(&sibling_home).unwrap();
+        assert!(ensure_index_does_not_overlap_home_dir(&repo, &sibling_home).is_ok());
+    }
 }

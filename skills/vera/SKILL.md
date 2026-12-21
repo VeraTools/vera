@@ -12,7 +12,7 @@ Ranked code search over an indexed repository. Results are markdown codeblocks: 
 Use the following in indexed repositories. Without an index, follow [Recovery](#recovery); without a shell, use your usual search tools.
 
 1. Unfamiliar repository: `vera overview` (languages, entry points, hotspots) instead of `ls` and README skimming.
-2. A question about behavior across files ("how does X work", "where is Y decided"), a symbol's definition or callers, or a list of every route or env read: start with the matching Vera command below.
+2. A question about behavior across files ("how does X work", "where is Y decided"), a symbol's definition or callers, or structured lookups of routes, env reads, SQL sites, or explicit implementations: start with the matching Vera command below. Pass `--scope all` and a higher `--limit` to `vera structural` when you need exhaustive coverage across docs/runtime files or large repos.
 3. A string you already know, a count, a file name, a find-and-replace, or a tree that is not indexed: use rg or read the file. Vera has no advantage there.
 
 ## Pick the tool
@@ -24,7 +24,7 @@ Use the following in indexed repositories. Without an index, follow [Recovery](#
 | Who calls or what is called by a symbol | `vera references make_config` / `vera references make_config --callees` |
 | Exact text or regex you already know | `rg`; `vera grep "before_request"` when you want `--lang`, `--path`, or `--changed` on indexed files |
 | Counts, file names, files outside the index | `rg` |
-| Enumerate every route, env read, implementation | `vera structural routes` / `vera structural env` / `vera structural impls <symbol>` |
+| Enumerate routes, env reads, implementations (default `--scope source --limit 20`) | `vera structural routes` / `vera structural env` / `vera structural impls <symbol>` |
 | Documentation on a topic | `vera search "deploying behind proxy" --scope docs` |
 | Files changed in this branch | add `--changed`, `--since <rev>`, or `--base <rev>` to any Vera command above |
 | Edit the same pattern in many files mechanically | `rg` |
@@ -32,7 +32,7 @@ Use the following in indexed repositories. Without an index, follow [Recovery](#
 
 `vera references` resolves split-symbol call sites, `vera structural definitions` finds split symbols by bare name and deduplicates to the earliest declaration, and `vera dead-code` deduplicates split parts by (symbol, file).
 
-Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'`; repeat `--path` to include several patterns, just as with search.
+Narrow callers or callees with `vera references make_config --path 'src/**/*.rs'`; repeat `--path` to include several patterns, just as with search. For method calls with common names, narrow callers by receiver with `vera references add_url_rule --receiver app` (not valid with `--callees`).
 
 ## Search well
 

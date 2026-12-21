@@ -73,12 +73,134 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
         );
     }
     let repo_path = crate::helpers::resolve_index_root_with(&start, Some((&config, backend)))?;
+    let index_dir = vera_core::indexing::index_dir(&repo_path);
+    let full_text_only = vera_core::indexing::is_full_text_only(&index_dir)?;
+
+    // Fast path (`P-13`): when `--verify` is not requested and no files are
+    // added, modified, or deleted on disk (and index is complete with matching
+    // format, discovery/indexing config, model, document prefix, and clean
+    // vector coverage), skip loading multi-hundred-MB local embedding models.
+    let expected_model_name = if full_text_only {
+        None
+    } else {
+        match backend {
+            InferenceBackend::Api => std::env::var("EMBEDDING_MODEL_ID").ok(),
+            InferenceBackend::OnnxJina(_) => {
+                Some(vera_core::local_models::configured_local_model_name())
+            }
+            InferenceBackend::PotionCode | InferenceBackend::BlinkCode => backend
+                .static_embedding_model()
+                .map(vera_core::local_models::static_model_name),
+        }
+    };
+    let expected_document_prefix = if full_text_only {
+        None
+    } else {
+        match backend {
+            InferenceBackend::Api => Some(
+                std::env::var("EMBEDDING_DOCUMENT_PREFIX")
+                    .ok()
+                    .unwrap_or_default(),
+            ),
+            InferenceBackend::OnnxJina(_) => {
+                vera_core::local_models::LocalEmbeddingModelConfig::from_env()
+                    .ok()
+                    .map(|cfg| cfg.document_prefix.unwrap_or_default())
+            }
+            InferenceBackend::PotionCode | InferenceBackend::BlinkCode => Some(String::new()),
+        }
+    };
+    let active_indexing_json = serde_json::to_string(&config.indexing).ok();
+    let vector_coverage_clean = full_text_only
+        || matches!(
+            vera_core::storage::vector::VectorStore::coverage_gaps(
+                &index_dir.join("vectors.db"),
+                &index_dir.join("metadata.db"),
+            ),
+            Ok(Some((missing, orphans))) if missing.is_empty() && orphans.is_empty()
+        );
+    if !verify
+        && vector_coverage_clean
+        && let Ok(freshness) = vera_core::indexing::detect_staleness(&repo_path, &config.indexing)
+        && !freshness.is_stale()
+        && let Ok(metadata) = vera_core::storage::metadata::MetadataStore::open_existing(
+            &index_dir.join("metadata.db"),
+        )
+        && metadata
+            .get_index_meta(vera_core::indexing::freshness::INDEX_COMPLETE_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("0")
+        && metadata
+            .get_index_meta(vera_core::indexing::freshness::INDEX_FORMAT_VERSION_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(vera_core::indexing::freshness::INDEX_FORMAT_VERSION)
+        && active_indexing_json.as_deref().is_some_and(|active| {
+            metadata
+                .get_index_meta(vera_core::indexing::freshness::INDEXING_CONFIG_KEY)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(active)
+        })
+        && expected_model_name.as_deref().is_none_or(|model| {
+            metadata
+                .get_index_meta("model_name")
+                .ok()
+                .flatten()
+                .is_none_or(|stored| {
+                    vera_core::config::model_names_match_with_aliases(
+                        &stored,
+                        model,
+                        &config.embedding.model_aliases,
+                    )
+                })
+        })
+        && expected_document_prefix.as_deref().is_none_or(|active| {
+            metadata
+                .get_index_meta("document_prefix")
+                .ok()
+                .flatten()
+                .is_none_or(|stored| stored == active)
+        })
+    {
+        let total_chunks = metadata.chunk_count().unwrap_or(0);
+        let files_unchanged = metadata.file_count().unwrap_or(0) as usize;
+        let summary = vera_core::indexing::UpdateSummary {
+            embeddings_reused: 0,
+            embedding_requests: 0,
+            embedding_retries: 0,
+            embedding_timeouts: 0,
+            embedding_failed_batches: 0,
+            phase_secs: Default::default(),
+            files_modified: 0,
+            files_added: 0,
+            files_deleted: 0,
+            files_unchanged,
+            files_with_tree_sitter_errors: 0,
+            files_using_tier0_fallback: 0,
+            parse_errors: Vec::new(),
+            files_deferred: 0,
+            files_unreadable: 0,
+            total_chunks,
+            elapsed_secs: 0.0,
+        };
+        if json_output {
+            let json = serde_json::to_string_pretty(&summary)
+                .map_err(|e| anyhow::anyhow!("failed to serialize summary: {e}"))?;
+            println!("{json}");
+        } else {
+            print_update_summary(&summary);
+        }
+        return Ok(());
+    }
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| anyhow::anyhow!("failed to create async runtime: {e}"))?;
 
-    let full_text_only =
-        vera_core::indexing::is_full_text_only(&vera_core::indexing::index_dir(&repo_path))?;
     let (provider, model_name) = if full_text_only {
         (None, String::new())
     } else {
@@ -87,44 +209,6 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
         ))?;
         (Some(Arc::new(provider)), model_name)
     };
-
-    // Check metadata mismatch without creating a missing database.
-    let metadata_path = repo_path.join(".vera").join("metadata.db");
-    if let Some(provider) = &provider
-        && let Ok(metadata_store) =
-            vera_core::storage::metadata::MetadataStore::open_existing(&metadata_path)
-        && let (Some(s_model), Some(s_dim)) = (
-            metadata_store.get_index_meta("model_name").unwrap_or(None),
-            metadata_store
-                .get_index_meta("embedding_dim")
-                .unwrap_or(None),
-        )
-    {
-        if !vera_core::config::model_names_match_with_aliases(
-            &s_model,
-            &model_name,
-            &config.embedding.model_aliases,
-        ) {
-            bail!(
-                "Index was created with model '{}' ({} dimensions), but you are using model '{}'. Please re-index with matching provider.",
-                s_model,
-                s_dim,
-                model_name
-            );
-        }
-        if let Ok(dim) = s_dim.parse::<usize>() {
-            use vera_core::embedding::EmbeddingProvider;
-            if let Some(provider_dim) = provider.expected_dim()
-                && provider_dim < dim
-            {
-                bail!(
-                    "Dimension mismatch: index has {} dimensions but active provider only returns {}. Please re-index with matching provider.",
-                    dim,
-                    provider_dim
-                );
-            }
-        }
-    }
 
     let show_progress = !json_output && !no_progress && std::io::stderr().is_terminal();
     let reporter = EmbeddingReporter::new(provider.clone(), !no_progress);

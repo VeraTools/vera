@@ -5,13 +5,20 @@ mod embedding;
 mod hardware;
 mod indexing;
 mod retrieval;
+pub mod store;
 
-pub use backend::{InferenceBackend, OnnxExecutionProvider, is_local_mode, resolve_backend};
+pub use backend::{
+    InferenceBackend, OnnxExecutionProvider, is_local_mode, resolve_backend,
+    resolve_backend_with_saved,
+};
 pub use embedding::{EmbeddingConfig, SAVED_CONFIG_FORMAT, model_names_match_with_aliases};
 pub use hardware::{GpuInfo, detect_gpu_info};
 pub(crate) use indexing::DEFAULT_MAX_FILE_SIZE_BYTES;
 pub use indexing::IndexingConfig;
-pub use retrieval::{DEFAULT_RRF_K, RerankerProtocol, RetrievalConfig};
+pub use retrieval::{
+    DEFAULT_RRF_K, RESERVED_RERANKER_TASK_FIELDS, RerankerProtocol, RetrievalConfig,
+    is_reserved_reranker_task_field,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -54,8 +61,16 @@ impl VeraConfig {
             env_parse("VERA_MAX_RERANK_BATCH").unwrap_or(retrieval.max_rerank_batch);
         retrieval.reranker_max_doc_chars =
             env_parse("VERA_MAX_RERANK_DOC_CHARS").unwrap_or(retrieval.reranker_max_doc_chars);
-        retrieval.reranker_timeout_secs =
-            env_parse("VERA_RERANK_TIMEOUT_SECS").unwrap_or(retrieval.reranker_timeout_secs);
+        if let Some(value) = env_parse::<u64>("VERA_RERANK_TIMEOUT_SECS") {
+            if value > 0 {
+                retrieval.reranker_timeout_secs = value;
+            } else {
+                tracing::warn!(
+                    key = "VERA_RERANK_TIMEOUT_SECS",
+                    "timeout must be >= 1s; retaining configured value"
+                );
+            }
+        }
         retrieval.reranker_max_retries =
             env_parse("VERA_RERANK_MAX_RETRIES").unwrap_or(retrieval.reranker_max_retries);
         if let Some(value) = env_parse("VERA_RERANK_RATE_LIMIT_WAIT_SECS") {
@@ -202,7 +217,9 @@ mod tests {
                         "zero"
                             if matches!(
                                 key,
-                                "VERA_RERANK_RATE_LIMIT_WAIT_SECS" | "VERA_MAX_IN_FLIGHT_INPUTS"
+                                "VERA_RERANK_TIMEOUT_SECS"
+                                    | "VERA_RERANK_RATE_LIMIT_WAIT_SECS"
+                                    | "VERA_MAX_IN_FLIGHT_INPUTS"
                             ) =>
                         {
                             Some("0")
