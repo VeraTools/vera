@@ -99,7 +99,7 @@ pub enum IndexProgress {
 pub(crate) const INDEX_DIR_NAME: &str = ".vera";
 
 const INDEX_BUILD_SUFFIX: &str = "build";
-const INDEX_OLD_SUFFIX: &str = "old";
+pub(crate) const INDEX_OLD_SUFFIX: &str = "old";
 pub(crate) const INDEX_RESUME_SUFFIX: &str = "resume";
 const INDEX_LOCK_SUFFIX: &str = "lock";
 pub(crate) const INDEX_STAGING_SUFFIXES: [&str; 3] =
@@ -626,6 +626,7 @@ where
     let store_busy = stores
         .finish(provider.is_some(), file_hashes, config.indexing.clone())
         .await?;
+    cancellation.check()?;
 
     let publication_start = Instant::now();
     {
@@ -907,9 +908,7 @@ fn store_worker(
         let command_start = Instant::now();
         match command {
             StoreCommand::Window(job) => {
-                if cancellation.is_cancelled() {
-                    return Ok(busy);
-                }
+                cancellation.check()?;
                 let metadata_store =
                     open_staging_metadata(&mut metadata_store, build_dir, &embedding_identity)?;
                 if job.chunks.is_empty() {
@@ -994,6 +993,7 @@ fn store_worker(
                 file_hashes,
                 indexing_config,
             } => {
+                cancellation.check()?;
                 let metadata_store =
                     open_staging_metadata(&mut metadata_store, build_dir, &embedding_identity)?;
                 // A provider returning no vectors is not expected, but

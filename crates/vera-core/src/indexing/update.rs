@@ -33,8 +33,7 @@ use crate::storage::vector::VectorStore;
 use super::checkpoint::EmbeddingCheckpoint;
 pub use super::ingest::content_hash;
 use super::ingest::{
-    ParsedFileOutcome, PreparedFile, bounded_embedding_parallelism, embed_chunks_with_checkpoint,
-    parse_paths_parallel,
+    PreparedFile, bounded_embedding_parallelism, embed_chunks_with_checkpoint, parse_paths_parallel,
 };
 use super::pipeline;
 use super::pipeline::FileError;
@@ -568,30 +567,19 @@ where
                     &config,
                     &cancellation,
                 )?;
-                let mut prepared = Vec::with_capacity(outcomes.len());
-                let mut errors = Vec::new();
-                let mut unreadable = 0usize;
-                for (outcome, (_, is_modified)) in outcomes.into_iter().zip(files_to_index) {
-                    match outcome {
-                        ParsedFileOutcome::Parsed { file, parse_error } => {
-                            if let Some(err) = parse_error {
-                                errors.push(err);
-                            }
-                            prepared.push(UpdatePreparedFile {
-                                file: *file,
-                                modified: is_modified,
-                            });
-                        }
-                        ParsedFileOutcome::ReadError { file_path, error } => {
-                            warn!(
-                                file = %file_path,
-                                %error,
-                                "failed to read file for update; preserving indexed data"
-                            );
-                            unreadable += 1;
-                        }
-                    }
-                }
+                let (prepared, errors, unreadable) = super::ingest::collect_parsed_outcomes(
+                    outcomes
+                        .into_iter()
+                        .zip(files_to_index.into_iter().map(|(_, m)| m)),
+                    |file, meta| super::ingest::PreparedFileWithMeta { file, meta },
+                );
+                let prepared = prepared
+                    .into_iter()
+                    .map(|item| UpdatePreparedFile {
+                        file: item.file,
+                        modified: item.meta,
+                    })
+                    .collect();
                 Ok((prepared, errors, unreadable))
             })
             .await
@@ -635,7 +623,6 @@ where
         on_progress(UpdateProgress::EmbeddingDone { count: 0 });
     }
 
-    let did_embed = provider.is_some() && !all_chunks.is_empty();
     let mut embeddings = if let Some(provider) = provider.filter(|_| !all_chunks.is_empty()) {
         let (batch_size, max_concurrent_requests) = bounded_embedding_parallelism(config, "update");
         let progress_cb = |done: usize, total: usize| {
@@ -870,10 +857,7 @@ where
         .as_ref()
         .map_or(0, EmbeddingCheckpoint::reused_count);
     drop(checkpoint);
-    if files_deferred == 0
-        && did_embed
-        && provider.is_some_and(EmbeddingProvider::checkpoints_embeddings)
-    {
+    if files_deferred == 0 && provider.is_some_and(EmbeddingProvider::checkpoints_embeddings) {
         EmbeddingCheckpoint::remove(&canonical_idx_dir);
     }
     on_progress(UpdateProgress::StorageDone);

@@ -120,12 +120,18 @@ impl WorktreeSeed {
         let Some(worktree) = linked_worktree(cwd) else {
             return Ok(None);
         };
-        if !index_exists(&worktree.main) || index_exists(&worktree.root) {
+        let main_idx_dir = index_dir(&worktree.main);
+        let main_has_recoverable_old =
+            super::pipeline::sibling_index_dir(&main_idx_dir, super::pipeline::INDEX_OLD_SUFFIX)
+                .is_dir();
+        if (!index_exists(&worktree.main) && !main_has_recoverable_old)
+            || index_exists(&worktree.root)
+        {
             return Ok(None);
         }
         let failure_context = format!(
             "Could not seed this worktree from {}. Run `vera index .` from {} to create a usable worktree index",
-            index_dir(&worktree.main).display(),
+            main_idx_dir.display(),
             worktree.root.display()
         );
         Self::prepare_from(worktree).context(failure_context)
@@ -136,13 +142,13 @@ impl WorktreeSeed {
         let worktree_idx_dir = index_dir(&worktree.root);
         // Recover any interrupted prior publish (`.vera.old` -> `.vera`) before
         // deciding whether this worktree still needs seeding.
-        let _ = super::pipeline::recover_index_directories(&worktree_idx_dir);
+        super::pipeline::recover_index_directories(&worktree_idx_dir)?;
         if index_exists(&worktree.root) {
             return Ok(None);
         }
         let main_lock = IndexLock::acquire_blocking_for_repo(&worktree.main)?;
         let main_idx_dir = index_dir(&worktree.main);
-        let _ = super::pipeline::recover_index_directories(&main_idx_dir);
+        super::pipeline::recover_index_directories(&main_idx_dir)?;
         if !index_exists(&worktree.main) {
             return Ok(None);
         }

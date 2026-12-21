@@ -1049,7 +1049,7 @@ mod tests {
                 let err_msg = format!("{err:#}");
                 assert!(
                     err_msg.contains("tantivy")
-                        || err_msg.contains("BM25")
+                        || err_msg.contains("no BM25 index found")
                         || err_msg.contains("Failed to initialize local embedding provider")
                         || err_msg.contains("No such file")
                         || err_msg.contains("not found"),
@@ -1059,8 +1059,11 @@ mod tests {
             }
         }
 
-        // Create an empty BM25 index so step 2 tests metadata-dimension inference cleanly.
+        // Create empty BM25 and 123-dim vector stores so step 2 genuinely exercises
+        // opening the vector store with the metadata-inferred dimension (123).
         let _bm25 = crate::storage::bm25::Bm25Index::open(&index_dir.join("bm25")).unwrap();
+        let _vec =
+            crate::storage::vector::VectorStore::open(&index_dir.join("vectors.db"), 123).unwrap();
 
         // 2. Test metadata-dimension inference path (API provider returns None for expected_dim)
         // The dummy provider credentials are already set by the guard above.

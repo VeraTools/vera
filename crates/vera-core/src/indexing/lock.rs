@@ -164,6 +164,7 @@ impl IndexLock {
         loop {
             cancellation.check()?;
             if let Some(guard) = Self::try_acquire(lock_path)? {
+                cancellation.check()?;
                 return Ok(guard);
             }
             std::thread::sleep(Duration::from_millis(25));

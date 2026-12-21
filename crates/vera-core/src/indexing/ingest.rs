@@ -49,6 +49,44 @@ pub(crate) enum ParsedFileOutcome {
     },
 }
 
+/// Fold parsed file outcomes into `(prepared, parse_errors, unreadable_count)`,
+/// preserving input order and logging any read failures.
+pub(crate) fn collect_parsed_outcomes<T, F>(
+    outcomes: impl IntoIterator<Item = (ParsedFileOutcome, T)>,
+    mut map_prepared: F,
+) -> (Vec<PreparedFileWithMeta<T>>, Vec<FileError>, usize)
+where
+    F: FnMut(PreparedFile, T) -> PreparedFileWithMeta<T>,
+{
+    let mut prepared = Vec::new();
+    let mut errors = Vec::new();
+    let mut unreadable = 0usize;
+    for (outcome, meta) in outcomes {
+        match outcome {
+            ParsedFileOutcome::Parsed { file, parse_error } => {
+                if let Some(err) = parse_error {
+                    errors.push(err);
+                }
+                prepared.push(map_prepared(*file, meta));
+            }
+            ParsedFileOutcome::ReadError { file_path, error } => {
+                warn!(
+                    file = %file_path,
+                    %error,
+                    "failed to read file for update; preserving indexed data"
+                );
+                unreadable += 1;
+            }
+        }
+    }
+    (prepared, errors, unreadable)
+}
+
+pub(crate) struct PreparedFileWithMeta<T> {
+    pub file: PreparedFile,
+    pub meta: T,
+}
+
 /// Compute a SHA-256 content hash for a file's contents.
 pub fn content_hash(content: &str) -> String {
     let mut hasher = Sha256::new();

@@ -407,7 +407,11 @@ fn relative_error_prefix(path: Option<&Path>, root: &Path) -> String {
         return String::new();
     };
     let rel = path.strip_prefix(root).unwrap_or(path);
-    let text = rel.to_string_lossy().replace('\\', "/");
+    let raw = rel.to_string_lossy();
+    #[cfg(windows)]
+    let text = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let text = raw;
     text.trim_matches('/').to_string()
 }
 
@@ -522,6 +526,8 @@ where
             DiscoveryOutcome::Large(path, size) => large_skipped_paths.push((path, size)),
             DiscoveryOutcome::Error(rel_path) => {
                 error_skipped += 1;
+                #[cfg(windows)]
+                let rel_path = rel_path.replace('\\', "/");
                 error_prefixes.push(rel_path);
             }
             DiscoveryOutcome::Skipped => {}
