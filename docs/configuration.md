@@ -44,11 +44,11 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | Name | Default | What it does |
 |---|---|---|
 | `VERA_BACKEND` | saved backend, then API | Selects `potion-code-cpu`, `blink-code-cpu`, `api`, or `onnx-jina-<provider>`; explicit CLI backend flags take precedence. |
-| `VERA_LOCAL` | unset | Legacy `1` or `true` selects ONNX CPU when no explicit or saved backend applies. |
+| `VERA_LOCAL` | unset | Legacy `1` or `true` selects ONNX CPU when neither an explicit CLI flag nor `VERA_BACKEND` is set (takes precedence over a saved backend in `config.json`). |
 | `VERA_HOME` | platform default | Overrides Vera's data directory. |
 | `EMBEDDING_MODEL_ID` | unset (required for API) | Selects the embedding model. |
 | `EMBEDDING_MODEL_BASE_URL` | unset (required for API) | Sets the embedding API base URL. |
-| `EMBEDDING_MODEL_API_KEY` | unset (required for API) | Credentials for the embedding API. |
+| `EMBEDDING_MODEL_API_KEY` | unset (required for API) | Credentials for the embedding API. Saved keys are bound to their endpoint origin and are not reused when `EMBEDDING_MODEL_BASE_URL` targets a different origin. |
 | `EMBEDDING_QUERY_PREFIX` | unset | Prefixes embedding queries. |
 | `EMBEDDING_DOCUMENT_PREFIX` | unset | Prefixes embedded documents. |
 | `VERA_EMBEDDING_QUERY_PREFIX` | unset | Vera-specific query-prefix override. |
@@ -56,7 +56,7 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | `VERA_EMBEDDING_MODEL_ALIASES` | unset | Defines semicolon-separated, comma-separated embedding alias groups. |
 | `RERANKER_MODEL_ID` | unset | Selects the reranker model. |
 | `RERANKER_MODEL_BASE_URL` | unset | Sets the reranker API base URL. |
-| `RERANKER_MODEL_API_KEY` | unset | Credentials for the reranker API. |
+| `RERANKER_MODEL_API_KEY` | unset | Credentials for the reranker API. Saved keys are bound to their endpoint origin and are not reused when `RERANKER_MODEL_BASE_URL` targets a different origin. |
 | `VERA_COMPLETION_MODEL_ID` | unset | Selects the completion model used by completion features. |
 | `VERA_COMPLETION_BASE_URL` | unset | Sets the completion API base URL. |
 | `VERA_COMPLETION_API_KEY` | `none` | Credentials for the completion API. |

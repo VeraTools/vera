@@ -113,9 +113,22 @@ pub fn is_local_mode() -> bool {
 }
 
 fn backend_from_env() -> Option<InferenceBackend> {
-    std::env::var("VERA_BACKEND")
-        .ok()
-        .and_then(|value| InferenceBackend::from_str(&value).ok())
+    let raw = std::env::var("VERA_BACKEND").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match InferenceBackend::from_str(trimmed) {
+        Ok(backend) => Some(backend),
+        Err(error) => {
+            tracing::warn!(
+                value = %trimmed,
+                error = %error,
+                "invalid VERA_BACKEND environment variable; ignoring"
+            );
+            None
+        }
+    }
 }
 
 impl VeraConfig {
@@ -195,6 +208,15 @@ impl VeraConfig {
 
 /// Resolve the effective inference backend from a CLI flag or environment.
 pub fn resolve_backend(backend: Option<InferenceBackend>) -> InferenceBackend {
+    resolve_backend_with_saved(backend, None)
+}
+
+/// Resolve the effective inference backend with precedence:
+/// CLI flag > `VERA_BACKEND` > `VERA_LOCAL=1` > `saved_backend` > `Api`.
+pub fn resolve_backend_with_saved(
+    backend: Option<InferenceBackend>,
+    saved_backend: Option<InferenceBackend>,
+) -> InferenceBackend {
     if let Some(b) = backend {
         return b;
     }
@@ -205,7 +227,7 @@ pub fn resolve_backend(backend: Option<InferenceBackend>) -> InferenceBackend {
     if is_local_mode() {
         return InferenceBackend::OnnxJina(OnnxExecutionProvider::Cpu);
     }
-    InferenceBackend::Api
+    saved_backend.unwrap_or(InferenceBackend::Api)
 }
 
 #[cfg(test)]

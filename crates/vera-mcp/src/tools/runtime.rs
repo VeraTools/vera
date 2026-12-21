@@ -69,8 +69,8 @@ pub(super) fn seed_worktree_index(
     else {
         return Ok(None);
     };
-    let backend = vera_core::config::resolve_backend(None);
-    let mut config = crate::saved_config::load_saved_runtime_config();
+    let backend = vera_core::config::store::resolve_runtime_backend(None);
+    let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
     config.adjust_for_backend(backend);
     let seeded = search_runtime()?
         .block_on(seed.update_configured(&config, backend))
@@ -89,8 +89,8 @@ fn create_runtime_and_provider() -> Result<
     ),
     ToolCallResult,
 > {
-    let backend = vera_core::config::resolve_backend(None);
-    let mut config = crate::saved_config::load_saved_runtime_config();
+    let backend = vera_core::config::store::resolve_runtime_backend(None);
+    let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
     config.adjust_for_backend(backend);
 
     let rt = tokio::runtime::Runtime::new()

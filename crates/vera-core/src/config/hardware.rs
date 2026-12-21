@@ -1,5 +1,7 @@
 //! Platform memory detection and stable host/device fingerprints.
 
+use std::sync::OnceLock;
+
 use super::OnnxExecutionProvider;
 
 /// GPU information collected from a single detection pass.
@@ -12,24 +14,63 @@ pub struct GpuInfo {
 }
 
 /// Detect GPU information (VRAM and device fingerprint) for the given
-/// execution provider. Runs the vendor CLI tool once and extracts both
-/// pieces of data, avoiding duplicate subprocess calls.
+/// execution provider. Cached once per execution provider for the lifetime of
+/// the process so repeated `adjust_for_backend` calls neither re-spawn vendor
+/// CLIs nor destabilize auto-computed `gpu_mem_limit_mb` cache keys.
 pub fn detect_gpu_info(ep: OnnxExecutionProvider) -> GpuInfo {
     match ep {
-        OnnxExecutionProvider::Cuda => detect_nvidia_gpu_info(),
-        OnnxExecutionProvider::Rocm => detect_rocm_gpu_info(),
-        OnnxExecutionProvider::CoreMl => detect_apple_silicon_mem_info(),
-        _ => GpuInfo {
-            vram_free_mb: None,
-            fingerprint: host_fingerprint(ep),
-        },
+        OnnxExecutionProvider::Cuda => {
+            static CACHE: OnceLock<GpuInfo> = OnceLock::new();
+            CACHE.get_or_init(detect_nvidia_gpu_info).clone()
+        }
+        OnnxExecutionProvider::Rocm => {
+            static CACHE: OnceLock<GpuInfo> = OnceLock::new();
+            CACHE.get_or_init(detect_rocm_gpu_info).clone()
+        }
+        OnnxExecutionProvider::CoreMl => {
+            static CACHE: OnceLock<GpuInfo> = OnceLock::new();
+            CACHE.get_or_init(detect_apple_silicon_mem_info).clone()
+        }
+        OnnxExecutionProvider::Cpu => {
+            static CACHE: OnceLock<GpuInfo> = OnceLock::new();
+            CACHE
+                .get_or_init(|| GpuInfo {
+                    vram_free_mb: None,
+                    fingerprint: host_fingerprint(ep),
+                })
+                .clone()
+        }
+        OnnxExecutionProvider::DirectMl => {
+            static CACHE: OnceLock<GpuInfo> = OnceLock::new();
+            CACHE
+                .get_or_init(|| GpuInfo {
+                    vram_free_mb: None,
+                    fingerprint: host_fingerprint(ep),
+                })
+                .clone()
+        }
+        OnnxExecutionProvider::OpenVino => {
+            static CACHE: OnceLock<GpuInfo> = OnceLock::new();
+            CACHE
+                .get_or_init(|| GpuInfo {
+                    vram_free_mb: None,
+                    fingerprint: host_fingerprint(ep),
+                })
+                .clone()
+        }
     }
 }
 
 /// Apple Silicon uses unified memory: the GPU shares system RAM. Report half
 /// of total RAM (via `sysctl hw.memsize`) as the available pool so batch
-/// auto-scaling works; returns None for VRAM off-macOS or on parse failure.
+/// auto-scaling works; returns None for VRAM on Intel Macs, off-macOS, or on parse failure.
 fn detect_apple_silicon_mem_info() -> GpuInfo {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return GpuInfo {
+            vram_free_mb: None,
+            fingerprint: host_fingerprint(OnnxExecutionProvider::CoreMl),
+        };
+    }
     let output = std::process::Command::new("sysctl")
         .args(["-n", "hw.memsize"])
         .output()
@@ -43,9 +84,6 @@ fn detect_apple_silicon_mem_info() -> GpuInfo {
                 .ok()
         })
         .map(|bytes| bytes / (1024 * 1024));
-    // Half of system RAM is a conservative proxy for what the GPU can use
-    // while macOS and other apps stay responsive.
-    let vram_free_mb = total_mb.map(|mb| mb / 2);
     let brand = std::process::Command::new("sysctl")
         .args(["-n", "machdep.cpu.brand_string"])
         .output()
@@ -53,6 +91,19 @@ fn detect_apple_silicon_mem_info() -> GpuInfo {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
+    // Double-check against Intel branding (e.g., Rosetta/cross-emulation edge cases).
+    if brand
+        .as_deref()
+        .is_some_and(|b| b.to_ascii_lowercase().contains("intel"))
+    {
+        return GpuInfo {
+            vram_free_mb: None,
+            fingerprint: host_fingerprint(OnnxExecutionProvider::CoreMl),
+        };
+    }
+    // Half of system RAM is a conservative proxy for what the GPU can use
+    // while macOS and other apps stay responsive.
+    let vram_free_mb = total_mb.map(|mb| mb / 2);
     let fingerprint = match (brand, total_mb) {
         (Some(brand), Some(mb)) => format!("{brand}|{mb}MB-unified"),
         _ => host_fingerprint(OnnxExecutionProvider::CoreMl),
@@ -63,9 +114,49 @@ fn detect_apple_silicon_mem_info() -> GpuInfo {
     }
 }
 
+/// Resolve the first visible device selector from `CUDA_VISIBLE_DEVICES` or
+/// `ROCR_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES`.
+/// Returns `Some(None)` when the env var explicitly masks all GPUs (empty, `-1`, `NoDevFiles`),
+/// `Some(Some(dev))` when a specific device is selected, or `None` when unset.
+fn parse_visible_device_selector(raw: Option<&str>) -> Option<Option<String>> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "-1"
+        || trimmed.eq_ignore_ascii_case("nodevfiles")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Some(None);
+    }
+    let first = trimmed
+        .split(',')
+        .map(str::trim)
+        .find(|part| !part.is_empty())?;
+    if first == "-1" || first.eq_ignore_ascii_case("nodevfiles") {
+        return Some(None);
+    }
+    Some(Some(first.to_string()))
+}
+
 fn detect_nvidia_gpu_info() -> GpuInfo {
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let selector = match parse_visible_device_selector(visible.as_deref()) {
+        Some(None) => {
+            return GpuInfo {
+                vram_free_mb: None,
+                fingerprint: host_fingerprint(OnnxExecutionProvider::Cuda),
+            };
+        }
+        Some(Some(dev)) => Some(dev),
+        None => None,
+    };
+
     // Single nvidia-smi call that returns free VRAM, device name, total VRAM, and driver.
-    let output = std::process::Command::new("nvidia-smi")
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    if let Some(ref dev) = selector {
+        cmd.args(["-i", dev]);
+    }
+    let output = cmd
         .args([
             "--query-gpu=memory.free,name,memory.total,driver_version",
             "--format=csv,noheader,nounits",
@@ -105,6 +196,20 @@ fn detect_nvidia_gpu_info() -> GpuInfo {
 }
 
 fn detect_rocm_gpu_info() -> GpuInfo {
+    let visible = std::env::var("ROCR_VISIBLE_DEVICES")
+        .ok()
+        .or_else(|| std::env::var("HIP_VISIBLE_DEVICES").ok());
+    let target_index: Option<usize> = match parse_visible_device_selector(visible.as_deref()) {
+        Some(None) => {
+            return GpuInfo {
+                vram_free_mb: None,
+                fingerprint: host_fingerprint(OnnxExecutionProvider::Rocm),
+            };
+        }
+        Some(Some(dev)) => dev.parse::<usize>().ok(),
+        None => None,
+    };
+
     // rocm-smi: get VRAM info and product name in one call.
     let output = std::process::Command::new("rocm-smi")
         .args(["--showproductname", "--showmeminfo", "vram", "--csv"])
@@ -117,15 +222,21 @@ fn detect_rocm_gpu_info() -> GpuInfo {
         };
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_rocm_gpu_csv(&stdout)
+    parse_rocm_gpu_csv_for_device(&stdout, target_index)
 }
 
+#[cfg(test)]
 fn parse_rocm_gpu_csv(stdout: &str) -> GpuInfo {
+    parse_rocm_gpu_csv_for_device(stdout, None)
+}
+
+fn parse_rocm_gpu_csv_for_device(stdout: &str, target_index: Option<usize>) -> GpuInfo {
     let mut vram_free_mb = None;
     let mut fingerprint_fields: Vec<&str> = Vec::new();
     let mut free_column = None;
     let mut total_column = None;
     let mut used_column = None;
+    let mut seen_data_row: usize = 0;
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -149,6 +260,19 @@ fn parse_rocm_gpu_csv(stdout: &str) -> GpuInfo {
                 }
             }
             continue;
+        }
+        let row_idx = seen_data_row;
+        seen_data_row += 1;
+        if let Some(wanted) = target_index {
+            let first_lower = parts
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let matches_label =
+                first_lower == format!("gpu[{wanted}]") || first_lower == format!("card{wanted}");
+            if !matches_label && row_idx != wanted {
+                continue;
+            }
         }
         if vram_free_mb.is_none() {
             vram_free_mb = rocm_free_memory_mb(&parts, free_column, total_column, used_column);

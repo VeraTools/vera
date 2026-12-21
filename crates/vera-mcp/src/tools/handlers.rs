@@ -475,8 +475,8 @@ fn handle_search_code(args: &Value) -> ToolCallResult {
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
 
-    let backend = vera_core::config::resolve_backend(None);
-    let mut config = crate::saved_config::load_saved_runtime_config();
+    let backend = vera_core::config::store::resolve_runtime_backend(None);
+    let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
     config.adjust_for_backend(backend);
     let result_limit = limit.unwrap_or(config.retrieval.default_limit);
 
@@ -856,7 +856,7 @@ fn handle_explain_path(args: &Value) -> ToolCallResult {
         Err(err) => return err,
     };
 
-    let mut config = crate::saved_config::load_saved_runtime_config();
+    let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
     config.indexing.no_ignore = args
         .get("no_ignore")
         .and_then(|v| v.as_bool())

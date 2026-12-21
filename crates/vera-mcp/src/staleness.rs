@@ -83,7 +83,7 @@ pub fn notice_for_repo(repo: &Path) -> Option<String> {
     // Scanned without the lock: it re-hashes every tracked file, and holding
     // the lock across that would serialize unrelated repositories. A duplicate
     // concurrent scan of the same repository is wasteful, never wrong.
-    let config = crate::saved_config::load_saved_runtime_config();
+    let config = vera_core::config::store::load_saved_runtime_config_or_default();
     let notice = match vera_core::indexing::detect_staleness(repo, &config.indexing) {
         Ok(freshness) => freshness.stale_warning(&vera_command(&key)),
         Err(err) => {

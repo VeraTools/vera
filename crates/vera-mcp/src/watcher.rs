@@ -356,8 +356,8 @@ fn start_watching_with_runtime(
 }
 
 fn resolve_watch_runtime() -> Result<WatchRuntime, anyhow::Error> {
-    let backend = vera_core::config::resolve_backend(None);
-    let mut config = crate::saved_config::load_saved_runtime_config();
+    let backend = vera_core::config::store::resolve_runtime_backend(None);
+    let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
     config.adjust_for_backend(backend);
     let model_name = match backend {
         InferenceBackend::Api => std::env::var("EMBEDDING_MODEL_ID").unwrap_or_default(),
