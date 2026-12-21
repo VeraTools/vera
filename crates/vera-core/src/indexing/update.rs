@@ -806,7 +806,7 @@ where
                 drop(prepared_files);
                 if !remaining_dirty.is_empty() {
                     bail!(
-                        "index repair could not complete because {} dirty files remain unreadable ({}); fix readability and rerun `vera update` or `vera index --replace`",
+                        "index repair could not complete because {} dirty files remain unreadable ({}); fix readability and rerun `vera update` or `vera index . --replace`",
                         remaining_dirty.len(),
                         remaining_dirty
                             .iter()
@@ -833,7 +833,7 @@ where
                 })?;
                 if !remaining_dirty.is_empty() {
                     bail!(
-                        "index repair could not complete because {} dirty files remain unreadable ({}); fix readability and rerun `vera update` or `vera index --replace`",
+                        "index repair could not complete because {} dirty files remain unreadable ({}); fix readability and rerun `vera update` or `vera index . --replace`",
                         remaining_dirty.len(),
                         remaining_dirty
                             .iter()
@@ -853,11 +853,16 @@ where
         .map_err(|error| anyhow::anyhow!("update storage task panicked: {error}"))??
     };
 
+    let did_embed = provider.is_some() && !all_chunks.is_empty();
     let embeddings_reused = checkpoint
         .as_ref()
         .map_or(0, EmbeddingCheckpoint::reused_count);
     drop(checkpoint);
-    if files_deferred == 0 && provider.is_some_and(EmbeddingProvider::checkpoints_embeddings) {
+    if did_embed
+        && files_deferred == 0
+        && files_unreadable == 0
+        && provider.is_some_and(EmbeddingProvider::checkpoints_embeddings)
+    {
         EmbeddingCheckpoint::remove(&canonical_idx_dir);
     }
     on_progress(UpdateProgress::StorageDone);

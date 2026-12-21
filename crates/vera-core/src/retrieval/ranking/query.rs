@@ -91,37 +91,34 @@ impl QueryFeatures {
         let allow_exact_identifier_in_query =
             query_type == QueryType::Identifier || raw_tokens.len() <= 3 || has_symbol_lookup_cue;
 
-        let exact_identifier_raw: Option<String> = if allow_exact_identifier_in_query {
-            raw_tokens
-                .iter()
-                .map(|token| trim_query_token(token))
-                .find(|token| {
-                    !token.is_empty()
-                        && (looks_like_qualified_identifier(token)
-                            || (!looks_like_filename(token)
-                                && (looks_like_compound_identifier(token)
-                                    || (is_capitalized_type_candidate(token)
-                                        && (has_symbol_lookup_cue || raw_tokens.len() <= 2)))))
-                })
-                .map(ToString::to_string)
-                .or_else(|| {
-                    if query_type == QueryType::Identifier && raw_tokens.len() == 1 {
-                        raw_tokens
-                            .first()
-                            .map(|token| trim_query_token(token))
-                            .filter(|token| {
-                                !token.is_empty()
-                                    && (!looks_like_filename(token)
-                                        || looks_like_qualified_identifier(token))
-                            })
-                            .map(ToString::to_string)
-                    } else {
-                        None
-                    }
-                })
-        } else {
-            None
-        };
+        let exact_identifier_raw: Option<String> = raw_tokens
+            .iter()
+            .map(|token| trim_query_token(token))
+            .find(|token| {
+                !token.is_empty()
+                    && (looks_like_qualified_identifier(token)
+                        || (!looks_like_filename(token)
+                            && (looks_like_compound_identifier(token)
+                                || (allow_exact_identifier_in_query
+                                    && is_capitalized_type_candidate(token)
+                                    && (has_symbol_lookup_cue || raw_tokens.len() <= 2)))))
+            })
+            .map(ToString::to_string)
+            .or_else(|| {
+                if query_type == QueryType::Identifier && raw_tokens.len() == 1 {
+                    raw_tokens
+                        .first()
+                        .map(|token| trim_query_token(token))
+                        .filter(|token| {
+                            !token.is_empty()
+                                && (!looks_like_filename(token)
+                                    || looks_like_qualified_identifier(token))
+                        })
+                        .map(ToString::to_string)
+                } else {
+                    None
+                }
+            });
         let exact_identifier = exact_identifier_raw.as_deref().map(str::to_ascii_lowercase);
         let exact_identifier_case = exact_identifier_raw;
         let keywords = cleaned_tokens

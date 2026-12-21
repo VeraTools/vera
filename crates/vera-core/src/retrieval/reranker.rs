@@ -644,7 +644,7 @@ pub async fn rerank_results_cancellable(
     top_n: usize,
     cancel: &CancellationToken,
 ) -> Result<Vec<SearchResult>, RerankerError> {
-    if results.is_empty() {
+    if results.is_empty() || top_n == 0 {
         return Ok(Vec::new());
     }
 

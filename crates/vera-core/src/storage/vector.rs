@@ -302,6 +302,9 @@ impl FlatStorage {
         match self {
             Self::Memory(storage) => storage.apply_update(inserts, tombstone_rowids, generation),
             Self::Disk(storage) => {
+                // Release our own mmap before unlinking superseded generation files
+                // so Windows does not fail cleanup with ERROR_ACCESS_DENIED.
+                storage.snapshot = FlatSnapshot::empty(storage.dim, generation);
                 if let Some(staged) = staged {
                     publish_manifest(
                         &storage.sidecar_dir,
@@ -334,6 +337,7 @@ impl FlatStorage {
                 storage.apply_compacted(live_old_rowids, overrides, generation)
             }
             Self::Disk(storage) => {
+                storage.snapshot = FlatSnapshot::empty(storage.dim, generation);
                 if let Some(staged) = staged {
                     publish_manifest(
                         &storage.sidecar_dir,
@@ -365,6 +369,7 @@ impl FlatStorage {
                 Ok(())
             }
             Self::Disk(storage) => {
+                storage.snapshot = FlatSnapshot::empty(storage.dim, generation);
                 if let Some(staged) = staged {
                     publish_manifest(
                         &storage.sidecar_dir,
@@ -1186,10 +1191,18 @@ fn load_or_adopt_disk_snapshot(
     read_only: bool,
 ) -> Result<FlatSnapshot> {
     if conn.is_autocommit() {
-        let tx = conn
-            .unchecked_transaction()
-            .context("failed to begin flat vector snapshot read")?;
-        load_or_adopt_disk_snapshot_inner(&tx, dim, sidecar_dir, manifest_path, read_only)
+        let mut last_err = None;
+        for _ in 0..3 {
+            let tx = conn
+                .unchecked_transaction()
+                .context("failed to begin flat vector snapshot read")?;
+            match load_or_adopt_disk_snapshot_inner(&tx, dim, sidecar_dir, manifest_path, read_only)
+            {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.expect("retry loop always runs at least once"))
     } else {
         load_or_adopt_disk_snapshot_inner(conn, dim, sidecar_dir, manifest_path, read_only)
     }
@@ -1252,7 +1265,7 @@ fn load_or_adopt_disk_snapshot_inner(
     }
 
     anyhow::bail!(
-        "flat vector sidecar is missing or out of sync for generation {generation} in {}; run `vera index --force` to rebuild",
+        "flat vector sidecar is missing or out of sync for generation {generation} in {}; run `vera index . --replace` to rebuild",
         sidecar_dir.display()
     )
 }
@@ -1405,13 +1418,10 @@ fn try_adopt_generation_files(
     let manifest_path = sidecar_dir.join(MANIFEST_FILE_NAME);
     let expected_bytes = expected_flat_bytes(dim, max_rowid)?;
     let expected_tombstones = bitmap_len(max_rowid);
-    let candidates = [
-        (
-            generation_flat_file_name(generation),
-            generation_tombstone_file_name(generation),
-        ),
-        (FLAT_FILE_NAME.to_string(), TOMBSTONE_FILE_NAME.to_string()),
-    ];
+    let candidates = [(
+        generation_flat_file_name(generation),
+        generation_tombstone_file_name(generation),
+    )];
     for (flat_name, tombstone_name) in candidates {
         let flat_path = sidecar_dir.join(&flat_name);
         let tombstone_path = sidecar_dir.join(&tombstone_name);
@@ -1494,7 +1504,7 @@ fn stage_disk_data_files(
         let _ = fs::remove_file(&tombstone_tmp);
         return Err(error).context("failed to stage vector tombstones");
     }
-    sync_dir(sidecar_dir);
+    sync_dir(sidecar_dir)?;
     Ok(StagedDiskGeneration {
         flat_dest,
         tombstone_dest,
@@ -1518,7 +1528,7 @@ fn publish_manifest(
             )
         });
     }
-    sync_dir(sidecar_dir);
+    sync_dir(sidecar_dir)?;
     cleanup_superseded_sidecars(sidecar_dir, &manifest.flat_file, &manifest.tombstone_file);
     Ok(())
 }
@@ -1773,13 +1783,38 @@ fn little_endian_bytes(values: &[f32]) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
-fn sync_dir(dir: &Path) {
+fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    if let Ok(handle) = File::open(dir) {
-        let _ = handle.sync_all();
+    {
+        match File::open(dir).and_then(|handle| handle.sync_all()) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err)
+                .with_context(|| format!("failed to sync vector directory {}", dir.display())),
+        }
     }
     #[cfg(not(unix))]
-    let _ = dir;
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+fn is_generated_sidecar_name(name: &str, ext: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("vectors.")
+        .and_then(|s| s.strip_suffix(ext))
+    else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn cleanup_superseded_sidecars(sidecar_dir: &Path, active_flat: &str, active_tombstone: &str) {
@@ -1793,10 +1828,9 @@ fn cleanup_superseded_sidecars(sidecar_dir: &Path, active_flat: &str, active_tom
         if name == active_flat || name == active_tombstone {
             continue;
         }
-        let is_old_flat =
-            name == FLAT_FILE_NAME || (name.starts_with("vectors.") && name.ends_with(".f32"));
-        let is_old_tomb = name == TOMBSTONE_FILE_NAME
-            || (name.starts_with("vectors.") && name.ends_with(".tombs"));
+        let is_old_flat = name == FLAT_FILE_NAME || is_generated_sidecar_name(&name, ".f32");
+        let is_old_tomb =
+            name == TOMBSTONE_FILE_NAME || is_generated_sidecar_name(&name, ".tombs");
         if is_old_flat || is_old_tomb {
             let _ = fs::remove_file(entry.path());
         }
@@ -2131,7 +2165,7 @@ impl VectorStore {
         self.conn
             .execute_batch(
                 "PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=NORMAL;
+                 PRAGMA synchronous=FULL;
                  PRAGMA busy_timeout=5000;",
             )
             .context("failed to set vector db pragmas")?;
@@ -3817,6 +3851,7 @@ mod tests {
             "manifest must not be published until finish()"
         );
         bulk.finish().unwrap();
+        assert!(dir.path().join(MANIFEST_FILE_NAME).exists());
         let reader = VectorStore::open_existing_readonly(&path, 4).unwrap();
         assert_eq!(reader.count().unwrap(), 5);
         let hits = reader.search(&[0.9, 0.2, 0.1, 0.0], 5).unwrap();

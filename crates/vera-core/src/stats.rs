@@ -492,10 +492,20 @@ fn compute_dir_size(dir: &Path) -> Result<u64> {
 
 fn compute_dir_size_entries(dir: &Path) -> Result<u64> {
     let mut total = 0u64;
-    let entries = std::fs::read_dir(dir)
-        .with_context(|| format!("failed to read directory: {}", dir.display()))?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read directory: {}", dir.display()));
+        }
+    };
     for entry in entries {
-        let entry = entry.context("failed to read directory entry")?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err).context("failed to read directory entry"),
+        };
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
             Err(_) => continue,

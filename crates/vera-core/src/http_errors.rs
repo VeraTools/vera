@@ -29,6 +29,7 @@ pub(crate) fn describe_transport_error(error: reqwest::Error) -> String {
 
 /// Bound an error response body to printable ASCII, cut at 500 characters,
 /// with URLs and bearer tokens removed.
+#[cfg(test)]
 pub(crate) fn sanitize_error_body(body: &str) -> String {
     sanitize_error_body_with_secrets(body, &[])
 }

@@ -135,11 +135,12 @@ pub(crate) fn ensure_not_vera_home(idx_dir: &std::path::Path) -> anyhow::Result<
         && repo_root.is_dir()
         && !repo_root.join("metadata.db").is_file()
     {
-        let has_vera_home_markers = repo_root.join("credentials.json").is_file()
-            || (repo_root.join("config.json").is_file()
-                && (repo_root.join("models").is_dir()
-                    || repo_root.join("install.json").is_file()
-                    || repo_root.join("update-check.json").is_file()));
+        let has_vera_home_markers = (repo_root.join("config.json").is_file()
+            && (repo_root.join("install.json").is_file()
+                || repo_root.join("update-check.json").is_file()))
+            || (repo_root.join("credentials.json").is_file()
+                && repo_root.join("config.json").is_file()
+                && repo_root.join("models").is_dir());
         if has_vera_home_markers {
             anyhow::bail!(
                 "refusing to index {} because it appears to be a Vera home directory rather than a repository",

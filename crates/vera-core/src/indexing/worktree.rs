@@ -253,6 +253,7 @@ impl WorktreeSeed {
                 );
             }
             let dest = index_dir(&self.worktree.root);
+            super::ensure_not_vera_home(&dest)?;
             let old_dir = super::pipeline::sibling_index_dir(&dest, "old");
             // Replace any stray unusable `.vera/` directory cleanly rather than
             // failing post-embedding on ENOTEMPTY / ERROR_ALREADY_EXISTS.

@@ -810,17 +810,22 @@ impl MetadataStore {
         // `block` is the fallback for unknown persisted symbol kinds in `parse_symbol_type`,
         // so skip the raw SQL shortcut when `block` is requested or when a mixed-language
         // file needs `parse_language` checking alongside `symbol_type`.
-        let symbol_types: Option<Vec<String>> =
-            filters.symbol_type.as_deref().and_then(|requested| {
+        let symbol_types: Option<Vec<String>> = match filters.symbol_type.as_deref() {
+            None => None,
+            Some(requested) => {
                 let lower = requested.to_ascii_lowercase();
-                if lower == "block" {
-                    None
-                } else if lower == "function" || lower == "method" {
-                    Some(vec!["function".to_string(), "method".to_string()])
-                } else {
-                    Some(vec![lower])
+                match lower.as_str() {
+                    "block" => None,
+                    "function" | "method" => Some(vec!["function".to_string(), "method".to_string()]),
+                    "class" | "struct" | "enum" | "trait" | "interface" | "module" | "impl"
+                    | "type_alias" | "typealias" | "constant" | "const" | "static"
+                    | "variable" | "field" | "property" | "namespace" | "record" => {
+                        Some(vec![lower])
+                    }
+                    _ => return Ok(false),
                 }
-            });
+            }
+        };
 
         // Fast path when neither scope nor include_generated is active and all
         // active predicates can be evaluated accurately in SQL.

@@ -144,6 +144,12 @@ pub fn search_regex(
             if results.len() >= limit || total_snippet_bytes >= MAX_TOTAL_SNIPPET_BYTES {
                 break;
             }
+            // With multi_line + crlf enabled, `^$` matches the zero-width EOF
+            // position after a trailing `\n`; skip it so it does not clamp onto
+            // the last non-empty line.
+            if found.start() == content.len() && content.ends_with('\n') {
+                continue;
+            }
 
             let start_line_idx = byte_offset_to_line_idx(&line_starts, found.start())
                 .min(lines.len().saturating_sub(1));
@@ -160,11 +166,24 @@ pub fn search_regex(
                 continue;
             }
 
-            let ctx_start = start_line_idx.saturating_sub(context_lines);
-            let ctx_end = end_line_idx
+            let mut ctx_start = start_line_idx.saturating_sub(context_lines);
+            let mut ctx_end = end_line_idx
                 .saturating_add(context_lines)
                 .saturating_add(1)
                 .min(lines.len());
+            // Trim outer context lines first so long leading context never drops
+            // the actual match lines when capping at MAX_SNIPPET_BYTES.
+            while ctx_start < start_line_idx || ctx_end > end_line_idx + 1 {
+                let len = lines[ctx_start..ctx_end].join("\n").len();
+                if len <= MAX_SNIPPET_BYTES {
+                    break;
+                }
+                if ctx_end > end_line_idx + 1 {
+                    ctx_end -= 1;
+                } else {
+                    ctx_start += 1;
+                }
+            }
             let mut snippet = lines[ctx_start..ctx_end].join("\n");
             if snippet.len() > MAX_SNIPPET_BYTES {
                 let boundary = snippet.floor_char_boundary(MAX_SNIPPET_BYTES);

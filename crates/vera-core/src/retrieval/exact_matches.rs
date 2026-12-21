@@ -605,6 +605,8 @@ pub(crate) fn extract_exact_identifier_case(query: &str) -> Option<String> {
         "method",
         "definition",
         "impl",
+        "implementation",
+        "implementations",
     ];
     let is_symbol_cue = |token: &str| {
         SYMBOL_CUES
@@ -619,8 +621,7 @@ pub(crate) fn extract_exact_identifier_case(query: &str) -> Option<String> {
         .map(trim_query_token)
         .filter(|token| !token.is_empty())
         .collect();
-    let has_symbol_cue =
-        trimmed_tokens.len() <= 3 && trimmed_tokens.iter().any(|token| is_symbol_cue(token));
+    let has_symbol_cue = trimmed_tokens.iter().any(|token| is_symbol_cue(token));
 
     trimmed_tokens
         .into_iter()

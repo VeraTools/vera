@@ -247,7 +247,7 @@ impl EligibilityMap {
             let mut stmt = tx
                 .prepare(
                     "SELECT vecdb.chunk_id_map.rowid, chunks.file_path, chunks.language, chunks.content \
-                     FROM vecdb.chunk_id_map JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id",
+                     FROM vecdb.chunk_id_map LEFT JOIN chunks ON chunks.id = vecdb.chunk_id_map.chunk_id",
                 )
                 .map_err(|e| {
                     EligibilityError::Io(format!("eligibility: failed to prepare join: {e}"))
@@ -258,6 +258,17 @@ impl EligibilityMap {
             while let Some(row) = rows.next().map_err(|e| {
                 EligibilityError::Io(format!("eligibility: failed to fetch join row: {e}"))
             })? {
+                let raw_path: Option<String> = row.get(1).map_err(|e| {
+                    EligibilityError::Io(format!("eligibility: failed to read file_path: {e}"))
+                })?;
+                let raw_lang: Option<String> = row.get(2).map_err(|e| {
+                    EligibilityError::Io(format!("eligibility: failed to read language: {e}"))
+                })?;
+                if raw_path.is_none() || raw_lang.is_none() {
+                    return Err(EligibilityError::Stale(
+                        "eligibility: vector mapping missing from metadata chunks".to_string(),
+                    ));
+                }
                 let rowid: i64 = row.get(0).map_err(|e| {
                     EligibilityError::Corrupted(format!("eligibility: failed to read rowid: {e}"))
                 })?;

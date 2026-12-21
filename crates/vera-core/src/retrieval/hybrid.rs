@@ -812,7 +812,8 @@ async fn search_hybrid_inner(
                         .context("failed to open metadata store")
                         .and_then(|meta| {
                             crate::indexing::freshness::ensure_index_chunking_compatible(
-                                &meta, index_dir,
+                                &meta,
+                                index_dir.parent().unwrap_or(index_dir),
                             )?;
                             Ok(meta)
                         });

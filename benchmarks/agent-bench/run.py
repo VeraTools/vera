@@ -315,6 +315,26 @@ def build_factory_home(run_dir: Path, model: str, effort: str) -> Path:
     return home
 
 
+def _resolve_operator_vera_home(env: dict[str, str]) -> Path:
+    """Resolve Vera's home directory matching Rust's precedence."""
+    override = env.get("VERA_HOME")
+    if override:
+        return Path(override).expanduser()
+    legacy = Path.home() / ".vera"
+    if (legacy / "models").is_dir() or (legacy / "config.json").is_file():
+        return legacy
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "vera"
+    if os.name == "nt":
+        local_app_data = env.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "vera"
+    xdg = env.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / "vera"
+    return Path.home() / ".local" / "share" / "vera"
+
+
 def environment_for(arm: str, run_dir: Path, model: str, effort: str) -> dict[str, str]:
     env = os.environ.copy()
     env["FACTORY_HOME_OVERRIDE"] = str(build_factory_home(run_dir, model, effort))
@@ -322,7 +342,8 @@ def environment_for(arm: str, run_dir: Path, model: str, effort: str) -> dict[st
     if arm == "with-vera":
         # Isolate the local arm from operator config.json/credentials.json and
         # ambient API env vars so apply_saved_env cannot route to a paid API
-        # endpoint; symlink ~/.vera/models when present to reuse cached weights.
+        # endpoint; symlink operator models when present to reuse cached weights.
+        operator_home = _resolve_operator_vera_home(env)
         for api_var in (
             "EMBEDDING_MODEL_BASE_URL",
             "EMBEDDING_MODEL_ID",
@@ -334,7 +355,7 @@ def environment_for(arm: str, run_dir: Path, model: str, effort: str) -> dict[st
             env.pop(api_var, None)
         local_home = run_dir / arm / "vera-home"
         local_home.mkdir(parents=True, exist_ok=True)
-        operator_models = Path.home() / ".vera" / "models"
+        operator_models = operator_home / "models"
         local_models = local_home / "models"
         if operator_models.is_dir() and not local_models.exists():
             local_models.symlink_to(operator_models)
