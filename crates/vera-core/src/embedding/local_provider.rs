@@ -855,9 +855,26 @@ fn acquire_batch_scaler_lock(path: &Path) -> Result<fs::File> {
                 path.display()
             )
         })?;
-    file.lock()
-        .with_context(|| format!("failed to lock adaptive batch scaler {}", path.display()))?;
-    Ok(file)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "timed out acquiring adaptive batch scaler lock {}",
+                        path.display()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| {
+                    format!("failed to lock adaptive batch scaler {}", path.display())
+                });
+            }
+        }
+    }
 }
 
 fn now_unix_secs() -> u64 {

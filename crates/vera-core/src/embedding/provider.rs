@@ -369,8 +369,8 @@ fn parse_hf_query_prefix(model_id: &str, body: &str) -> Option<String> {
 ///
 /// Many HuggingFace models store a default retrieval prompt under
 /// `prompts.retrieval` or `default_prompt` in their tokenizer config.
-/// Only definitive responses (200/401/403/404) are cached so transient network
-/// timeouts or 5xx errors do not poison a long-lived process.
+/// All non-5xx, non-429 responses are cached so transient network
+/// timeouts, 429s, or 5xx errors do not poison a long-lived process.
 fn fetch_query_prefix_from_hf(model_id: &str) -> Option<String> {
     if !is_valid_hf_repo_id(model_id) {
         return None;
@@ -1028,7 +1028,9 @@ impl<P: EmbeddingProvider> CachedEmbeddingProvider<P> {
             let wait_or_lead = {
                 let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = map.get(&key) {
-                    Err(Arc::clone(existing))
+                    // Register waiter while still holding the in_flight lock so a
+                    // racing leader's `notify_waiters()` cannot be missed.
+                    Err(Arc::clone(existing).notified_owned())
                 } else {
                     let notify = Arc::new(tokio::sync::Notify::new());
                     map.insert(key.clone(), Arc::clone(&notify));
@@ -1041,15 +1043,15 @@ impl<P: EmbeddingProvider> CachedEmbeddingProvider<P> {
             };
 
             match wait_or_lead {
-                Err(notify) => {
+                Err(notified) => {
                     if let Some(token) = cancel {
                         tokio::select! {
                             biased;
                             _ = token.cancelled() => return Err(EmbeddingError::Cancelled),
-                            _ = notify.notified() => {}
+                            _ = notified => {}
                         }
                     } else {
-                        notify.notified().await;
+                        notified.await;
                     }
                     continue;
                 }
@@ -1634,7 +1636,7 @@ where
                 key
             })
             .collect();
-        let hits = checkpoint.lookup(&lookup_keys);
+        let hits = checkpoint.lookup_with_dim(&lookup_keys, provider.expected_dim());
         if cancel.is_cancelled() {
             return Err(EmbeddingError::Cancelled);
         }

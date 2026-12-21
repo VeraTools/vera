@@ -138,6 +138,14 @@ fn is_structured_model_identity(s: &str) -> bool {
 fn normalize_model_name(s: &str) -> String {
     let trimmed = s.trim();
     if is_structured_model_identity(trimmed) {
+        if let Some(rest) = trimmed.strip_prefix("hf:") {
+            // HuggingFace repo IDs are case-insensitive; preserve any remaining
+            // pipe-delimited path/prefix segments as written.
+            if let Some((repo, tail)) = rest.split_once('|') {
+                return format!("hf:{}|{tail}", repo.to_ascii_lowercase());
+            }
+            return format!("hf:{}", rest.to_ascii_lowercase());
+        }
         return trimmed.to_string();
     }
     trimmed

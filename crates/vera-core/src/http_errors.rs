@@ -36,10 +36,21 @@ pub(crate) fn sanitize_error_body(body: &str) -> String {
 /// Bound an error response body to printable ASCII, cut at 500 characters,
 /// stripping any exact configured secret literals as well as URLs and tokens.
 pub(crate) fn sanitize_error_body_with_secrets(body: &str, secrets: &[&str]) -> String {
-    let mut scrubbed = body.to_string();
+    let max_secret_chars = secrets
+        .iter()
+        .map(|secret| secret.trim().chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut scrubbed: String = body
+        .chars()
+        .take(MAX_BODY_CHARS.saturating_add(max_secret_chars))
+        .collect();
     for secret in secrets {
         let trimmed = secret.trim();
-        if trimmed.len() >= 4 && scrubbed.contains(trimmed) {
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("none")
+            && scrubbed.contains(trimmed)
+        {
             scrubbed = scrubbed.replace(trimmed, "[redacted]");
         }
     }
@@ -60,12 +71,12 @@ fn redact_secrets(text: &str) -> String {
         [
             (pattern(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>()]+"#), "[url]"),
             (
-                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}\]]+"#),
+                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}\[\]]+"#),
                 "$1 [redacted]",
             ),
             (
                 pattern(
-                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&\]]+"#,
+                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&\[\]]+"#,
                 ),
                 "${1}[redacted]",
             ),
@@ -111,6 +122,11 @@ mod tests {
         let sanitized = sanitize_error_body_with_secrets(&body, &[secret]);
         assert!(!sanitized.contains(secret), "{sanitized}");
         assert!(sanitized.contains("[redacted]"), "{sanitized}");
+
+        // Short keys and bearer/token= contexts must redact cleanly without doubled brackets.
+        let bearer =
+            sanitize_error_body_with_secrets("Rejected Bearer xyz and token=xyz", &["xyz"]);
+        assert_eq!(bearer, "Rejected Bearer [redacted] and token=[redacted]");
     }
 
     #[test]

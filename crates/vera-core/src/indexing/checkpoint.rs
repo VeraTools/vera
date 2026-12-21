@@ -21,6 +21,8 @@ pub(crate) enum CheckpointError {
     Sqlite(#[from] rusqlite::Error),
     #[error("embedding checkpoint lock poisoned")]
     Poisoned,
+    #[error("embedding checkpoint contains ragged vector dimensions")]
+    InvalidDimension,
 }
 
 #[derive(Clone)]
@@ -105,12 +107,23 @@ impl EmbeddingCheckpoint {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup(&self, keys: &[EmbeddingKey]) -> Vec<Option<Vec<f32>>> {
+        self.lookup_with_dim(keys, None)
+    }
+
+    pub(crate) fn lookup_with_dim(
+        &self,
+        keys: &[EmbeddingKey],
+        expected_dim: Option<usize>,
+    ) -> Vec<Option<Vec<f32>>> {
         let lookup = || -> Result<Vec<Option<Vec<f32>>>, CheckpointError> {
             let connection = self.connection()?;
             let mut statement = connection.prepare("SELECT vector FROM vectors WHERE key = ?1")?;
             let mut invalid_keys = Vec::new();
             let mut results = Vec::with_capacity(keys.len());
+            let mut inferred_dim = expected_dim;
+            let mut ragged = false;
             for key in keys {
                 let bytes: Option<Vec<u8>> = statement
                     .query_row([key.as_slice()], |row| row.get(0))
@@ -122,13 +135,28 @@ impl EmbeddingCheckpoint {
                         if !remainder.is_empty() || values.is_empty() {
                             invalid_keys.push(*key);
                             None
+                        } else if let Some(dim) = expected_dim
+                            && values.len() != dim
+                        {
+                            invalid_keys.push(*key);
+                            None
                         } else {
                             let decoded: Vec<f32> = values
                                 .iter()
                                 .map(|chunk| f32::from_le_bytes(*chunk))
                                 .collect();
                             if decoded.iter().all(|v| v.is_finite()) {
-                                Some(decoded)
+                                match inferred_dim {
+                                    Some(dim) if dim != decoded.len() => {
+                                        ragged = true;
+                                        None
+                                    }
+                                    None => {
+                                        inferred_dim = Some(decoded.len());
+                                        Some(decoded)
+                                    }
+                                    Some(_) => Some(decoded),
+                                }
                             } else {
                                 invalid_keys.push(*key);
                                 None
@@ -139,11 +167,13 @@ impl EmbeddingCheckpoint {
                 results.push(vector);
             }
             drop(statement);
-            if !invalid_keys.is_empty()
-                && let Ok(mut del) = connection.prepare("DELETE FROM vectors WHERE key = ?1")
-            {
+            if ragged {
+                return Err(CheckpointError::InvalidDimension);
+            }
+            if !invalid_keys.is_empty() {
+                let mut del = connection.prepare("DELETE FROM vectors WHERE key = ?1")?;
                 for key in &invalid_keys {
-                    let _ = del.execute([key.as_slice()]);
+                    del.execute([key.as_slice()])?;
                 }
             }
             Ok(results)
