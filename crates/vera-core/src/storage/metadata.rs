@@ -707,14 +707,23 @@ impl MetadataStore {
             return Ok(false);
         }
 
-        let needs_content = filters.scope.is_some() || filters.include_generated.is_some();
+        let needs_content = filters.scope.is_some() || filters.include_generated == Some(false);
         let has_file_filter = filters.language.is_some()
             || !filters.path_glob.is_empty()
             || filters.exact_paths.is_some();
 
         // Narrow candidate files first without touching chunk content.
+        // Note: `Language::Unknown` matches any persisted unknown/future language
+        // string via `parse_language`, so only push SQL `lower(language) = ...`
+        // for known languages.
+        let can_push_lang_sql = filters
+            .language
+            .as_deref()
+            .is_some_and(|lang| parse_language(lang) != crate::types::Language::Unknown);
         let matching_files: Option<Vec<String>> = if has_file_filter {
-            let rows: Vec<(String, String)> = if let Some(ref lang) = filters.language {
+            let rows: Vec<(String, String)> = if can_push_lang_sql
+                && let Some(ref lang) = filters.language
+            {
                 let mut stmt = self
                     .conn
                     .prepare(
@@ -752,23 +761,35 @@ impl MetadataStore {
             if matched.is_empty() {
                 return Ok(false);
             }
+            matched.sort();
+            matched.dedup();
             Some(matched)
         } else {
             None
         };
 
         // Precompute SQL predicate for symbol_type (function/method are equivalent).
-        let symbol_types: Option<Vec<String>> = filters.symbol_type.as_deref().map(|requested| {
-            let lower = requested.to_ascii_lowercase();
-            if lower == "function" || lower == "method" {
-                vec!["function".to_string(), "method".to_string()]
-            } else {
-                vec![lower]
-            }
-        });
+        // `block` is the fallback for unknown persisted symbol kinds in `parse_symbol_type`,
+        // so skip the raw SQL shortcut when `block` is requested or when a mixed-language
+        // file needs `parse_language` checking alongside `symbol_type`.
+        let symbol_types: Option<Vec<String>> =
+            filters.symbol_type.as_deref().and_then(|requested| {
+                let lower = requested.to_ascii_lowercase();
+                if lower == "block" {
+                    None
+                } else if lower == "function" || lower == "method" {
+                    Some(vec!["function".to_string(), "method".to_string()])
+                } else {
+                    Some(vec![lower])
+                }
+            });
 
-        // Fast path when neither scope nor include_generated is active: no content reads needed.
-        if !needs_content {
+        // Fast path when neither scope nor include_generated is active and all
+        // active predicates can be evaluated accurately in SQL.
+        if !needs_content
+            && (filters.symbol_type.is_none() || symbol_types.is_some())
+            && (filters.language.is_none() || can_push_lang_sql)
+        {
             let Some(ref sym_types) = symbol_types else {
                 // Only reached if no file filter and no symbol_type and no content filter (is_empty handled above).
                 return Ok(self.chunk_count()? > 0);
@@ -792,17 +813,27 @@ impl MetadataStore {
                     Ok(exists)
                 }
                 Some(ref files) => {
-                    for batch in files.chunks(SQL_PARAMETER_BATCH.saturating_sub(2)) {
+                    let lang_str = filters.language.as_deref().map(str::to_string);
+                    let extra_params = sym_types.len() + usize::from(lang_str.is_some());
+                    for batch in files.chunks(SQL_PARAMETER_BATCH.saturating_sub(extra_params)) {
                         let placeholders = sql_placeholders(batch.len());
-                        let sql = format!(
-                            "SELECT EXISTS(SELECT 1 FROM chunks WHERE lower(symbol_type) IN ({}) AND file_path IN ({placeholders}))",
-                            sql_placeholders(sym_types.len())
-                        );
+                        let sql = if lang_str.is_some() {
+                            format!(
+                                "SELECT EXISTS(SELECT 1 FROM chunks WHERE lower(symbol_type) IN ({}) AND lower(language) = lower(?) AND file_path IN ({placeholders}))",
+                                sql_placeholders(sym_types.len())
+                            )
+                        } else {
+                            format!(
+                                "SELECT EXISTS(SELECT 1 FROM chunks WHERE lower(symbol_type) IN ({}) AND file_path IN ({placeholders}))",
+                                sql_placeholders(sym_types.len())
+                            )
+                        };
                         let mut stmt = self
                             .conn
                             .prepare(&sql)
                             .context("failed to prepare file+symbol filter match check")?;
-                        let params_iter = sym_types.iter().chain(batch.iter());
+                        let params_iter =
+                            sym_types.iter().chain(lang_str.iter()).chain(batch.iter());
                         let exists: bool = stmt
                             .query_row(rusqlite::params_from_iter(params_iter), |row| row.get(0))
                             .context("failed to query file+symbol filter match check")?;
