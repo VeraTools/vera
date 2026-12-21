@@ -217,7 +217,9 @@ mod tests {
                         "zero"
                             if matches!(
                                 key,
-                                "VERA_RERANK_RATE_LIMIT_WAIT_SECS" | "VERA_MAX_IN_FLIGHT_INPUTS"
+                                "VERA_RERANK_TIMEOUT_SECS"
+                                    | "VERA_RERANK_RATE_LIMIT_WAIT_SECS"
+                                    | "VERA_MAX_IN_FLIGHT_INPUTS"
                             ) =>
                         {
                             Some("0")

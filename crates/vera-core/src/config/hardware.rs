@@ -1,8 +1,11 @@
 //! Platform memory detection and stable host/device fingerprints.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::OnnxExecutionProvider;
+
+const LIVE_GPU_INFO_TTL: Duration = Duration::from_secs(30);
 
 /// GPU information collected from a single detection pass.
 #[derive(Debug, Clone)]
@@ -13,19 +16,36 @@ pub struct GpuInfo {
     pub fingerprint: String,
 }
 
+fn cached_live_gpu_info(
+    cache: &Mutex<Option<(Instant, GpuInfo)>>,
+    probe: impl FnOnce() -> GpuInfo,
+) -> GpuInfo {
+    if let Ok(guard) = cache.lock()
+        && let Some((captured_at, info)) = guard.as_ref()
+        && captured_at.elapsed() < LIVE_GPU_INFO_TTL
+    {
+        return info.clone();
+    }
+    let fresh = probe();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
 /// Detect GPU information (VRAM and device fingerprint) for the given
-/// execution provider. Cached once per execution provider for the lifetime of
-/// the process so repeated `adjust_for_backend` calls neither re-spawn vendor
-/// CLIs nor destabilize auto-computed `gpu_mem_limit_mb` cache keys.
+/// execution provider. Live VRAM probes (CUDA/ROCm) are cached with a short
+/// TTL so long-running processes avoid spawning vendor CLIs on every call
+/// without pinning stale free-VRAM readings forever.
 pub fn detect_gpu_info(ep: OnnxExecutionProvider) -> GpuInfo {
     match ep {
         OnnxExecutionProvider::Cuda => {
-            static CACHE: OnceLock<GpuInfo> = OnceLock::new();
-            CACHE.get_or_init(detect_nvidia_gpu_info).clone()
+            static CACHE: Mutex<Option<(Instant, GpuInfo)>> = Mutex::new(None);
+            cached_live_gpu_info(&CACHE, detect_nvidia_gpu_info)
         }
         OnnxExecutionProvider::Rocm => {
-            static CACHE: OnceLock<GpuInfo> = OnceLock::new();
-            CACHE.get_or_init(detect_rocm_gpu_info).clone()
+            static CACHE: Mutex<Option<(Instant, GpuInfo)>> = Mutex::new(None);
+            cached_live_gpu_info(&CACHE, detect_rocm_gpu_info)
         }
         OnnxExecutionProvider::CoreMl => {
             static CACHE: OnceLock<GpuInfo> = OnceLock::new();
@@ -128,10 +148,13 @@ fn parse_visible_device_selector(raw: Option<&str>) -> Option<Option<String>> {
     {
         return Some(None);
     }
-    let first = trimmed
+    let Some(first) = trimmed
         .split(',')
         .map(str::trim)
-        .find(|part| !part.is_empty())?;
+        .find(|part| !part.is_empty())
+    else {
+        return Some(None);
+    };
     if first == "-1" || first.eq_ignore_ascii_case("nodevfiles") {
         return Some(None);
     }
@@ -195,24 +218,50 @@ fn detect_nvidia_gpu_info() -> GpuInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RocmDeviceSelector {
+    Index(usize),
+    UniqueId(String),
+}
+
+fn parse_rocm_selector(dev: &str) -> RocmDeviceSelector {
+    let trimmed = dev.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        && let Ok(idx) = usize::from_str_radix(hex, 16)
+    {
+        return RocmDeviceSelector::Index(idx);
+    }
+    if let Ok(idx) = trimmed.parse::<usize>() {
+        return RocmDeviceSelector::Index(idx);
+    }
+    RocmDeviceSelector::UniqueId(trimmed.to_string())
+}
+
 fn detect_rocm_gpu_info() -> GpuInfo {
     let visible = std::env::var("ROCR_VISIBLE_DEVICES")
         .ok()
         .or_else(|| std::env::var("HIP_VISIBLE_DEVICES").ok());
-    let target_index: Option<usize> = match parse_visible_device_selector(visible.as_deref()) {
+    let selector = match parse_visible_device_selector(visible.as_deref()) {
         Some(None) => {
             return GpuInfo {
                 vram_free_mb: None,
                 fingerprint: host_fingerprint(OnnxExecutionProvider::Rocm),
             };
         }
-        Some(Some(dev)) => dev.parse::<usize>().ok(),
+        Some(Some(dev)) => Some(parse_rocm_selector(&dev)),
         None => None,
     };
 
-    // rocm-smi: get VRAM info and product name in one call.
+    // rocm-smi: get VRAM info and product name in one call (plus unique ID when matching a UUID).
+    let mut args = vec!["--showproductname", "--showmeminfo", "vram"];
+    if matches!(selector, Some(RocmDeviceSelector::UniqueId(_))) {
+        args.push("--showuniqueid");
+    }
+    args.push("--csv");
     let output = std::process::Command::new("rocm-smi")
-        .args(["--showproductname", "--showmeminfo", "vram", "--csv"])
+        .args(&args)
         .output()
         .ok();
     let Some(output) = output.filter(|o| o.status.success()) else {
@@ -222,7 +271,7 @@ fn detect_rocm_gpu_info() -> GpuInfo {
         };
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_rocm_gpu_csv_for_device(&stdout, target_index)
+    parse_rocm_gpu_csv_for_device(&stdout, selector.as_ref())
 }
 
 #[cfg(test)]
@@ -230,13 +279,24 @@ fn parse_rocm_gpu_csv(stdout: &str) -> GpuInfo {
     parse_rocm_gpu_csv_for_device(stdout, None)
 }
 
-fn parse_rocm_gpu_csv_for_device(stdout: &str, target_index: Option<usize>) -> GpuInfo {
+fn rocm_unique_id_matches(cell: &str, wanted: &str) -> bool {
+    let norm = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower
+            .strip_prefix("gpu-")
+            .or_else(|| lower.strip_prefix("0x"))
+            .unwrap_or(&lower)
+            .to_string()
+    };
+    cell.eq_ignore_ascii_case(wanted) || norm(cell) == norm(wanted)
+}
+
+fn parse_rocm_gpu_csv_for_device(stdout: &str, selector: Option<&RocmDeviceSelector>) -> GpuInfo {
     let mut vram_free_mb = None;
     let mut fingerprint_fields: Vec<&str> = Vec::new();
     let mut free_column = None;
     let mut total_column = None;
     let mut used_column = None;
-    let mut seen_data_row: usize = 0;
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -261,16 +321,22 @@ fn parse_rocm_gpu_csv_for_device(stdout: &str, target_index: Option<usize>) -> G
             }
             continue;
         }
-        let row_idx = seen_data_row;
-        seen_data_row += 1;
-        if let Some(wanted) = target_index {
-            let first_lower = parts
-                .first()
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let matches_label =
-                first_lower == format!("gpu[{wanted}]") || first_lower == format!("card{wanted}");
-            if !matches_label && row_idx != wanted {
+        if let Some(sel) = selector {
+            let matched = match sel {
+                RocmDeviceSelector::Index(wanted) => {
+                    let first_lower = parts
+                        .first()
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    first_lower == format!("gpu[{wanted}]")
+                        || first_lower == format!("card{wanted}")
+                }
+                RocmDeviceSelector::UniqueId(wanted) => parts
+                    .iter()
+                    .skip(1)
+                    .any(|cell| rocm_unique_id_matches(cell, wanted)),
+            };
+            if !matched {
                 continue;
             }
         }
@@ -432,5 +498,44 @@ card0, 1073741824, 4294967296\n";
         let csv = "device, Card series\ncard0, AMD Radeon\n";
 
         assert_eq!(parse_rocm_gpu_csv(csv).vram_free_mb, None);
+    }
+
+    #[test]
+    fn visible_device_selector_handles_masking_lists_and_uuids() {
+        assert_eq!(parse_visible_device_selector(None), None);
+        assert_eq!(parse_visible_device_selector(Some("")), Some(None));
+        assert_eq!(parse_visible_device_selector(Some(" , , ")), Some(None));
+        assert_eq!(parse_visible_device_selector(Some("-1")), Some(None));
+        assert_eq!(
+            parse_visible_device_selector(Some("NoDevFiles")),
+            Some(None)
+        );
+        assert_eq!(
+            parse_visible_device_selector(Some("1,0")),
+            Some(Some("1".to_string()))
+        );
+        assert_eq!(
+            parse_visible_device_selector(Some("GPU-abcdef0123456789")),
+            Some(Some("GPU-abcdef0123456789".to_string()))
+        );
+    }
+
+    #[test]
+    fn rocm_csv_selects_target_index_and_uuid_without_positional_fallback() {
+        let csv = "device, VRAM Total Memory (B), VRAM Total Used Memory (B), Card series, Unique ID\n\
+card2, 17179869184, 4294967296, AMD Card Two, 0xaaaa1111\n\
+card1, 8589934592, 2147483648, AMD Card One, 0xbbbb2222\n";
+
+        let by_idx = parse_rocm_gpu_csv_for_device(csv, Some(&parse_rocm_selector("1")));
+        assert_eq!(by_idx.vram_free_mb, Some(6_144));
+        assert!(by_idx.fingerprint.contains("card1"));
+
+        let missing_idx = parse_rocm_gpu_csv_for_device(csv, Some(&parse_rocm_selector("0")));
+        assert_eq!(missing_idx.vram_free_mb, None);
+
+        let by_uuid =
+            parse_rocm_gpu_csv_for_device(csv, Some(&parse_rocm_selector("GPU-bbbb2222")));
+        assert_eq!(by_uuid.vram_free_mb, Some(6_144));
+        assert!(by_uuid.fingerprint.contains("card1"));
     }
 }

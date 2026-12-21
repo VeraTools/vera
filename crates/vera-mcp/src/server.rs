@@ -24,6 +24,8 @@ use crate::tools;
 
 /// Maximum number of bytes in one newline-delimited JSON-RPC request frame.
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// Upper bound on bytes discarded while draining an oversized frame before closing the session.
+const MAX_DRAIN_BYTES: usize = MAX_FRAME_SIZE * 4;
 
 enum FrameRead {
     EndOfStream,
@@ -74,8 +76,10 @@ fn read_frame(reader: &mut dyn BufRead, frame: &mut Vec<u8>) -> io::Result<Frame
 }
 
 /// Discard the remainder of an oversized frame so the next newline-delimited
-/// message can still be processed.
+/// message can still be processed, closing the session if the stream never
+/// terminates within `MAX_DRAIN_BYTES`.
 fn drain_frame(reader: &mut dyn BufRead) -> io::Result<bool> {
+    let mut drained: usize = 0;
     loop {
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
@@ -87,6 +91,14 @@ fn drain_frame(reader: &mut dyn BufRead) -> io::Result<bool> {
         }
         let consumed = buffer.len();
         reader.consume(consumed);
+        drained = drained.saturating_add(consumed);
+        if drained > MAX_DRAIN_BYTES {
+            tracing::warn!(
+                drained,
+                "Closing MCP session after unbounded oversized frame"
+            );
+            return Ok(false);
+        }
     }
 }
 
@@ -263,8 +275,6 @@ pub fn run_server(reader: &mut dyn BufRead, writer: &mut dyn Write) {
             break;
         }
     }
-
-    tools::shutdown_all_watchers();
 }
 
 /// Handle the `initialize` request.

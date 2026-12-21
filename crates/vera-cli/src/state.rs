@@ -350,6 +350,31 @@ mod tests {
             Some(STORED_REVISION_CONFIG),
             &[],
         );
+        run_isolated_probe(
+            "state::tests::shell_reranker_preservation_probe",
+            Some("{}"),
+            &[
+                (
+                    "RERANKER_MODEL_BASE_URL",
+                    Some("https://shell-reranker.example"),
+                ),
+                ("RERANKER_MODEL_ID", Some("shell-reranker")),
+                ("RERANKER_MODEL_API_KEY", Some("shell-reranker-key")),
+            ],
+        );
+        run_isolated_probe(
+            "state::tests::blank_shell_reranker_and_stale_revision_probe",
+            Some(STORED_QUERY_PREFIX_ONLY_CONFIG),
+            &[
+                ("RERANKER_MODEL_BASE_URL", Some("   ")),
+                ("RERANKER_MODEL_ID", Some("shell-reranker")),
+                ("RERANKER_MODEL_API_KEY", Some("shell-reranker-key")),
+                (
+                    vera_core::local_models::LOCAL_EMBEDDING_REVISION_ENV,
+                    Some("stale-revision"),
+                ),
+            ],
+        );
     }
 
     #[test]
@@ -476,6 +501,65 @@ mod tests {
         assert_eq!(
             model.revision.as_deref(),
             Some("d59c919d0159aea2c19ed7d04288fcdd048d0f9c")
+        );
+    }
+
+    #[test]
+    #[ignore = "driven by saved_state_lifecycle_and_env_propagation"]
+    fn shell_reranker_preservation_probe() {
+        let embedding = ApiSetupInput {
+            base_url: "https://embedding.example".into(),
+            model_id: "embedding".into(),
+            api_key: "embedding-key".into(),
+        };
+        let reranker = ApiSetupInput {
+            base_url: "https://reranker.example".into(),
+            model_id: "reranker".into(),
+            api_key: "reranker-key".into(),
+        };
+        let mut runtime = vera_core::config::VeraConfig::default();
+        runtime.retrieval.reranking_enabled = true;
+        save_api_setup(&embedding, Some(&reranker), &runtime).unwrap();
+        apply_saved_env().unwrap();
+        clear_reranker_setup().unwrap();
+        assert!(
+            load_saved_core_config()
+                .unwrap()
+                .retrieval
+                .reranking_enabled,
+            "shell-provided RERANKER_MODEL_* must keep reranking_enabled true"
+        );
+    }
+
+    #[test]
+    #[ignore = "driven by saved_state_lifecycle_and_env_propagation"]
+    fn blank_shell_reranker_and_stale_revision_probe() {
+        let embedding = ApiSetupInput {
+            base_url: "https://embedding.example".into(),
+            model_id: "embedding".into(),
+            api_key: "embedding-key".into(),
+        };
+        let reranker = ApiSetupInput {
+            base_url: "https://reranker.example".into(),
+            model_id: "reranker".into(),
+            api_key: "reranker-key".into(),
+        };
+        let mut runtime = vera_core::config::VeraConfig::default();
+        runtime.retrieval.reranking_enabled = true;
+        save_api_setup(&embedding, Some(&reranker), &runtime).unwrap();
+        clear_reranker_setup().unwrap();
+        assert!(
+            !load_saved_core_config()
+                .unwrap()
+                .retrieval
+                .reranking_enabled,
+            "blank shell RERANKER_MODEL_BASE_URL must not count as configured"
+        );
+
+        apply_saved_env_force().unwrap();
+        assert!(
+            std::env::var_os(vera_core::local_models::LOCAL_EMBEDDING_REVISION_ENV).is_none(),
+            "forced apply must clear stale revision when stored config has none"
         );
     }
 

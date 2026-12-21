@@ -83,6 +83,7 @@ fn main() {
                 | Commands::Backend { .. }
                 | Commands::Repair { .. }
                 | Commands::Config { .. }
+                | Commands::Mcp
                 | Commands::Uninstall
         );
         if tolerates_broken_config {

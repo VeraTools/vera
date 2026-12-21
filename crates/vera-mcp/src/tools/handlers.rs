@@ -221,16 +221,18 @@ fn compact_results_json_with_repos(
     Ok(out)
 }
 
-/// Serialize a homogeneous slice as a JSON array capped at `budget` bytes.
+/// Serialize a homogeneous slice as a JSON array capped at `budget` bytes,
+/// returning `(json, emitted_count)`.
 fn budgeted_json_array<T: serde::Serialize>(
     items: &[T],
     budget: usize,
-) -> Result<String, serde_json::Error> {
+) -> Result<(String, usize), serde_json::Error> {
     if budget == 0 {
-        return serde_json::to_string(items);
+        return Ok((serde_json::to_string(items)?, items.len()));
     }
     let mut out = String::with_capacity(budget.min(4096));
     out.push('[');
+    let mut emitted = 0usize;
     for (idx, item) in items.iter().enumerate() {
         let encoded = serde_json::to_string(item)?;
         let comma_len = usize::from(idx > 0);
@@ -241,9 +243,10 @@ fn budgeted_json_array<T: serde::Serialize>(
             out.push(',');
         }
         out.push_str(&encoded);
+        emitted += 1;
     }
     out.push(']');
-    Ok(out)
+    Ok((out, emitted))
 }
 
 /// Wrap serialized results in a tool result, attaching a stale-index notice
@@ -661,8 +664,8 @@ fn handle_search_code(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRes
 
     let mut filters = search_code_filters(args, scope);
 
-    let backend = vera_core::config::store::resolve_runtime_backend(None);
-    let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
+    let (backend, mut config) = vera_core::config::store::resolve_runtime_backend_and_config(None);
+    let explicit_gpu_mem_limit_mb = config.embedding.gpu_mem_limit_mb;
     config.adjust_for_backend(backend);
     let result_limit = clamped_limit(args, config.retrieval.default_limit);
 
@@ -696,7 +699,7 @@ fn handle_search_code(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRes
     };
     // A mode read error falls through to the embedded path, which degrades to BM25 itself.
     let embedded = if prepared.iter().any(|(_, _, _, keyword_only)| !keyword_only) {
-        match cached_search_context(rt, &config, backend) {
+        match cached_search_context(rt, &config, backend, explicit_gpu_mem_limit_mb) {
             Ok(context) => Some(context),
             Err(err) => return err,
         }
@@ -983,7 +986,17 @@ fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCal
                 }
                 results.truncate(limit);
                 match budgeted_json_array(&results, MCP_OUTPUT_BUDGET) {
-                    Ok(json) => results_with_staleness(&repo.root, json),
+                    Ok((json, emitted)) => {
+                        let notices = if emitted < results.len() {
+                            vec![format!(
+                                "Output truncated to {MCP_OUTPUT_BUDGET} bytes ({emitted} of {} callees shown). Pass a smaller `limit` or narrower `path` filter to narrow results.",
+                                results.len()
+                            )]
+                        } else {
+                            Vec::new()
+                        };
+                        results_with_notices(&repo.root, json, notices)
+                    }
                     Err(err) => {
                         ToolCallResult::error(format!("Failed to serialize references: {err}"))
                     }
@@ -1826,14 +1839,15 @@ mod tests {
         assert!(parsed.is_array());
 
         let items: Vec<String> = (0..100).map(|i| format!("callee_symbol_{i:04}")).collect();
-        let arr = budgeted_json_array(&items, 120).unwrap();
+        let (arr, emitted) = budgeted_json_array(&items, 120).unwrap();
         assert!(
             arr.len() <= 120,
             "serialized array {} exceeded 120",
             arr.len()
         );
         let parsed_arr: Value = serde_json::from_str(&arr).unwrap();
-        assert!(!parsed_arr.as_array().unwrap().is_empty());
+        assert_eq!(parsed_arr.as_array().unwrap().len(), emitted);
+        assert!(emitted > 0 && emitted < items.len());
     }
 
     fn stub_result(name: &str) -> vera_core::types::SearchResult {

@@ -65,7 +65,16 @@ struct CachedSearchContext {
 
 fn idle_evict_duration() -> Option<Duration> {
     let secs = match std::env::var("VERA_MCP_IDLE_TIMEOUT_SECS") {
-        Ok(raw) => raw.trim().parse::<u64>().unwrap_or(DEFAULT_IDLE_EVICT_SECS),
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(secs) => secs,
+            Err(_) => {
+                tracing::warn!(
+                    value = %raw,
+                    "Invalid VERA_MCP_IDLE_TIMEOUT_SECS; using default"
+                );
+                DEFAULT_IDLE_EVICT_SECS
+            }
+        },
         Err(_) => DEFAULT_IDLE_EVICT_SECS,
     };
     (secs > 0).then(|| Duration::from_secs(secs))
@@ -170,12 +179,12 @@ pub(super) fn ensure_index_and_watcher(root: &Path) -> Result<PathBuf, ToolCallR
 }
 
 fn auto_index_repository(root: &Path) -> Result<(), ToolCallResult> {
-    let backend = vera_core::config::store::resolve_runtime_backend(None);
-    let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
+    let (backend, mut config) = vera_core::config::store::resolve_runtime_backend_and_config(None);
+    let explicit_gpu_mem_limit_mb = config.embedding.gpu_mem_limit_mb;
     config.adjust_for_backend(backend);
 
     let rt = search_runtime()?;
-    let context = cached_search_context(rt, &config, backend)?;
+    let context = cached_search_context(rt, &config, backend, explicit_gpu_mem_limit_mb)?;
 
     // Reuse the shared embedding provider when available so auto-indexing
     // does not load a second copy of a local model.
@@ -256,7 +265,12 @@ fn register_watcher(root: &Path) {
             Some(handle)
         } else {
             let evicted = if guard.len() >= MAX_WATCHERS {
-                Some(guard.remove(0).1)
+                let (evicted_path, handle) = guard.remove(0);
+                tracing::info!(
+                    path = %evicted_path.display(),
+                    "Evicting least-recently-used file watcher at capacity"
+                );
+                Some(handle)
             } else {
                 None
             };
@@ -280,8 +294,8 @@ pub(super) fn seed_worktree_index(root: &Path) -> Result<Option<PathBuf>, ToolCa
     else {
         return Ok(None);
     };
-    let backend = vera_core::config::store::resolve_runtime_backend(None);
-    let mut config = vera_core::config::store::load_saved_runtime_config_or_default();
+    let (backend, mut config) = vera_core::config::store::resolve_runtime_backend_and_config(None);
+    let explicit_gpu_mem_limit_mb = config.embedding.gpu_mem_limit_mb;
     config.adjust_for_backend(backend);
     let rt = search_runtime()?;
 
@@ -292,7 +306,7 @@ pub(super) fn seed_worktree_index(root: &Path) -> Result<Option<PathBuf>, ToolCa
     let seeded = if full_text_only {
         rt.block_on(seed.update(None::<&vera_core::embedding::DynamicProvider>, &config, ""))
     } else {
-        let context = cached_search_context(rt, &config, backend)?;
+        let context = cached_search_context(rt, &config, backend, explicit_gpu_mem_limit_mb)?;
         if let (Some(provider), Some(model_name)) =
             (context.embedding_provider(), context.model_name())
         {
@@ -322,9 +336,10 @@ pub(super) fn search_runtime() -> Result<&'static tokio::runtime::Runtime, ToolC
 pub(crate) fn shared_search_context_for_watcher(
     config: &VeraConfig,
     backend: InferenceBackend,
+    explicit_gpu_mem_limit_mb: u64,
 ) -> Result<Arc<SearchContext>, anyhow::Error> {
     let rt = shared_runtime().map_err(|err| anyhow::anyhow!(err))?;
-    cached_search_context(rt, config, backend)
+    cached_search_context(rt, config, backend, explicit_gpu_mem_limit_mb)
         .map_err(|err| anyhow::anyhow!(err.content[0].text.clone()))
 }
 
@@ -332,8 +347,9 @@ pub(super) fn cached_search_context(
     rt: &tokio::runtime::Runtime,
     config: &VeraConfig,
     backend: InferenceBackend,
+    explicit_gpu_mem_limit_mb: u64,
 ) -> Result<Arc<SearchContext>, ToolCallResult> {
-    let key = search_context_key(config, backend)?;
+    let key = search_context_key(config, backend, explicit_gpu_mem_limit_mb)?;
     let evictable = !matches!(backend, InferenceBackend::Api);
     let context = cached_search_context_with(
         &SEARCH_CONTEXT,
@@ -392,13 +408,16 @@ pub(super) fn keyword_search_context() -> Arc<SearchContext> {
 fn search_context_key(
     config: &VeraConfig,
     backend: InferenceBackend,
+    explicit_gpu_mem_limit_mb: u64,
 ) -> Result<String, ToolCallResult> {
     let mut normalized = config.clone();
-    // Auto-probed VRAM limits must not cause cache-key churn across calls as
-    // free VRAM fluctuates after loading a model. Keep the field in the key
-    // only when explicitly configured via env.
-    if std::env::var_os("VERA_GPU_MEM_LIMIT_MB").is_none() {
+    // Auto-probed VRAM limits (when saved config left `gpu_mem_limit_mb == 0`)
+    // must not cause cache-key churn across calls as free VRAM fluctuates after
+    // loading a model. Preserve explicit non-zero saved or env limits.
+    if explicit_gpu_mem_limit_mb == 0 && std::env::var_os("VERA_GPU_MEM_LIMIT_MB").is_none() {
         normalized.embedding.gpu_mem_limit_mb = 0;
+    } else if explicit_gpu_mem_limit_mb > 0 {
+        normalized.embedding.gpu_mem_limit_mb = explicit_gpu_mem_limit_mb;
     }
     let config_json = serde_json::to_string(&normalized).map_err(|error| {
         ToolCallResult::error(format!("Failed to serialize search configuration: {error}"))
@@ -510,14 +529,31 @@ mod tests {
         let key_a = search_context_key(
             &config_a,
             InferenceBackend::OnnxJina(vera_core::config::OnnxExecutionProvider::Cpu),
+            0,
         )
         .unwrap();
         let key_b = search_context_key(
             &config_b,
             InferenceBackend::OnnxJina(vera_core::config::OnnxExecutionProvider::Cpu),
+            0,
         )
         .unwrap();
         assert_eq!(key_a, key_b);
+
+        // Explicit non-zero configured limits stay distinct in the cache key.
+        let explicit_a = search_context_key(
+            &config_a,
+            InferenceBackend::OnnxJina(vera_core::config::OnnxExecutionProvider::Cpu),
+            4096,
+        )
+        .unwrap();
+        let explicit_b = search_context_key(
+            &config_b,
+            InferenceBackend::OnnxJina(vera_core::config::OnnxExecutionProvider::Cpu),
+            2800,
+        )
+        .unwrap();
+        assert_ne!(explicit_a, explicit_b);
     }
 
     #[test]
@@ -527,9 +563,9 @@ mod tests {
         let mut config = VeraConfig::default();
         config.retrieval.rrf_k = f64::NAN;
 
-        let key = search_context_key(&config, InferenceBackend::Api)
+        let key = search_context_key(&config, InferenceBackend::Api, 0)
             .expect("VeraConfig is always serializable");
-        let default_key = search_context_key(&VeraConfig::default(), InferenceBackend::Api)
+        let default_key = search_context_key(&VeraConfig::default(), InferenceBackend::Api, 0)
             .expect("VeraConfig is always serializable");
 
         assert!(!key.is_empty());

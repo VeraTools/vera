@@ -228,7 +228,7 @@ where
     Ok(opt.and_then(|field| {
         let trimmed = field.trim();
         if trimmed.is_empty() {
-            None
+            Some(String::new())
         } else if is_reserved_reranker_task_field(trimmed) {
             tracing::warn!(
                 field = trimmed,
@@ -363,9 +363,18 @@ impl RetrievalConfig {
         } else {
             default_ranking_filename_stem_min_ratio()
         };
-        env_parse::<f64>("VERA_RANKING_FILENAME_STEM_MIN_RATIO")
-            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            .unwrap_or(base)
+        match env_parse::<f64>("VERA_RANKING_FILENAME_STEM_MIN_RATIO") {
+            Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+            Some(v) => {
+                tracing::warn!(
+                    key = "VERA_RANKING_FILENAME_STEM_MIN_RATIO",
+                    value = v,
+                    "out-of-range environment override; retaining configured value"
+                );
+                base
+            }
+            None => base,
+        }
     }
 
     /// Whether to skip filename-stem boost for symbol queries, with env-var override.
@@ -1322,5 +1331,30 @@ mod tests {
             ..Default::default()
         };
         assert!(!cfg.ranking_filename_stem_skip_symbol_queries_enabled());
+    }
+
+    #[test]
+    fn saved_retrieval_config_sanitizers_handle_reserved_empty_zero_and_out_of_range() {
+        let base = serde_json::to_value(RetrievalConfig::default()).unwrap();
+
+        let mut reserved_val = base.clone();
+        reserved_val["reranker_task_field"] = serde_json::json!("model");
+        let reserved: RetrievalConfig = serde_json::from_value(reserved_val).unwrap();
+        assert_eq!(reserved.reranker_task_field, None);
+
+        let mut empty_val = base.clone();
+        empty_val["reranker_task_field"] = serde_json::json!("   ");
+        let empty: RetrievalConfig = serde_json::from_value(empty_val).unwrap();
+        assert_eq!(empty.reranker_task_field, Some(String::new()));
+
+        let mut zero_val = base.clone();
+        zero_val["reranker_timeout_secs"] = serde_json::json!(0);
+        let zero_timeout: RetrievalConfig = serde_json::from_value(zero_val).unwrap();
+        assert_eq!(zero_timeout.reranker_timeout_secs, 30);
+
+        let mut bad_ratio_val = base;
+        bad_ratio_val["ranking_filename_stem_min_ratio"] = serde_json::json!(2.0);
+        let bad_ratio: RetrievalConfig = serde_json::from_value(bad_ratio_val).unwrap();
+        assert!((bad_ratio.ranking_filename_stem_min_ratio - 0.05).abs() < 1e-9);
     }
 }
