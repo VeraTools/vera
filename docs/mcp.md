@@ -42,7 +42,7 @@ Results are merged by rank with a one-place head start for the main repository, 
 
 ## Runtime lifecycle
 
-`vera mcp` shares one Tokio runtime and loaded embedding provider across search, auto-indexing, worktree seeding, and background file watchers (capped at 8 active watchers, LRU-evicted). When the client closes stdin, all active watchers cancel in-flight updates cooperatively and join before exit. For local models, cached inference sessions (including the cross-encoder reranker) are evicted automatically after 15 minutes of inactivity; override with `VERA_MCP_IDLE_TIMEOUT_SECS` (`0` disables idle eviction).
+`vera mcp` shares one Tokio runtime and loaded embedding provider across search, auto-indexing, worktree seeding, and background file watchers (capped at 8 active watchers, LRU-evicted). When the client closes stdin, all active watchers cancel in-flight updates cooperatively and join before exit. For local models, cached inference sessions (including the cross-encoder reranker) are evicted automatically once unused for at least 15 minutes (checked every 15 minutes); override with `VERA_MCP_IDLE_TIMEOUT_SECS` (`0` disables idle eviction).
 
 ## Client setup
 

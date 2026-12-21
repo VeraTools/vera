@@ -16,7 +16,6 @@ use vera_core::CancellationToken;
 use vera_core::config::{IndexingConfig, InferenceBackend, VeraConfig};
 use vera_core::discovery::ExclusionMatcher;
 use vera_core::indexing::UpdateSummary;
-use vera_core::retrieval::search_service::SearchContext;
 use vera_core::storage::metadata::MetadataStore;
 
 /// Debounce interval: wait this long after the last file change before updating.
@@ -54,6 +53,7 @@ type RuntimeResolver = Arc<dyn Fn() -> Result<WatchRuntime, anyhow::Error> + Sen
 struct WatchRuntime {
     config: VeraConfig,
     backend: InferenceBackend,
+    explicit_gpu_mem_limit_mb: u64,
     provider_identity: String,
     full_text_only: bool,
 }
@@ -93,50 +93,23 @@ impl SharedEngine {
     }
 }
 
-/// The production engine: shares the process-wide Tokio runtime and cached
-/// `SearchContext` embedding provider so watchers never duplicate models or
-/// thread pools.
+/// The production engine: borrows the process-wide Tokio runtime and cached
+/// `SearchContext` embedding provider only while an update is actively running
+/// so idle watchers never pin local ONNX/GPU models past idle eviction.
 struct EmbeddingUpdateEngine {
-    context: Option<Arc<SearchContext>>,
-    fallback_provider: Option<vera_core::embedding::DynamicProvider>,
-    model_name: String,
+    backend: InferenceBackend,
+    explicit_gpu_mem_limit_mb: u64,
+    full_text_only: bool,
 }
 
 impl EmbeddingUpdateEngine {
     fn build(runtime_config: &WatchRuntime) -> Result<Self, anyhow::Error> {
-        let runtime =
-            crate::tools::runtime::shared_runtime().map_err(|err| anyhow::anyhow!(err))?;
-        if runtime_config.full_text_only {
-            return Ok(Self {
-                context: None,
-                fallback_provider: None,
-                model_name: String::new(),
-            });
-        }
-        let context = crate::tools::runtime::shared_search_context_for_watcher(
-            &runtime_config.config,
-            runtime_config.backend,
-        )?;
-        if context.embedding_provider().is_some()
-            && let Some(model_name) = context.model_name().map(str::to_string)
-        {
-            return Ok(Self {
-                context: Some(context),
-                fallback_provider: None,
-                model_name,
-            });
-        }
-        // Surface the real provider construction error when the shared context
-        // degraded to BM25-only (e.g., missing credentials or model files).
-        let (provider, model_name) =
-            runtime.block_on(vera_core::embedding::create_dynamic_provider(
-                &runtime_config.config,
-                runtime_config.backend,
-            ))?;
+        // Ensure the shared Tokio runtime is initialized up front.
+        let _ = crate::tools::runtime::shared_runtime().map_err(|err| anyhow::anyhow!(err))?;
         Ok(Self {
-            context: None,
-            fallback_provider: Some(provider),
-            model_name,
+            backend: runtime_config.backend,
+            explicit_gpu_mem_limit_mb: runtime_config.explicit_gpu_mem_limit_mb,
+            full_text_only: runtime_config.full_text_only,
         })
     }
 }
@@ -150,27 +123,50 @@ impl IncrementalUpdate for EmbeddingUpdateEngine {
     ) -> Result<UpdateSummary, anyhow::Error> {
         let runtime =
             crate::tools::runtime::shared_runtime().map_err(|err| anyhow::anyhow!(err))?;
-        if let Some(context) = &self.context
-            && let Some(provider) = context.embedding_provider()
-        {
+        if self.full_text_only {
             return runtime.block_on(
                 vera_core::indexing::update_repository_with_options_and_progress_and_cancellation(
                     repo_path,
-                    Some(provider),
+                    None::<&vera_core::embedding::DynamicProvider>,
                     config,
-                    &self.model_name,
+                    "",
                     &vera_core::indexing::UpdateOptions::default(),
                     |_| {},
                     cancel,
                 ),
             );
         }
+        let context = crate::tools::runtime::shared_search_context_for_watcher(
+            config,
+            self.backend,
+            self.explicit_gpu_mem_limit_mb,
+        )?;
+        if let Some(provider) = context.embedding_provider()
+            && let Some(model_name) = context.model_name()
+        {
+            return runtime.block_on(
+                vera_core::indexing::update_repository_with_options_and_progress_and_cancellation(
+                    repo_path,
+                    Some(provider),
+                    config,
+                    model_name,
+                    &vera_core::indexing::UpdateOptions::default(),
+                    |_| {},
+                    cancel,
+                ),
+            );
+        }
+        // Surface the real provider construction error when the shared context
+        // degraded to BM25-only (e.g., missing credentials or model files).
+        let (provider, model_name) = runtime.block_on(
+            vera_core::embedding::create_dynamic_provider(config, self.backend),
+        )?;
         runtime.block_on(
             vera_core::indexing::update_repository_with_options_and_progress_and_cancellation(
                 repo_path,
-                self.fallback_provider.as_ref(),
+                Some(&provider),
                 config,
-                &self.model_name,
+                &model_name,
                 &vera_core::indexing::UpdateOptions::default(),
                 |_| {},
                 cancel,
@@ -270,6 +266,7 @@ fn start_watching_with(
             ..VeraConfig::default()
         },
         backend: InferenceBackend::Api,
+        explicit_gpu_mem_limit_mb: 0,
         provider_identity: "test".to_string(),
         full_text_only: false,
     };
@@ -349,16 +346,22 @@ fn start_watching_with_runtime(
             };
 
             #[cfg(target_os = "linux")]
-            let created_dirs: Vec<PathBuf> = events
+            let mut created_dirs: Vec<PathBuf> = events
                 .iter()
-                .filter_map(|e| {
-                    (e.path.is_dir()
+                .filter(|e| {
+                    e.path.is_dir()
                         && !is_index_artifact(&index_dir, &e.path)
                         && !is_git_dir(&e.path)
-                        && !exclusions.is_excluded(&e.path))
-                    .then(|| e.path.clone())
+                        && !exclusions.is_excluded(&e.path)
                 })
+                .map(|e| e.path.clone())
                 .collect();
+            // When .gitignore or .veraignore changes, re-scan repo directories
+            // so newly unignored existing directories also get inotify watches.
+            #[cfg(target_os = "linux")]
+            if events.iter().any(|e| is_ignore_policy_file(&e.path)) {
+                created_dirs.push(repo_clone.clone());
+            }
 
             let mut metadata_store: Option<Option<MetadataStore>> = None;
 
@@ -534,6 +537,7 @@ fn is_ignore_policy_file(path: &Path) -> bool {
 
 fn resolve_watch_runtime() -> Result<WatchRuntime, anyhow::Error> {
     let (backend, mut config) = vera_core::config::store::resolve_runtime_backend_and_config(None);
+    let explicit_gpu_mem_limit_mb = config.embedding.gpu_mem_limit_mb;
     config.adjust_for_backend(backend);
     let model_name = match backend {
         InferenceBackend::Api => std::env::var("EMBEDDING_MODEL_ID").unwrap_or_default(),
@@ -563,18 +567,14 @@ fn resolve_watch_runtime() -> Result<WatchRuntime, anyhow::Error> {
             (String::new(), String::new())
         }
     };
-    let stable_gpu_mem_limit = if std::env::var_os("VERA_GPU_MEM_LIMIT_MB").is_some() {
-        config.embedding.gpu_mem_limit_mb
-    } else {
-        0
-    };
     let provider_identity = format!(
-        "{backend}|endpoint={endpoint}|model={model_name}|query_prefix={query_prefix}|document_prefix={document_prefix}|timeout={}|retries={}|gpu_mem_limit={stable_gpu_mem_limit}|low_vram={}",
+        "{backend}|endpoint={endpoint}|model={model_name}|query_prefix={query_prefix}|document_prefix={document_prefix}|timeout={}|retries={}|gpu_mem_limit={explicit_gpu_mem_limit_mb}|low_vram={}",
         config.embedding.timeout_secs, config.embedding.max_retries, config.embedding.low_vram,
     );
     Ok(WatchRuntime {
         config,
         backend,
+        explicit_gpu_mem_limit_mb,
         provider_identity,
         full_text_only: false,
     })
@@ -627,7 +627,12 @@ fn is_relevant_change(
     exclusions: &ExclusionMatcher,
     is_tracked: impl FnOnce() -> bool,
 ) -> bool {
-    is_ignore_policy_file(path) || !exclusions.is_excluded(path) || is_tracked()
+    (is_ignore_policy_file(path)
+        && path
+            .parent()
+            .is_some_and(|parent| !exclusions.is_excluded(parent)))
+        || !exclusions.is_excluded(path)
+        || is_tracked()
 }
 
 /// Describe a failed `watch()` call, with the remedy for the one failure mode
@@ -732,6 +737,14 @@ fn run_worker_loop(
             Err(error) => {
                 warn!(error = %error, "Failed to refresh watcher runtime configuration");
                 let Some(prev) = last_runtime.clone() else {
+                    if should_update {
+                        let (lock, cvar) = &**worker_state;
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        state.pending = true;
+                        if !state.shutdown {
+                            let _ = cvar.wait_timeout(state, Duration::from_secs(1));
+                        }
+                    }
                     continue;
                 };
                 prev
@@ -849,6 +862,7 @@ fn test_runtime() -> WatchRuntime {
     WatchRuntime {
         config: VeraConfig::default(),
         backend: InferenceBackend::Api,
+        explicit_gpu_mem_limit_mb: 0,
         provider_identity: "test".to_string(),
         full_text_only: false,
     }
@@ -1057,8 +1071,7 @@ mod tests {
         )
         .unwrap();
         let engine = EmbeddingUpdateEngine::build(&runtime).unwrap();
-        assert!(engine.context.is_none());
-        assert!(engine.fallback_provider.is_none());
+        assert!(engine.full_text_only);
         std::fs::write(&source, "pub fn updated() {}\n").unwrap();
         let summary = engine
             .update(dir.path(), &runtime.config, &CancellationToken::new())
@@ -1397,6 +1410,7 @@ mod tests {
         let runtime_a = WatchRuntime {
             config: VeraConfig::default(),
             backend: InferenceBackend::Api,
+            explicit_gpu_mem_limit_mb: 0,
             provider_identity: "model-a".to_string(),
             full_text_only: false,
         };

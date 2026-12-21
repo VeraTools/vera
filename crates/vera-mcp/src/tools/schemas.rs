@@ -73,8 +73,6 @@ fn repo_prop() -> Value {
 fn limit_prop(what: &str, default: usize) -> Value {
     serde_json::json!({
         "type": "integer",
-        "minimum": 1,
-        "maximum": 200,
         "description": format!("Maximum number of {what} (default: {default}, clamped to 1..=200)")
     })
 }
@@ -197,8 +195,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "context": {
                         "type": "integer",
-                        "minimum": 0,
-                        "maximum": 50,
                         "description": "Context lines before and after each match (default: 2, clamped to 0..=50)"
                     },
                     "scope": scope_prop(),

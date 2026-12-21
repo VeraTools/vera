@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long one freshness scan result is reused before rescanning.
@@ -20,6 +21,7 @@ const STALENESS_TTL: Duration = Duration::from_secs(30);
 const CACHE_CAPACITY: usize = 8;
 
 static CACHE: Mutex<Vec<CachedStaleness>> = Mutex::new(Vec::new());
+static INVALIDATION_GEN: AtomicU64 = AtomicU64::new(0);
 
 struct CachedStaleness {
     repo: PathBuf,
@@ -52,8 +54,12 @@ fn cached_notice(key: &Path) -> Option<Option<String>> {
 
 /// Record `notice` for `key`, replacing any entry for the same repository and
 /// dropping the least recently scanned one once [`CACHE_CAPACITY`] is reached.
-fn store_notice(key: PathBuf, notice: Option<String>) {
+/// Skips storing if an invalidation occurred since `expected_gen` was captured.
+fn store_notice(key: PathBuf, notice: Option<String>, expected_gen: u64) {
     let mut guard = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    if INVALIDATION_GEN.load(Ordering::SeqCst) != expected_gen {
+        return;
+    }
     guard.retain(|cached| cached.repo != key);
     if guard.len() >= CACHE_CAPACITY
         && let Some(oldest) = guard
@@ -76,6 +82,7 @@ fn store_notice(key: PathBuf, notice: Option<String>) {
 pub fn invalidate_repo(repo: &Path) {
     let key = cache_key(repo);
     let mut guard = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    INVALIDATION_GEN.fetch_add(1, Ordering::SeqCst);
     guard.retain(|cached| cached.repo != key);
 }
 
@@ -87,6 +94,7 @@ pub fn notice_for_repo(repo: &Path) -> Option<String> {
     if let Some(notice) = cached_notice(&key) {
         return notice;
     }
+    let scan_gen = INVALIDATION_GEN.load(Ordering::SeqCst);
 
     // Scanned without the lock: it re-hashes every tracked file, and holding
     // the lock across that would serialize unrelated repositories. A duplicate
@@ -99,7 +107,7 @@ pub fn notice_for_repo(repo: &Path) -> Option<String> {
             None
         }
     };
-    store_notice(key, notice.clone());
+    store_notice(key, notice.clone(), scan_gen);
     notice
 }
 
