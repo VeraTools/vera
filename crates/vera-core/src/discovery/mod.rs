@@ -714,14 +714,11 @@ fn discover_file(
 }
 
 fn is_non_regular_or_symlink_error(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::InvalidInput {
-        return true;
-    }
     #[cfg(unix)]
     if err.raw_os_error() == Some(libc::ELOOP) {
         return true;
     }
-    false
+    err.kind() == std::io::ErrorKind::InvalidInput
 }
 
 pub(super) struct OverrideSpec {
