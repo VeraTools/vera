@@ -30,7 +30,20 @@ pub(crate) fn describe_transport_error(error: reqwest::Error) -> String {
 /// Bound an error response body to printable ASCII, cut at 500 characters,
 /// with URLs and bearer tokens removed.
 pub(crate) fn sanitize_error_body(body: &str) -> String {
-    let truncated: String = body.chars().take(MAX_BODY_CHARS).collect();
+    sanitize_error_body_with_secrets(body, &[])
+}
+
+/// Bound an error response body to printable ASCII, cut at 500 characters,
+/// stripping any exact configured secret literals as well as URLs and tokens.
+pub(crate) fn sanitize_error_body_with_secrets(body: &str, secrets: &[&str]) -> String {
+    let mut scrubbed = body.to_string();
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if trimmed.len() >= 4 && scrubbed.contains(trimmed) {
+            scrubbed = scrubbed.replace(trimmed, "[redacted]");
+        }
+    }
+    let truncated: String = scrubbed.chars().take(MAX_BODY_CHARS).collect();
     let printable = truncated.replace(|c: char| !c.is_ascii_graphic() && c != ' ', " ");
     let sanitized = redact_secrets(printable.trim());
     if sanitized.is_empty() {
@@ -89,6 +102,15 @@ mod tests {
             "maximum input length is 8192 tokens; max_tokens=8192"
         );
         assert_eq!(sanitize_error_body(" \n "), "no details available");
+    }
+
+    #[test]
+    fn body_strips_exact_configured_secrets_echoed_in_prose() {
+        let secret = "sk-proj-very-secret-token-999";
+        let body = format!("Rejected request: unrecognized credential {secret} on account");
+        let sanitized = sanitize_error_body_with_secrets(&body, &[secret]);
+        assert!(!sanitized.contains(secret), "{sanitized}");
+        assert!(sanitized.contains("[redacted]"), "{sanitized}");
     }
 
     #[test]

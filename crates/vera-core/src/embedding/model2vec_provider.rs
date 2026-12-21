@@ -7,7 +7,7 @@ use tokio::task;
 use crate::embedding::provider::{EmbeddingError, EmbeddingProvider};
 use crate::local_models::StaticEmbeddingModel;
 
-const CANCELLABLE_BATCH_SIZE: usize = 64;
+const CANCELLABLE_BATCH_SIZE: usize = 256;
 
 pub struct Model2VecProvider {
     model: Arc<StaticModel>,
@@ -108,6 +108,15 @@ impl Model2VecProvider {
             });
         }
 
+        if vectors
+            .iter()
+            .any(|vector| !vector.iter().all(|value| value.is_finite()))
+        {
+            return Err(EmbeddingError::ResponseError {
+                message: format!("{label} returned non-finite embedding values"),
+            });
+        }
+
         Ok(vectors)
     }
 }
@@ -128,20 +137,70 @@ impl EmbeddingProvider for Model2VecProvider {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-
-        let batch_size = self.batch_size.clamp(1, CANCELLABLE_BATCH_SIZE);
-        let mut vectors = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(batch_size) {
-            if cancel.is_cancelled() {
-                return Err(EmbeddingError::Cancelled);
-            }
-            vectors.extend(self.encode_batch(batch).await?);
-        }
         if cancel.is_cancelled() {
             return Err(EmbeddingError::Cancelled);
         }
 
-        Ok(vectors)
+        let model = Arc::clone(&self.model);
+        let texts = texts.to_vec();
+        let max_length = self.max_length;
+        let expected_dim = self.dim;
+        let label = self.label;
+        let chunk_size = self.batch_size.clamp(1, CANCELLABLE_BATCH_SIZE);
+        let cancel = cancel.clone();
+
+        task::spawn_blocking(move || {
+            let mut all_vectors = Vec::with_capacity(texts.len());
+            for chunk in texts.chunks(chunk_size) {
+                if cancel.is_cancelled() {
+                    return Err(EmbeddingError::Cancelled);
+                }
+                let vectors = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.encode_with_args(chunk, Some(max_length), chunk.len().max(1))
+                }))
+                .map_err(|_| EmbeddingError::ResponseError {
+                    message: format!("{label} tokenization failed"),
+                })?;
+
+                if vectors.len() != chunk.len() {
+                    return Err(EmbeddingError::ResponseError {
+                        message: format!(
+                            "{label} returned {} vectors for {} inputs",
+                            vectors.len(),
+                            chunk.len()
+                        ),
+                    });
+                }
+                if let Some(bad_dim) = vectors
+                    .iter()
+                    .map(Vec::len)
+                    .find(|&dim| dim != expected_dim)
+                {
+                    return Err(EmbeddingError::ResponseError {
+                        message: format!(
+                            "{label} returned {bad_dim}-dim vectors, expected {expected_dim}"
+                        ),
+                    });
+                }
+                if vectors
+                    .iter()
+                    .any(|vector| !vector.iter().all(|value| value.is_finite()))
+                {
+                    return Err(EmbeddingError::ResponseError {
+                        message: format!("{label} returned non-finite embedding values"),
+                    });
+                }
+                all_vectors.extend(vectors);
+            }
+            if cancel.is_cancelled() {
+                return Err(EmbeddingError::Cancelled);
+            }
+            Ok(all_vectors)
+        })
+        .await
+        .map_err(|err| EmbeddingError::ConnectionError {
+            message: format!("{label} worker failed: {err}"),
+        })?
     }
 
     fn expected_dim(&self) -> Option<usize> {

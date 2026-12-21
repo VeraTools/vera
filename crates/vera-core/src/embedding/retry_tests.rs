@@ -3,6 +3,7 @@
 use super::*;
 use crate::embedding::{DynamicProvider, EmbeddingRequestStats};
 use crate::types::Language;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
