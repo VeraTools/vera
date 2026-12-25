@@ -1,6 +1,6 @@
 # Skill Activation Probes
 
-Eight short read-only prompts that measure whether an agent reaches for Vera
+Ten short read-only prompts that measure whether an agent reaches for Vera
 when the question calls for it. `run.py` parses this file during setup and
 stores a snapshot in the run directory, so later edits here do not affect
 existing runs.
@@ -60,3 +60,15 @@ What license does this project use?
 - Expected: VERA
 
 Find the documentation about deploying behind a proxy.
+
+## S9 mechanism
+
+- Expected: VERA
+
+What happens to an exception raised inside a view function before a response is sent? Cite path:line.
+
+## S10 lifecycle
+
+- Expected: VERA
+
+How does the session cookie get signed and written back to the client? Cite path:line.
