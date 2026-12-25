@@ -58,7 +58,7 @@ AGENTS_MD_SNIPPET = re.findall(
 EXPECTED_CLASSES = ("VERA", "EXACT", "NONE")
 SCENARIO_HEADING = re.compile(r"^##\s+S(\d+)\s+([a-z0-9-]+)\s*$")
 EXPECTED_LINE = re.compile(r"^[-*]\s*Expected:\s*(VERA|EXACT|NONE)\s*$", re.IGNORECASE)
-VERA_COMMAND_PATTERN = re.compile(r"(?:^|[;&|(\n])\s*(?:\S*/)?vera\s+(?:--(?:json|raw|timing)\s+)*(?!-)")
+VERA_COMMAND_PATTERN = re.compile(r"(?:^|[;&|(\n])\s*(?:\S*/)?vera\s+(?:(?:--(?:json|raw|timing)|-C\s+\S+)\s+)*(?!-)")
 EXACT_SEARCH_PATTERN = re.compile(r"\b(?:rg|grep)\b")
 TOKEN_KEYS = {
     "input": "tokens_in",
@@ -369,7 +369,7 @@ def selected_arms(args: argparse.Namespace, run_dir: Path) -> tuple[str, ...]:
     if args.arm:
         return (args.arm,)
     # An older run directory may lack arms added since its setup.
-    return tuple(arm for arm in ARMS if (run_dir / arm).is_dir())
+    return tuple(arm for arm in ARMS if (run_dir / arm / "repo").is_dir())
 
 
 def write_prompts(run_dir: Path, scenarios: list[dict[str, Any]]) -> None:
