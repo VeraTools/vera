@@ -1146,3 +1146,65 @@ async fn dynamic_and_cached_providers_expose_api_stats_and_local_hooks_default_t
         serde_json::json!({"requests": 1, "retries": 0, "timeouts": 0, "failed_batches": 0})
     );
 }
+
+const RATE_LIMIT_BODY: &str = r#"{"error":{"message":"HTTP 429: You exceeded your rate limits for `Qwen/Qwen3-Embedding-8B`. Retry the request after 2 sec.","code":429}}"#;
+
+#[tokio::test]
+async fn api_batches_stay_under_the_request_byte_limit() {
+    let server = MockApi::start(|_, _| Reply::Success).await;
+    let provider = server.provider(0);
+    let mut chunks = chunks(12);
+    for chunk in &mut chunks[2..11] {
+        chunk.content = "x".repeat(API_BATCH_BYTES / 4);
+    }
+    chunks[11].content = "y".repeat(API_BATCH_BYTES * 2);
+    let output = embed_chunks_concurrent(&provider, &chunks, 128, 1, 0)
+        .await
+        .unwrap();
+    assert_output_order(&output, &chunks);
+    let inputs = server.inputs();
+    assert!(inputs.len() < chunks.len());
+    for input in &inputs {
+        let bytes: usize = input.iter().map(String::len).sum();
+        assert!(bytes <= API_BATCH_BYTES || input.len() == 1);
+    }
+    assert_eq!(inputs.last().unwrap().len(), 1);
+
+    let texts: Vec<_> = chunks.iter().map(|c| c.content.clone()).collect();
+    let vectors = embed_texts_resilient(&provider, &texts, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        vectors,
+        texts.iter().map(|t| vector_for(t)).collect::<Vec<_>>()
+    );
+    assert!(server.inputs().len() > inputs.len() + 1);
+}
+
+#[tokio::test]
+async fn persistent_rate_limits_halve_the_requeued_batch_within_bounds() {
+    // A request above the provider's rate window never succeeds as sent.
+    for (limit, succeeds) in [(4, true), (2, true), (1, false)] {
+        let server = MockApi::start(move |input, _| {
+            if input.len() > limit {
+                Reply::Error {
+                    status: "429 Too Many Requests",
+                    retry_after: None,
+                    body: RATE_LIMIT_BODY,
+                }
+            } else {
+                Reply::Success
+            }
+        })
+        .await;
+        let provider = server.provider(0);
+        let chunks = chunks(8);
+        let result = embed_chunks_concurrent(&provider, &chunks, 8, 1, 0).await;
+        if succeeds {
+            assert_output_order(&result.unwrap(), &chunks);
+        } else {
+            assert!(matches!(result, Err(EmbeddingError::RateLimitError { .. })));
+        }
+        assert!(server.inputs().iter().all(|input| input.len() >= 2));
+    }
+}
