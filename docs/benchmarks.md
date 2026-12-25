@@ -74,6 +74,22 @@ How to read it:
 - **Query architecture.** Both answer in single-digit milliseconds at the median inside the benchmark runner. Semble searches vectors resident in memory inside a long-lived process; Vera memory-maps its `.vera/` files on disk so a fresh CLI invocation does not have to load vectors into RAM first (Vera p95 query latency: `59 ms`).
 - **Timing caveat.** The Vera 2.0.1 row is the median of three full runs on 2026-10-09 on an AMD Ryzen 7 9800X3D (local `potion-code-16M-v2`, no reranker, indexes rebuilt each run). The Semble 0.5.5 row comes from the 2026-08-23 comparison and was not re-timed on that CPU, so the timing columns are reference points rather than a same-host race.
 
+### Vera, ColGREP and zvec-grep (December 2026)
+
+All 63 repositories and 1,251 tasks, same checkouts, one CLI call per query on a CPU. Every tool is scored on file matches in the top 10 with graded nDCG, so these rows are not directly comparable with the table above, which also checks Vera's line ranges.
+
+| Tool | nDCG@10 | Symbol lookup | Intent | Cross-file | First hit relevant | Recall@5 | Query p50 | Index time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ColGREP 1.8.5 | 0.844 | 0.936 | **0.843** | 0.793 | 0.722 | **0.924** | 150 ms | 1,054 s |
+| Vera 3.0, Blink Code (default) | 0.843 | 0.959 | 0.829 | 0.802 | **0.727** | 0.918 | 74 ms | 24 s |
+| Vera 3.0, Potion Code v2 | 0.842 | **0.960** | 0.825 | **0.805** | **0.727** | 0.922 | 84 ms | 17 s |
+| zvec-grep 0.3.1, Potion Code v2 | 0.792 | 0.923 | 0.778 | 0.742 | 0.651 | 0.874 | 483 ms | 230 s |
+
+- **Vera and ColGREP tie.** The nDCG difference is -0.002 (95% interval -0.016 to +0.013, resampling repositories). ColGREP is ahead on intent queries, Vera on symbol lookups.
+- **Both beat zvec-grep.** Vera leads by 0.051 (+0.031 to +0.071).
+- **The tuning subset flatters Vera slightly.** On the 16 subset repositories Vera leads ColGREP by about 0.02; on the other 47 it trails by about 0.01. Both gaps are within the noise.
+- **Timing is approximate.** Other jobs were running on the Ryzen 7 9800X3D, and query times include process start-up. ColGREP ran with `--force-cpu --code-only`, zvec-grep in direct mode. One zvec-grep query failed and scored zero.
+
 ### Subset and independent contamination check
 
 | Task set | Vera 2.0.1 | Semble 0.5.5 |

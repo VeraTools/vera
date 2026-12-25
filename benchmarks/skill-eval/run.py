@@ -25,13 +25,19 @@ VARIANTS_ROOT = Path(__file__).resolve().parent / "variants"
 SCENARIOS_FILE = Path(__file__).resolve().parent / "scenarios.md"
 VERA_BINARY = REPO_ROOT / "target" / "release" / "vera"
 RUNS_ROOT = Path.home() / ".cache" / "skill-eval"
-ARMS = ("bare", "snippet", "skill", "both", "skill-v2")
-SNIPPET_ARMS = ("snippet", "both")
-SKILL_ARMS = ("skill", "both", "skill-v2")
+ARMS = ("bare", "snippet", "skill", "both", "skill-v2", "skill-v3", "skill-v4", "both-v3", "both-v4")
+SNIPPET_ARMS = ("snippet", "both", "both-v3", "both-v4")
+SKILL_ARMS = ("skill", "both", "skill-v2", "skill-v3", "skill-v4", "both-v3", "both-v4")
 # Arms whose skill body comes from a candidate rewrite instead of the shipped
 # skill. The variant directory holds only the files that differ; everything
 # else is copied from the shipped skill so the arms differ by one file.
-VARIANT_ARMS = {"skill-v2": "skill-v2"}
+VARIANT_ARMS = {
+    "skill-v2": "skill-v2",
+    "skill-v3": "skill-v3",
+    "both-v3": "skill-v3",
+    "skill-v4": "skill-v4",
+    "both-v4": "skill-v4",
+}
 
 PROMPT_HEADER = """Answer the question about the codebase in the current directory.
 
@@ -40,33 +46,19 @@ Cite evidence as path:line. Be concise.
 
 """
 
-# Verbatim copy of AGENTS_MD_SNIPPET from crates/vera-cli/src/commands/agent.rs.
 # `vera agent install` only writes this snippet through an interactive prompt,
-# so the harness embeds the constant instead of invoking the installer for it.
-AGENTS_MD_SNIPPET = r"""## Code Search
-
-<!-- vera:begin -->
-
-Use Vera before opening many files or running broad text search when you need to find where logic lives or how a feature works.
-
-- `vera search "query"` for semantic code search. Describe behavior: "JWT validation", not "auth". If one phrasing misses, try 2-3 varied queries or add `--intent "goal"`.
-- `vera search ... --changed`, `--since <rev>`, or `--base <rev>` when the task is limited to modified files or a PR diff
-- `vera grep "pattern"` for exact text or regex in indexed files
-- `vera structural definitions <symbol>`, `vera structural env <NAME>`, `vera structural routes`, or `vera structural impls <symbol>` for common structural tasks and explicit type relationships
-- `vera explain-path path/to/file` to explain why a file is or is not indexed
-- `vera references <symbol>` for callers and `vera references <symbol> --callees` for callees
-- `vera overview` for a project summary (languages, entry points, hotspots). Add `--changed`, `--since <rev>`, or `--base <rev>` to scope it to modified files.
-- `vera stats --json` for index health, including tree-sitter error, parse-failure, and Tier 0 fallback counts
-- `vera search --deep "query"` for RAG-fusion query expansion + merged ranking
-- Narrow `vera search` or `vera grep` with `--lang`, `--path`, `--type`, or `--scope docs`
-- `vera watch .` to auto-update the index, or `vera update .` after edits (`vera index .` if `.vera/` is missing)
-- For detailed usage, query patterns, and troubleshooting, read the Vera skill file installed by `vera agent install`
-<!-- vera:end -->
-"""
+# so the harness reads the constant instead of invoking the installer for it.
+AGENT_COMMAND = REPO_ROOT / "crates" / "vera-cli" / "src" / "commands" / "agent.rs"
+AGENTS_MD_SNIPPET = re.findall(
+    r'^const AGENTS_MD_SNIPPET: &str = r#"(.*?)"#;',
+    AGENT_COMMAND.read_text(encoding="utf-8"),
+    re.DOTALL | re.MULTILINE,
+)[0]
 
 EXPECTED_CLASSES = ("VERA", "EXACT", "NONE")
 SCENARIO_HEADING = re.compile(r"^##\s+S(\d+)\s+([a-z0-9-]+)\s*$")
 EXPECTED_LINE = re.compile(r"^[-*]\s*Expected:\s*(VERA|EXACT|NONE)\s*$", re.IGNORECASE)
+VERA_COMMAND_PATTERN = re.compile(r"(?:^|[;&|(\n])\s*(?:\S*/)?vera\s+(?!--)")
 EXACT_SEARCH_PATTERN = re.compile(r"\b(?:rg|grep)\b")
 TOKEN_KEYS = {
     "input": "tokens_in",
@@ -90,7 +82,7 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument(
         "--setup-only",
         action="store_true",
-        help="Create the four arms and the shared index, without agent runs",
+        help="Create the arms and the shared index, without agent runs",
     )
     mode.add_argument("--run", type=Path, metavar="RUN_DIR", help="Run agents in an existing run")
     mode.add_argument(
@@ -100,7 +92,7 @@ def parse_args() -> argparse.Namespace:
         help="Parse existing JSONL outputs and write results.json",
     )
     parser.add_argument(
-        "--scenarios", type=int, metavar="N", help="Use only the first N scenarios (1-8)"
+        "--scenarios", type=int, metavar="N", help="Use only the first N scenarios (1-10)"
     )
     parser.add_argument("--scenario", type=int, metavar="N", help="Use only scenario N")
     parser.add_argument("--arm", choices=ARMS, help="Use only one arm")
@@ -440,6 +432,10 @@ def run_cell(
                     "--cwd",
                     str(repo_dir),
                     "--disable-builtin-skills",
+                    # The built-in search tools outrank any skill, so every arm
+                    # searches through the shell, where rg and vera compete.
+                    "--remove-tools",
+                    "Script,Grep,Glob",
                     "--auto",
                     "medium",
                     "-o",
@@ -604,7 +600,7 @@ def parse_jsonl(path: Path, run_meta: Path | None = None) -> dict[str, Any]:
         commands = list(dict.fromkeys(c.strip() for c in iter_commands(event)))
         for command in commands:
             lowered = command.lower()
-            if lowered.startswith("vera ") or lowered == "vera":
+            if VERA_COMMAND_PATTERN.search(lowered):
                 vera_calls += 1
             elif EXACT_SEARCH_PATTERN.search(lowered):
                 exact_calls += 1
@@ -724,7 +720,11 @@ def analyze_run(
                 "wall_s_mean": mean([r["wall_s"] or 0.0 for r in ok]),
                 "runs": runs,
             }
-        total_tokens = [r["tokens_in"] + r["tokens_out"] for r in ok_reps]
+        # The agent reports cached prompt tokens apart from `tokens_in`.
+        total_tokens = [
+            r["tokens_in"] + r["cache_read"] + r["cache_creation"] + r["tokens_out"]
+            for r in ok_reps
+        ]
         result["arms"][arm] = {
             "cells_scored": cells_scored,
             "cells_matched": cells_matched,
