@@ -76,7 +76,7 @@ How to read it:
 
 ### Vera, ColGREP and zvec-grep (December 2026)
 
-All 63 repositories and 1,251 tasks, same checkouts, one CLI call per query on a CPU. Every tool is scored on file matches in the top 10 with graded nDCG, so these rows are not directly comparable with the table above, which also checks Vera's line ranges.
+All 63 repositories and 1,251 tasks, same checkouts, one CLI call per query on a CPU. Every tool is scored on file matches in the top 10 with graded nDCG, so these rows are not directly comparable with the table above, which also checks Vera's line ranges. "First hit relevant" is the share of queries whose top result is a relevant file.
 
 | Tool | nDCG@10 | Symbol lookup | Intent | Cross-file | First hit relevant | Recall@5 | Query p50 | Index time |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -85,8 +85,8 @@ All 63 repositories and 1,251 tasks, same checkouts, one CLI call per query on a
 | Vera 3.0, Potion Code v2 | 0.842 | **0.960** | 0.825 | **0.805** | **0.727** | 0.922 | 84 ms | 17 s |
 | zvec-grep 0.3.1, Potion Code v2 | 0.792 | 0.923 | 0.778 | 0.742 | 0.651 | 0.874 | 483 ms | 230 s |
 
-- **Vera and ColGREP tie.** The nDCG difference is -0.002 (95% interval -0.016 to +0.013, resampling repositories). ColGREP is ahead on intent queries, Vera on symbol lookups.
-- **Both beat zvec-grep.** Vera leads by 0.051 (+0.031 to +0.071).
+- **Vera and ColGREP tie.** With Blink Code the nDCG difference is -0.002 (95% interval -0.016 to +0.013, resampling repositories). ColGREP is ahead on intent queries, Vera on symbol lookups.
+- **Both beat zvec-grep.** With Blink Code, Vera leads by 0.051 (+0.031 to +0.071). Potion Code gives nearly the same differences.
 - **The tuning subset flatters Vera slightly.** On the 16 subset repositories Vera leads ColGREP by about 0.02; on the other 47 it trails by about 0.01. Both gaps are within the noise.
 - **Timing is approximate.** Other jobs were running on the Ryzen 7 9800X3D, and query times include process start-up. ColGREP ran with `--force-cpu --code-only`, zvec-grep in direct mode. One zvec-grep query failed and scored zero.
 

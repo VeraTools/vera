@@ -78,11 +78,12 @@ Running with no mode performs setup, the sweep, and analysis sequentially. Usefu
 - `--arm NAME` / `--scenario N`: restrict to one arm or one scenario (smoke tests).
 - `--reps N`: repetitions per (arm, scenario) cell (default 2).
 - `--model` / `--effort`: droid lane (defaults `kimi-k3`, `medium`). Transcripts are named `sNN.<model>-<effort>.r<k>.jsonl`, so lanes can share a run directory.
+- Start a new run directory after changing the harness; `--run` reuses finished transcripts.
 - `--force`: re-run completed cells (default: skip cells with a successful transcript).
 
 ## Scoring
 
-Each repetition is classified from its stream transcript: `vera` (a shell command that runs `vera`, also after `cd … &&`), `exact` (an `rg`/`grep` command), or `none`. A repetition matches its scenario's expected class accordingly; a cell matches when at least half of its successful repetitions match. The report shows per-cell match rate, mean tokens in/out (cached input included), and mean wall seconds, plus per-arm activation appropriateness (fraction of cells matching) and mean total tokens per run.
+Each repetition is classified from its stream transcript: `vera` (a shell command that runs `vera`, also after `cd … &&`), `exact` (an `rg`/`grep` command), or `none`. A repetition matches its scenario's expected class accordingly; a cell matches when at least half of its successful repetitions match. The report shows per-cell match rate, mean uncached input and output tokens, and mean wall seconds, plus per-arm activation appropriateness (fraction of cells matching) and mean total tokens per run, which does include cached input.
 
 ## Limitations
 

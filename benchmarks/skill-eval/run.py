@@ -58,7 +58,7 @@ AGENTS_MD_SNIPPET = re.findall(
 EXPECTED_CLASSES = ("VERA", "EXACT", "NONE")
 SCENARIO_HEADING = re.compile(r"^##\s+S(\d+)\s+([a-z0-9-]+)\s*$")
 EXPECTED_LINE = re.compile(r"^[-*]\s*Expected:\s*(VERA|EXACT|NONE)\s*$", re.IGNORECASE)
-VERA_COMMAND_PATTERN = re.compile(r"(?:^|[;&|(\n])\s*(?:\S*/)?vera\s+(?!--)")
+VERA_COMMAND_PATTERN = re.compile(r"(?:^|[;&|(\n])\s*(?:\S*/)?vera\s+(?:--(?:json|raw|timing)\s+)*(?!-)")
 EXACT_SEARCH_PATTERN = re.compile(r"\b(?:rg|grep)\b")
 TOKEN_KEYS = {
     "input": "tokens_in",
@@ -365,8 +365,11 @@ def select_scenarios(stored: list[dict[str, Any]], args: argparse.Namespace) -> 
     return scenarios
 
 
-def selected_arms(args: argparse.Namespace) -> tuple[str, ...]:
-    return (args.arm,) if args.arm else ARMS
+def selected_arms(args: argparse.Namespace, run_dir: Path) -> tuple[str, ...]:
+    if args.arm:
+        return (args.arm,)
+    # An older run directory may lack arms added since its setup.
+    return tuple(arm for arm in ARMS if (run_dir / arm).is_dir())
 
 
 def write_prompts(run_dir: Path, scenarios: list[dict[str, Any]]) -> None:
@@ -787,7 +790,7 @@ def main() -> None:
     if args.analyze is not None:
         run_dir = args.analyze.resolve()
         scenarios = select_scenarios(load_setup(run_dir)["scenarios"], args)
-        analyze_run(run_dir, scenarios, selected_arms(args), args.model, args.effort)
+        analyze_run(run_dir, scenarios, selected_arms(args, run_dir), args.model, args.effort)
         return
     if args.run is not None:
         run_dir = args.run.resolve()
@@ -798,7 +801,7 @@ def main() -> None:
         if args.setup_only:
             return
     scenarios = select_scenarios(stored, args)
-    arms = selected_arms(args)
+    arms = selected_arms(args, run_dir)
     run_agents(run_dir, scenarios, arms, args.model, args.effort, args.reps, args.force)
     analyze_run(run_dir, scenarios, arms, args.model, args.effort)
 
