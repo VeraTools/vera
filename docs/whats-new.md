@@ -2,6 +2,10 @@
 
 Release notes from v1.0 onward, newest first. Current benchmark results are on the [benchmarks page](benchmarks.md), and every command is described in the [feature guide](features.md). Upgrading from 2.x? Read the [v3 migration guide](migration-v3.md). Upgrading from 1.x? Read the [v2 migration guide](migration-v2.md) first.
 
+## v3.0.1
+
+- Indexing large repositories through an embedding API is more reliable. Some endpoints apply the model's 32K-token context to the whole request, so batches of long chunks were rate limited or refused on every attempt and the index failed. Vera now limits each request to about 80 KB of text in addition to `embedding.batch_size`. If a batch still exhausts its rate-limit retries, Vera resends it as two smaller requests. Existing indexes stay valid.
+
 ## v3.0.0
 
 Breaking changes and upgrade notes:

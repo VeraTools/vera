@@ -27,7 +27,7 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 
 | Name | Default | What it does |
 |---|---:|---|
-| `embedding.batch_size` | 128 API | Number of inputs in an embedding request. |
+| `embedding.batch_size` | 128 API | Maximum number of inputs in an embedding request. API requests are also limited to about 80 KB of text; a single longer input is sent on its own. |
 | `embedding.max_concurrent_requests` | 8 API | Maximum concurrent embedding requests. |
 | `embedding.max_in_flight_inputs` | 256 | Bounds active embedding inputs across requests; with API defaults this sends two 128-input requests at a time. |
 | `embedding.timeout_secs` | 120 | Embedding request timeout. |

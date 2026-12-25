@@ -129,6 +129,13 @@ pub trait EmbeddingProvider: Send + Sync {
         None
     }
 
+    /// Return the most input bytes to send in one request.
+    ///
+    /// `None` means only the input count limits a batch.
+    fn max_batch_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Like `embed_batch`, but aborts between sub-batches if `cancel` is fired.
     ///
     /// The default implementation ignores the token and delegates to `embed_batch`.
@@ -858,6 +865,10 @@ impl EmbeddingProvider for OpenAiProvider {
     fn max_batch_size(&self) -> Option<usize> {
         provider_batch_limit(&self.config)
     }
+
+    fn max_batch_bytes(&self) -> Option<usize> {
+        Some(API_BATCH_BYTES)
+    }
 }
 
 impl OpenAiProvider {
@@ -1189,11 +1200,20 @@ impl<P: EmbeddingProvider> EmbeddingProvider for CachedEmbeddingProvider<P> {
     fn max_batch_size(&self) -> Option<usize> {
         self.inner.max_batch_size()
     }
+
+    fn max_batch_bytes(&self) -> Option<usize> {
+        self.inner.max_batch_bytes()
+    }
 }
 
 // ── Batch embedding orchestrator ─────────────────────────────────────
 
 const TRUNCATED_EMBEDDING_MARKER: &str = "\n\n[truncated for embedding]";
+
+/// Input bytes per API request. Some endpoints apply the model's context length
+/// (32K tokens for common embedding models) to the whole request, not to each
+/// input. Code averages about four bytes per token, so this leaves headroom.
+const API_BATCH_BYTES: usize = 80_000;
 
 fn provider_batch_limit(config: &EmbeddingProviderConfig) -> Option<usize> {
     let base_url = config.base_url.to_ascii_lowercase();
@@ -1231,6 +1251,32 @@ fn effective_batch_size<P: EmbeddingProvider>(provider: &P, configured_batch_siz
         }
         _ => configured_batch_size,
     }
+}
+
+/// Group items in order, closing a batch at `batch_size` items or before it
+/// would exceed the provider's byte limit. An oversized item is sent alone.
+fn pack_batches<P: EmbeddingProvider>(
+    provider: &P,
+    items: Vec<EmbeddingBatchItem>,
+    batch_size: usize,
+) -> Vec<Vec<EmbeddingBatchItem>> {
+    let max_bytes = provider.max_batch_bytes().unwrap_or(usize::MAX);
+    let mut batches: Vec<Vec<EmbeddingBatchItem>> = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = item.text.len();
+        match batches.last_mut() {
+            Some(batch) if batch.len() < batch_size && bytes.saturating_add(len) <= max_bytes => {
+                bytes += len;
+                batch.push(item);
+            }
+            _ => {
+                bytes = len;
+                batches.push(vec![item]);
+            }
+        }
+    }
+    batches
 }
 
 fn retry_limit_for_error(error: &EmbeddingError, configured_retries: u32) -> u32 {
@@ -1488,8 +1534,8 @@ pub async fn embed_texts_resilient<P: EmbeddingProvider>(
         })
         .collect();
     let mut completed = Vec::with_capacity(texts.len());
-    for batch in items.chunks(effective_batch_size(provider, texts.len())) {
-        let mut batch = batch.to_vec();
+    let batch_size = effective_batch_size(provider, texts.len());
+    for mut batch in pack_batches(provider, items, batch_size) {
         embed_batch_resilient(provider, &mut batch, &mut completed, cancel, false).await?;
     }
     completed.sort_by_key(|(index, _, _)| *index);
@@ -1658,31 +1704,19 @@ where
     let batch_size = effective_batch_size(provider, batch_size);
     let max_concurrent = max_concurrent.max(1);
     let total = chunks.len();
-    let total_batches = total.div_ceil(batch_size);
-
-    debug!(
-        total_chunks = total,
-        batch_size, total_batches, max_concurrent, "starting concurrent embedding"
-    );
 
     let mut indexed_chunks: Vec<(usize, &Chunk)> = chunks.iter().enumerate().collect();
     indexed_chunks.sort_by_key(|(_, c)| c.content.len());
 
     let body_budget = budget_after_prefix(max_chunk_bytes, document_prefix_overhead(provider));
 
-    let mut batch_inputs: Vec<Vec<EmbeddingBatchItem>> = indexed_chunks
-        .chunks(batch_size)
-        .map(|batch| {
-            batch
-                .iter()
-                .map(|(orig_idx, chunk)| EmbeddingBatchItem {
-                    original_index: *orig_idx,
-                    chunk_id: chunk.id.clone(),
-                    text: provider
-                        .prepare_document_text(&chunk_to_embedding_text(chunk, body_budget)),
-                    truncation_attempts: 0,
-                })
-                .collect()
+    let mut items: Vec<EmbeddingBatchItem> = indexed_chunks
+        .iter()
+        .map(|(orig_idx, chunk)| EmbeddingBatchItem {
+            original_index: *orig_idx,
+            chunk_id: chunk.id.clone(),
+            text: provider.prepare_document_text(&chunk_to_embedding_text(chunk, body_budget)),
+            truncation_attempts: 0,
         })
         .collect();
 
@@ -1692,7 +1726,6 @@ where
     let mut keys = Vec::new();
     if let Some(checkpoint) = checkpoint {
         keys.resize(total, [0; 32]);
-        let items: Vec<_> = batch_inputs.into_iter().flatten().collect();
         let lookup_keys: Vec<_> = items
             .iter()
             .map(|item| {
@@ -1719,8 +1752,14 @@ where
         if done_count > 0 {
             on_progress(done_count, total);
         }
-        batch_inputs = misses.chunks(batch_size).map(<[_]>::to_vec).collect();
+        items = misses;
     }
+    let batch_inputs = pack_batches(provider, items, batch_size);
+    let total_batches = batch_inputs.len();
+    debug!(
+        total_chunks = total,
+        batch_size, total_batches, max_concurrent, "starting concurrent embedding"
+    );
 
     let mut pending: VecDeque<_> = batch_inputs
         .into_iter()
@@ -1798,6 +1837,14 @@ where
                 {
                     batch.requeues += 1;
                     batch.delay = provider.requeue_delay(batch.requeues, &error);
+                    // The request itself may exceed the rate window, so resend
+                    // it as two smaller ones.
+                    if matches!(error, EmbeddingError::RateLimitError { .. })
+                        && batch.items.len() > 1
+                    {
+                        let items = batch.items.split_off(batch.items.len() / 2);
+                        pending.push_back(PendingBatch { items, ..batch });
+                    }
                     pending.push_back(batch);
                 } else {
                     terminal_error = Some(error);

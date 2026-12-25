@@ -124,6 +124,16 @@ impl EmbeddingProvider for DynamicProvider {
         }
     }
 
+    fn max_batch_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Api(p) => p.max_batch_bytes(),
+            Self::Local(p) => p.max_batch_bytes(),
+            Self::Model2Vec(p) => p.max_batch_bytes(),
+            #[cfg(test)]
+            Self::Stub(p) => p.max_batch_bytes(),
+        }
+    }
+
     async fn embed_batch_cancellable(
         &self,
         texts: &[String],
