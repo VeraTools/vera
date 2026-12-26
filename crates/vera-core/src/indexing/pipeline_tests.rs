@@ -58,7 +58,7 @@ async fn rst_includes_are_cited_at_their_real_file_and_line() {
     let files = [
         (
             "docs/changes.rst",
-            "Changes\n=======\n\n.. toctree::\n\n   other\n\nSee :doc:`the\nguide </guide>`.\n\n.. include:: ../CHANGES.rst\n\nafter the include\n".to_string(),
+            "Changes\n=======\n\n.. toctree::\n\n   other\n\nSee :doc:`the\nguide </guide>`.\n\n.. include:: ../CHANGES.rst\n\nafter the include\n\n.. include:: note.rst.inc\n".to_string(),
         ),
         ("CHANGES.rst", changelog),
         ("docs/note.rst.inc", "narwhal fragment\n".to_string()),
@@ -1248,4 +1248,38 @@ async fn successful_index_publishes_hashes_and_freshness() {
             .unwrap()
             .is_some()
     );
+}
+
+/// `vera doctor` must not call an index healthy when search cannot use it.
+#[tokio::test]
+async fn health_check_covers_vectors_and_interrupted_updates() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("lib.rs"), "fn stable() {}\n").unwrap();
+    index_repository(
+        root.path(),
+        &MockProvider::new(8),
+        &default_config(),
+        "mock-model",
+    )
+    .await
+    .unwrap();
+    let check = || crate::indexing::check_index_health(root.path());
+    check().unwrap();
+
+    let dir = index_dir(root.path());
+    let metadata = MetadataStore::open(&dir.join("metadata.db")).unwrap();
+    metadata.set_index_meta("index_complete", "0").unwrap();
+    assert!(check().unwrap_err().to_string().contains("vera update"));
+    metadata.set_index_meta("index_complete", "1").unwrap();
+    check().unwrap();
+
+    let vectors = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "f32"))
+        .unwrap();
+    fs::write(&vectors, [0u8; 3]).unwrap();
+    assert!(check().unwrap_err().to_string().contains("--replace"));
+    fs::remove_file(dir.join("vectors.db")).unwrap();
+    assert!(check().unwrap_err().to_string().contains("--replace"));
 }

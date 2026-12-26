@@ -62,10 +62,10 @@ A `vera update` was interrupted. Vera refuses to read the partial index. Run `ve
 
 ### Index is damaged
 
-Search errors and `vera doctor` say so when the files in `.vera/` cannot be read, for example after a full disk or a crash. Rebuild from the repository root:
+Search errors and `vera doctor` say so when files in `.vera/` are corrupted, for example after a full disk or a crash. Rebuild from the repository root:
 
 ```bash
-vera index . --replace
+vera index . --replace   # add --full-text-only for a keyword-only index
 ```
 
 ### Index format version mismatch

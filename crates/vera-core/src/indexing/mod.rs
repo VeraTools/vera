@@ -53,18 +53,32 @@ pub(crate) fn usable_index_exists_under_lock(repo_root: &std::path::Path) -> boo
     usable_index_exists_inner(repo_root, true)
 }
 
-/// Fail, naming the command that fixes it, when files of the index at
-/// `repo_root` are damaged. Reads both databases in full.
+/// Fail, naming the command that fixes it, when the index at `repo_root` is
+/// damaged or an update of it was interrupted. Reads both databases in full.
 pub fn check_index_health(repo_root: &std::path::Path) -> anyhow::Result<()> {
+    use crate::storage::{damaged_index_error, sqlite_file_is_intact};
+
     let dir = index_dir(repo_root);
     let metadata = dir.join("metadata.db");
-    crate::storage::metadata::MetadataStore::open_existing(&metadata)?;
-    let vectors = dir.join("vectors.db");
-    if !crate::storage::sqlite_file_is_intact(&metadata)
-        || (vectors.is_file() && !crate::storage::sqlite_file_is_intact(&vectors))
+    let store = crate::storage::metadata::MetadataStore::open_existing(&metadata)?;
+    if !sqlite_file_is_intact(&metadata)
         || crate::storage::bm25::Bm25Index::open_existing(&dir.join("bm25")).is_err()
     {
-        return Err(crate::storage::damaged_index_error(&metadata));
+        return Err(damaged_index_error(&metadata));
+    }
+    freshness::ensure_index_complete_with_store(&dir, &store)?;
+    if pipeline::store_is_full_text_only(&store)? {
+        return Ok(());
+    }
+    let vectors = dir.join("vectors.db");
+    let dim = store
+        .get_index_meta("embedding_dim")?
+        .and_then(|dim| dim.parse().ok());
+    if let Some(dim) = dim
+        && (!sqlite_file_is_intact(&vectors)
+            || crate::storage::vector::VectorStore::open_existing_readonly(&vectors, dim).is_err())
+    {
+        return Err(damaged_index_error(&vectors));
     }
     Ok(())
 }
