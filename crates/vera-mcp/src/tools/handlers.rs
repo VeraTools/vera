@@ -960,6 +960,10 @@ fn cutoff_notice(emitted: usize, found: usize, more: bool, what: &str) -> Option
         Some(format!(
             "Output truncated to {MCP_OUTPUT_BUDGET} bytes ({emitted} of {found} {what} shown). To see the rest, {NARROW}."
         ))
+    } else if more && found >= MAX_LIMIT {
+        Some(format!(
+            "Only the first {found} {what} are shown, which is the maximum. To see the rest, {NARROW}."
+        ))
     } else if more {
         Some(format!(
             "Only the first {found} {what} are shown. Raise `limit` (max {MAX_LIMIT}) or {NARROW}."
