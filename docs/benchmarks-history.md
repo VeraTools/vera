@@ -21,6 +21,22 @@ Two ranking changes were measured on the full 1,251-task suite with the default 
 
 Neither reaches the +0.5% bar. The inline-test change fixed both queries that prompted it but lowered `IntoResponse` in axum from first to second, and made 16 development queries on other repositories slightly worse (MRR 0.469 → 0.438). The suite has few queries that a lockfile could answer wrongly, so it says little about how much the second change helps.
 
+## OpenRouter rerankers (2026-12-26)
+
+This run asked whether a cheaper reranker can replace `qwen/qwen3-reranker-8b`. It used the 320-task subset (16 repositories), `qwen/qwen3-embedding-8b` embeddings, one shared index and the default budget of 20 candidates of up to 2,000 characters, on a source build from December 2026. Reranking ran on 249 of the 320 tasks. Each model ran once, one after another. Call times and costs are what OpenRouter returned on that day; prices change.
+
+| Reranker | nDCG@10 | R@1 | R@5 | Against Qwen (95% interval) | Better / worse tasks | Median call | Cost per 1,000 reranked searches |
+|---|---|---|---|---|---|---|---|
+| none | 0.8534 | 0.6693 | 0.9266 | | | | |
+| `qwen/qwen3-reranker-8b` | 0.8620 | 0.6849 | 0.9224 | | | 477 ms | $1.25 |
+| `cohere/rerank-5-fast` | 0.8611 | 0.6802 | 0.9281 | -0.0008 (-0.0056 to +0.0040) | 9 / 5 | 337 ms | $0.10 |
+| `cohere/rerank-5-pro` | 0.8636 | 0.6865 | 0.9297 | +0.0017 (-0.0027 to +0.0070) | 8 / 4 | 393 ms | $0.23 |
+| `nvidia/nemotron-3.5-rerank-8b` | 0.8639 | 0.6865 | 0.9328 | +0.0019 (-0.0011 to +0.0050) | 11 / 2 | 445 ms | $0.26 |
+
+Before the run we set "as good" at within 0.003 of Qwen. All three are as good, and none is measurably better. Against no reranker, the interval for Rerank 5 Fast just reaches zero (-0.0001 to +0.0156); the other three stay above it. Intervals resample repositories. This subset has been used for tuning, so it is not a clean holdout.
+
+We also gave every model two other document formats: a shorter one (path, symbol, code) and one suggested by its documentation (a task instruction for Qwen, YAML for Cohere, a path comment above the code for Nemotron). On all 320 tasks no format moved a model by more than 0.003. The shorter one used 14 to 18% fewer tokens and gained 0.001 to 0.002 for Qwen and Cohere, but lost 0.003 for Nemotron on the half of the repositories held back for checking. The format did not change.
+
 ## Reranker budget sweep (2026-11-03)
 
 This run checked how many fused candidates the reranker needs and how much of each one it has to read. It used the 320-task subset (16 repositories) at v2.3.0 with API models, `qwen/qwen3-embedding-8b` embeddings and the `Qwen/Qwen3-Reranker-8B` reranker, and reused one index for every lane. Reranking ran on 249 of the 320 tasks; the skip heuristics leave short identifier and path queries unreranked. Tokens are the reranker's billed input tokens per reranked query.

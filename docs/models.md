@@ -148,6 +148,19 @@ vera setup --api --yes
 vera config set retrieval.reranker_protocol generic
 ```
 
+#### Cheaper rerankers on OpenRouter
+
+These also work: set `RERANKER_MODEL_ID` to one of them in the commands above. On the 320-task subset with Qwen3 embeddings they ranked as well as the Qwen reranker (within 0.003 nDCG@10) and cost less:
+
+| `RERANKER_MODEL_ID` | nDCG@10 | Cost per 1,000 reranked searches |
+|---|---|---|
+| `qwen/qwen3-reranker-8b` (preset) | 0.8620 | $1.25 |
+| `cohere/rerank-5-fast` | 0.8611 | $0.10 |
+| `cohere/rerank-5-pro` | 0.8636 | $0.23 |
+| `nvidia/nemotron-3.5-rerank-8b` | 0.8639 | $0.26 |
+
+Without a reranker the same setup scored 0.8534. This was one run in December 2026, on tasks also used for tuning, and prices change. The Cohere and Nemotron models ignore `retrieval.reranker_task_instruction`. [Full results](benchmarks-history.md#openrouter-rerankers-2026-12-26).
+
 To run your own OpenAI-compatible endpoints locally, see [llama.cpp setup](llama-cpp-setup.md).
 
 ### What leaves your machine
