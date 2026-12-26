@@ -41,6 +41,15 @@ impl CallerSearch {
     }
 }
 
+/// Advice for an empty caller lookup of a qualified name. Calls are stored under
+/// the bare callee, so `Cache::flush` never matches and would read as unused.
+pub fn qualified_symbol_hint(symbol: &str) -> Option<String> {
+    let bare = symbol.rsplit([':', '.', '#']).next()?;
+    (bare != symbol && !bare.is_empty()).then(|| {
+        format!("note: calls are indexed by bare name. Look up '{bare}' instead of '{symbol}'.")
+    })
+}
+
 /// Search call sites of `symbol` by name using the persisted call graph.
 pub fn search_callers(
     index_dir: &Path,
@@ -275,6 +284,15 @@ mod tests {
         assert_eq!(callers("response", 1), ["b.py"]);
         assert_eq!(callers("response", 10), ["b.py", "a.py"]);
         assert_eq!(callers("Response", 10), ["a.py", "b.py"]);
+    }
+
+    #[test]
+    fn qualified_symbols_point_at_the_bare_name() {
+        for symbol in ["Cache::flush", "cache.flush", "Cache#flush"] {
+            let hint = qualified_symbol_hint(symbol).unwrap();
+            assert!(hint.contains("Look up 'flush'"), "{hint}");
+        }
+        assert_eq!(qualified_symbol_hint("flush"), None);
     }
 
     #[test]

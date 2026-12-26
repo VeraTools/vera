@@ -97,6 +97,11 @@ pub fn run(
                 print_receiver_hint(&index_dir, symbol)?;
             }
         }
+        if results.is_empty()
+            && let Some(hint) = vera_core::retrieval::qualified_symbol_hint(symbol)
+        {
+            eprintln!("{hint}");
+        }
         if search.truncated {
             print_limit_note(result_limit, "callers");
         }

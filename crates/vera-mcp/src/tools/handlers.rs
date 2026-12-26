@@ -1036,6 +1036,10 @@ fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCal
                         let found = search.results.len();
                         let notices = cutoff_notice(emitted, found, search.truncated, "callers")
                             .into_iter()
+                            .chain(
+                                vera_core::retrieval::qualified_symbol_hint(symbol)
+                                    .filter(|_| found == 0),
+                            )
                             .chain(search.changed_files_warning(&command))
                             .collect();
                         results_with_notices(&repo.root, json, notices)
