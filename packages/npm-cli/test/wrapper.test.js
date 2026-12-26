@@ -586,3 +586,11 @@ test("custom manifest isolates cache dir, preserves launcher install_method, and
   const receipt = JSON.parse(await fsp.readFile(`${installed.binaryPath}.receipt.json`, "utf8"));
   assert.equal(typeof receipt.mtime_ns, "string");
 });
+
+test("the MCP registry entry points at this package", () => {
+  const read = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, "..", name), "utf8"));
+  const pkg = read("package.json");
+  const server = read("server.json");
+  assert.equal(server.name, pkg.mcpName);
+  assert.deepEqual(server.packages.map((entry) => entry.identifier), [pkg.name]);
+});

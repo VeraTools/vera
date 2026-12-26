@@ -4,6 +4,8 @@
 
 For agents with shell access, the CLI plus the Vera skill (`vera agent install`) is usually lighter: it loads details on demand instead of registering seven MCP tool schemas upfront (see [Installation](installation.md#set-up-agent-skills)). Use `vera mcp` when your client centers on MCP tools, lacks shell execution, or shares an MCP config across the team.
 
+Vera is listed in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.VeraTools/vera`, for clients that install servers from there. Run `vera setup` once before the first search.
+
 ## Tools
 
 | Tool | What it does |
