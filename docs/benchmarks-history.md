@@ -17,9 +17,9 @@ Two ranking changes were measured on the full 1,251-task suite with the default 
 | Change | Problem | nDCG@10 without → with | Tasks up / down | Decision |
 |---|---|---:|---:|---|
 | Rank Rust and Zig tests inside source files as tests | A descriptive test name can outrank the function it tests | 0.8451 → 0.8447 (-0.06%) | 3 / 2 | Not shipped |
-| Rank dependency lockfiles below source unless the query names them | On Flask, `uv.lock` came first for "how large can an uploaded file be" | 0.8451 → 0.8455 (+0.05%) | 3 / 1 | Not shipped |
+| Rank dependency lockfiles below source unless the query names them | On Flask, `uv.lock` came first for "how large can an uploaded file be" | 0.8451 → 0.8455 (+0.05%) | 3 / 1 | Shipped as an exception |
 
-Neither reaches the +0.5% bar. The inline-test change fixed both queries that prompted it but lowered `IntoResponse` in axum from first to second, and made 16 development queries on other repositories slightly worse (MRR 0.469 → 0.438). The suite has few queries that a lockfile could answer wrongly, so it says little about how much the second change helps.
+Neither reaches the +0.5% bar. The inline-test change fixed both queries that prompted it but lowered `IntoResponse` in axum from first to second, and made 16 development queries on other repositories slightly worse (MRR 0.469 → 0.438). The lockfile change ships anyway, as an exception to the bar: it fixes a clearly wrong first result, the suite has few queries that a lockfile could answer wrongly, and the score did not drop.
 
 ## OpenRouter rerankers (2026-12-26)
 

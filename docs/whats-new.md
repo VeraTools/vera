@@ -7,6 +7,7 @@ Release notes from v1.0 onward, newest first. Current benchmark results are on t
 **Before you upgrade:** repositories that contain reStructuredText (`.rst`) files need one rebuild. Vera refuses the old index there and prints the command: `vera index <path>`. Other 3.0.x indexes keep working.
 
 - Search results from `.rst` files cite the real file and line. Vera used to copy the text of `.. include::` files into the page that included them, so a result could name a line past the end of the page, and an included changelog was indexed twice. Included files, and `.rst.inc` fragments, are now indexed once under their own path. Rewritten toctrees and roles no longer shift the line numbers below them. (Index format 4.)
+- Dependency lockfiles such as `uv.lock` and `Cargo.lock` rank below source code unless the query names the file.
 - `vera references` and the MCP `find_references` tool now name the files whose callers they left out because the file changed after indexing. Before, those callers disappeared without a message, and the answer could be "No callers found". Run `vera update .` to include them.
 - The stale-index warning shows again as soon as a different file changes, or a file changes after `vera update`. Before, it stayed quiet for up to 10 minutes if the number of changed files was the same.
 - `vera references` and `find_references` say when `--limit` (20 by default) cut the results off. `find_references` also says when its output size cap dropped callers.

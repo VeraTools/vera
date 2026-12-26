@@ -1442,3 +1442,31 @@ fn stem_gating_gate_matrix_unchanged() {
     // At least ensure no broadening: if we set query that is NL and wants_config false, Config file should still be eligible for stem boost (if it matches)
     // For simplicity, assert that without boost disabled, the config file path would still be considered (we already tested source)
 }
+
+#[test]
+fn lockfiles_yield_to_source_unless_named() {
+    let pool = || {
+        vec![
+            make_result(
+                "uv.lock",
+                None,
+                None,
+                "upload-time = 1, size = 4274, file = \"a\"",
+            ),
+            make_result(
+                "src/wrappers.py",
+                Some("max_content_length"),
+                Some(SymbolType::Method),
+                "limit the upload size of a file",
+            ),
+        ]
+    };
+    let top = |query: &str| {
+        apply_query_ranking(query, pool(), RankingStage::Initial)[0]
+            .file_path
+            .clone()
+    };
+    assert_eq!(top("how large can an uploaded file be"), "src/wrappers.py");
+    assert_eq!(top("uv.lock"), "uv.lock");
+    assert_eq!(top("package versions in uv.lock"), "uv.lock");
+}

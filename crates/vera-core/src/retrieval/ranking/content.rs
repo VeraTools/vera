@@ -1,6 +1,7 @@
 //! Content coverage, symbol definitions, and chunk structure signals.
 
 use crate::chunk_text::file_name;
+use crate::corpus::{ContentClass, classify_content};
 use crate::retrieval::query_classifier::QueryType;
 use crate::retrieval::query_utils::{
     content_declares_public_symbol, content_starts_with_impl, file_stem,
@@ -589,4 +590,43 @@ pub(super) fn content_defines_query_keyword(content: &str, keywords: &[String]) 
         }
     }
     false
+}
+
+/// Role of a result's content for ranking. Dependency lockfiles are generated,
+/// and their package names and `size` or `upload-time` fields match unrelated
+/// queries, so they count as generated unless the query names the file.
+pub(super) fn content_role(features: &QueryFeatures, result: &SearchResult) -> ContentClass {
+    let name = file_name(&result.file_path);
+    if is_lockfile(name) && features.exact_filename.as_deref() != Some(&*name.to_ascii_lowercase())
+    {
+        return ContentClass::Generated;
+    }
+    classify_content(&result.file_path, result.language, &result.content)
+}
+
+fn is_lockfile(name: &str) -> bool {
+    matches!(
+        name,
+        "Cargo.lock"
+            | "Gemfile.lock"
+            | "Package.resolved"
+            | "Pipfile.lock"
+            | "Podfile.lock"
+            | "bun.lock"
+            | "composer.lock"
+            | "deno.lock"
+            | "flake.lock"
+            | "go.sum"
+            | "gradle.lockfile"
+            | "mix.lock"
+            | "npm-shrinkwrap.json"
+            | "package-lock.json"
+            | "packages.lock.json"
+            | "pdm.lock"
+            | "pnpm-lock.yaml"
+            | "poetry.lock"
+            | "pubspec.lock"
+            | "uv.lock"
+            | "yarn.lock"
+    )
 }
