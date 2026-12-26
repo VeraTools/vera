@@ -784,12 +784,14 @@ fn remove_owned_skill_files(target_dir: &Path) -> anyhow::Result<bool> {
     // Prune now-empty subdirectories and the skill root non-recursively so any
     // user-authored extra files remain intact, while still surfacing permission
     // errors when an empty directory cannot be removed.
-    let refs_dir = target_dir.join("references");
-    if fs::symlink_metadata(&refs_dir).is_ok_and(|m| m.is_dir())
-        && let Err(err) = fs::remove_dir(&refs_dir)
-        && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
-    {
-        return Err(err).with_context(|| format!("failed to remove {}", refs_dir.display()));
+    for name in ["references", "agents"] {
+        let dir = target_dir.join(name);
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            && let Err(err) = fs::remove_dir(&dir)
+            && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
+        {
+            return Err(err).with_context(|| format!("failed to remove {}", dir.display()));
+        }
     }
     if let Err(err) = fs::remove_dir(target_dir)
         && err.kind() != std::io::ErrorKind::DirectoryNotEmpty

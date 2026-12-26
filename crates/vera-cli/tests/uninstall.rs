@@ -48,3 +48,15 @@ fn uninstall_removes_everything_a_real_setup_created() {
     assert!(vera_home.join("notes.txt").is_file());
     assert!(vera_home.join("credentials.json").is_file());
 }
+
+#[test]
+fn removing_the_skill_leaves_no_empty_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill = dir.path().join(".claude/skills/vera");
+    let target = ["--client", "claude", "--scope", "global"];
+
+    vera(dir.path(), &[&["agent", "install"], &target[..]].concat());
+    assert!(skill.join("agents").is_dir());
+    vera(dir.path(), &[&["agent", "remove"], &target[..]].concat());
+    assert!(!skill.exists());
+}
