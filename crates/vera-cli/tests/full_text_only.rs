@@ -157,3 +157,37 @@ fn stale_warning_repeats_only_when_different_files_drift() {
     assert!(warns());
     assert!(!warns(), "the same drift must stay quiet");
 }
+
+#[test]
+fn references_name_definitions_that_receivers_cannot_tell_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "impl Cache {\n    pub fn flush(&self) {}\n}\n\
+         impl Disk {\n    pub fn flush(&self) {}\n}\n\
+         pub fn one(store: Cache) {\n    store.flush();\n    single();\n}\n\
+         pub fn two(store: Disk) {\n    store.flush();\n}\n\
+         pub fn single() {}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vera"))
+            .current_dir(dir.path())
+            .env("VERA_HOME", dir.path().join(".vera-home"))
+            .env("VERA_NO_UPDATE_CHECK", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        stderr
+    };
+    run(&["index", ".", "--full-text-only"]);
+    let stderr = run(&["references", "flush"]);
+    assert!(
+        stderr.contains("2 definitions are named 'flush'"),
+        "{stderr}"
+    );
+    let stderr = run(&["references", "single"]);
+    assert!(!stderr.contains("definitions"), "{stderr}");
+}

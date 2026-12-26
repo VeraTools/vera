@@ -112,7 +112,7 @@ fn print_limit_note(limit: usize, what: &str) {
 }
 
 /// Report the receivers these call sites went through when more than one is
-/// present.
+/// present, or else that several functions share the name.
 ///
 /// Callers are matched by name, so `state.add_url_rule()` and
 /// `app.add_url_rule()` land in the same answer even though they reach
@@ -123,6 +123,19 @@ fn print_receiver_hint(index_dir: &std::path::Path, symbol: &str) -> Result<()> 
         vera_core::storage::metadata::MetadataStore::open_existing(&index_dir.join("metadata.db"))?;
     let receivers = store.caller_qualifiers(symbol)?;
     if receivers.len() < 2 {
+        use vera_core::types::SymbolType::{Function, Method};
+        // Long functions are split into parts; count only the first.
+        let definitions = store
+            .get_chunks_by_symbol_name(symbol)?
+            .iter()
+            .filter(|chunk| matches!(chunk.symbol_type, Some(Function | Method)))
+            .filter(|chunk| chunk.part_index.is_none_or(|part| part == 1))
+            .count();
+        if definitions > 1 {
+            eprintln!(
+                "\n{definitions} definitions are named '{symbol}'. Callers are matched by name and may belong to any of them."
+            );
+        }
         return Ok(());
     }
     let listed: Vec<String> = receivers

@@ -94,7 +94,7 @@ vera references get --receiver app   # only calls written as app.get(...)
 vera references get --path src --path 'tests/**/*.rs'  # callers matching either path
 ```
 
-Calls with no receiver, such as a plain `get()`, do not match any `--receiver` value.
+Calls with no receiver, such as a plain `get()`, do not match any `--receiver` value. When receiver names cannot tell the calls apart, Vera says how many definitions share the name.
 
 Callers in files that changed after indexing are left out, because their stored line numbers may be wrong. A warning on stderr names those files; run `vera update .` to include them.
 
