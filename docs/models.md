@@ -9,7 +9,7 @@ Most users should start with one of the first two rows below:
 | Recommended setup | Backend | Command | Tradeoffs |
 |---|---|---|---|
 | **Offline, zero API cost, any machine** | Blink Code on CPU (default) | `vera setup --blink-code` | ~17 MB one-time download, full local privacy, no GPU or ONNX Runtime needed. |
-| **Highest measured retrieval quality** | API mode (`qwen/qwen3-embedding-8b` + `cohere/rerank-5-pro`) | `vera setup --api` | Highest measured nDCG@10: `0.8636` on the 320-task slice in December 2026. Vera 2.0.1 scored `0.8647` with the Qwen reranker and `0.8538` with local Potion Code. Requires network access, provider billing, and sending chunk text and queries to configured endpoints. |
+| **Slightly better ranking, for a fee** | API mode (`qwen/qwen3-embedding-8b` + `cohere/rerank-5-pro`) | `vera setup --api` | nDCG@10 `0.8699` on the 320-task slice against `0.8487` for the default local model, December 2026. Requires network access, provider billing, and sending chunk text and queries to configured endpoints. |
 | **Local neural embeddings on a GPU** | Jina ONNX on GPU | `vera setup --onnx-jina-cuda` (or ROCm, CoreML, DirectML, OpenVINO) | Runs Jina v5 nano, CodeRankEmbed, or custom ONNX models locally on supported accelerators. |
 | **No model / huge dependency trees** | Keyword-only | `vera index . --full-text-only` | BM25, regex, references, and structural search with zero embedding model or downloads. |
 
@@ -150,16 +150,24 @@ vera config set retrieval.reranker_protocol generic
 
 #### Other rerankers on OpenRouter
 
-The preset used `qwen/qwen3-reranker-8b` before 3.1. Rerank 5 Pro replaced it because it is cheaper with similar quality. A saved setup keeps its reranker; run `vera setup --api` again to switch. To use another model, set `RERANKER_MODEL_ID` in the commands above. On the 320-task subset with Qwen3 embeddings, all of these scored within 0.003 nDCG@10 of each other:
+The preset used `qwen/qwen3-reranker-8b` before 3.1. Rerank 5 Pro replaced it because it costs less and ranked at least as well. A saved setup keeps its reranker; run `vera setup --api` again to switch. To use another model, set `RERANKER_MODEL_ID` in the commands above. With 20 candidates per search on the 320-task subset and Qwen3 embeddings, all of these scored within 0.003 nDCG@10 of each other:
 
 | `RERANKER_MODEL_ID` | nDCG@10 | Cost per 1,000 reranked searches |
 |---|---|---|
-| `cohere/rerank-5-pro` (preset) | 0.8636 | $0.23 |
+| `cohere/rerank-5-pro` | 0.8636 | $0.23 |
 | `cohere/rerank-5-fast` | 0.8611 | $0.10 |
 | `qwen/qwen3-reranker-8b` | 0.8620 | $1.25 |
 | `nvidia/nemotron-3.5-rerank-8b` | 0.8639 | $0.26 |
 
-Without a reranker the same setup scored 0.8534. This was one run in December 2026, on tasks also used for tuning, and prices change. The Cohere and Nemotron models ignore `retrieval.reranker_task_instruction`. [Full results](benchmarks-history.md#openrouter-rerankers-2026-12-26).
+Without a reranker the same setup scored 0.8534.
+
+With 50 candidates, Rerank 5 Pro scored 0.8699 for $0.54 and the median call took 0.50 s instead of 0.35 s. `vera setup` therefore sets `retrieval.rerank_candidates` and `retrieval.max_rerank_batch` to 50 for that model, unless you changed them. To go back to the cheaper budget:
+
+```bash
+vera config set retrieval.rerank_candidates 20
+```
+
+Each figure is one run in December 2026, on tasks also used for tuning, and prices change. The Cohere and Nemotron models ignore `retrieval.reranker_task_instruction`. [Full results](benchmarks-history.md#openrouter-rerankers-2026-12-26).
 
 To run your own OpenAI-compatible endpoints locally, see [llama.cpp setup](llama-cpp-setup.md).
 

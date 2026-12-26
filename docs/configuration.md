@@ -73,10 +73,10 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 |---|---:|---|
 | `retrieval.default_limit` | 5 | Number of results returned by default. |
 | `retrieval.rrf_k` | 60.0 | Reciprocal Rank Fusion constant. |
-| `retrieval.rerank_candidates` | 20 | Candidates passed to the reranker. |
+| `retrieval.rerank_candidates` | 20 | Candidates passed to the reranker. `vera setup` saves 50 for `cohere/rerank-5-pro`. |
 | `retrieval.reranking_enabled` | `false` | Enables reranking. Uses the API reranker when `RERANKER_MODEL_*` is configured; otherwise local backends download and run the bundled local reranker, and the API backend warns that no reranker is configured. |
 | `retrieval.max_output_chars` | 0 | Total search-output character budget; `0` is unlimited. |
-| `retrieval.max_rerank_batch` | 20 | Documents per reranker request; `0` disables batching. |
+| `retrieval.max_rerank_batch` | 20 | Documents per reranker request; `0` disables batching. `vera setup` saves 50 for `cohere/rerank-5-pro`. |
 | `retrieval.reranker_protocol` (`rerank_protocol`) | auto | Selects `generic` or `voyage` wire format. |
 | `retrieval.reranker_endpoint_path` (`rerank_endpoint_path`, `endpoint_path`) | auto | Overrides the reranker endpoint path. |
 | `retrieval.reranker_task_instruction` (`rerank_task_instruction`, `task_instruction`) | `null` | Adds reranker scoring guidance. |

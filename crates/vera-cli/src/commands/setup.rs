@@ -403,6 +403,7 @@ fn configure_backend_with_api_setup(
                 if let Some(update) = update {
                     apply_reranker_protocol_update(&mut runtime, update);
                 }
+                apply_reranker_budget(&mut runtime, api_setup.reranker.as_ref())?;
                 // Reranking defaults off for local backends; a reranker named
                 // during API setup is the user's choice to use it.
                 runtime.retrieval.reranking_enabled = api_setup.reranker.is_some();
@@ -884,6 +885,34 @@ fn apply_reranker_protocol_update(
     runtime.retrieval.reranker_task_field = update.task_field;
 }
 
+/// Candidates per search and documents per request for a reranker model.
+///
+/// Rerank 5 Pro ranked better with 50 candidates in one request; see
+/// `docs/benchmarks-history.md`. Other models keep the general defaults.
+fn reranker_budget(model_id: Option<&str>) -> (usize, usize) {
+    if model_id == Some("cohere/rerank-5-pro") {
+        return (50, 50);
+    }
+    let defaults = vera_core::config::RetrievalConfig::default();
+    (defaults.rerank_candidates, defaults.max_rerank_batch)
+}
+
+/// Move to the new model's budget, unless the saved values were customized.
+fn apply_reranker_budget(
+    runtime: &mut vera_core::config::VeraConfig,
+    reranker: Option<&ApiSetupInput>,
+) -> anyhow::Result<()> {
+    let saved = state::load_saved_config()?.reranker_api;
+    let saved_model = saved.as_ref().map(|saved| saved.model_id.as_str());
+    let new_model = reranker.map(|reranker| reranker.model_id.as_str());
+    let retrieval = &mut runtime.retrieval;
+    let current = (retrieval.rerank_candidates, retrieval.max_rerank_batch);
+    if saved_model != new_model && current == reranker_budget(saved_model) {
+        (retrieval.rerank_candidates, retrieval.max_rerank_batch) = reranker_budget(new_model);
+    }
+    Ok(())
+}
+
 /// Whether `reranker` replaces a saved reranker at a different endpoint, so the
 /// saved provider-specific protocol, path, and task settings no longer apply.
 fn reranker_provider_changed(reranker: Option<&ApiSetupInput>) -> anyhow::Result<bool> {
@@ -1293,6 +1322,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reranker_budget_follows_the_model_until_customized() {
+        const CHILD_HOME: &str = "VERA_TEST_SETUP_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            let home = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::setup::tests::reranker_budget_follows_the_model_until_customized",
+                    "--nocapture",
+                ])
+                .env(CHILD_HOME, home.path())
+                .env("VERA_HOME", home.path())
+                .env_remove("VERA_MAX_RERANK_BATCH")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        assert_eq!(state::vera_dir().unwrap(), std::path::PathBuf::from(home));
+        let set_up = |model: Option<&str>| {
+            let endpoint = |model_id: &str| ApiSetupInput {
+                base_url: "https://openrouter.ai/api/v1".into(),
+                model_id: model_id.into(),
+                api_key: "fixture-key".into(),
+            };
+            configure_backend_with_api_setup(
+                InferenceBackend::Api,
+                None,
+                None,
+                true,
+                "configured",
+                Some(ApiConfiguration {
+                    embedding: endpoint("embedding"),
+                    reranker: model.map(endpoint),
+                    reranker_update: None,
+                }),
+                true,
+            )
+            .unwrap();
+            let retrieval = state::load_runtime_config().unwrap().retrieval;
+            (retrieval.rerank_candidates, retrieval.max_rerank_batch)
+        };
+        let pro = preset_by_id(ApiPresetId::Qwen).reranker_model;
+
+        assert_eq!(set_up(Some(pro)), (50, 50));
+        assert_eq!(set_up(Some("qwen/qwen3-reranker-8b")), (20, 20));
+        assert_eq!(set_up(Some(pro)), (50, 50));
+        assert_eq!(set_up(None), (20, 20));
+
+        // A saved Rerank 5 Pro setup keeps 20, and so does a custom value.
+        set_up(Some(pro));
+        let mut runtime = state::load_saved_core_config().unwrap();
+        runtime.retrieval.rerank_candidates = 20;
+        runtime.retrieval.max_rerank_batch = 20;
+        state::save_runtime_config(&runtime).unwrap();
+        assert_eq!(set_up(Some(pro)), (20, 20));
+        runtime.retrieval.rerank_candidates = 35;
+        state::save_runtime_config(&runtime).unwrap();
+        assert_eq!(set_up(Some("qwen/qwen3-reranker-8b")), (35, 20));
     }
 
     #[test]

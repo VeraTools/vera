@@ -144,7 +144,7 @@ We ran these tests ourselves. Versions, scoring and limits are in [benchmarks](d
 
 The default model, [Blink Code](https://huggingface.co/minishlab/blink-code-16M-int8), runs on your CPU, and your code and queries stay on your machine. Vera uses the network only to download itself and its model, and to check GitHub for a new release once a day (`VERA_NO_UPDATE_CHECK=1` turns that off).
 
-`vera setup --api` uses an embedding API and an optional reranker instead. With the Qwen3 models, ranking quality rose from 0.854 to 0.865 on a 320-task subset, measured against Potion Code. API mode sends code chunks and queries to the endpoint you choose. [Models and backends](docs/models.md) covers GPUs, local servers and [exactly what is sent](docs/models.md#what-leaves-your-machine).
+`vera setup --api` uses an embedding API and an optional reranker instead. With the recommended OpenRouter models, ranking quality rose from 0.849 to 0.870 nDCG@10 on a 320-task subset that we also use for tuning. API mode sends code chunks and queries to the endpoint you choose. [Models and backends](docs/models.md) covers GPUs, local servers and [exactly what is sent](docs/models.md#what-leaves-your-machine).
 
 ## Credits
 
