@@ -47,7 +47,7 @@ cp target/release/vera ~/.local/bin/
 
 ## Set up a backend
 
-Parsing, SQLite + Tantivy + vector storage, BM25 keyword search, and code-aware ranking always run on your machine. Your backend choice only decides where embeddings (and optional reranking) run. Most setups start with either **local CPU (`--blink-code`, the default)** for offline zero-cost inference or **API mode (`--api`)** with Qwen3 embeddings plus reranking for maximum retrieval quality and agent context savings.
+Parsing, SQLite + Tantivy + vector storage, BM25 keyword search, and code-aware ranking always run on your machine. Your backend choice only decides where embeddings (and optional reranking) run. Most setups start with either **local CPU (`--blink-code`, the default)** for offline zero-cost inference or **API mode (`--api`)** with Qwen3 embeddings plus reranking for higher measured retrieval quality.
 
 Run the guided wizard once on your machine:
 

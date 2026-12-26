@@ -9,7 +9,7 @@ Most users should start with one of the first two rows below:
 | Recommended setup | Backend | Command | Tradeoffs |
 |---|---|---|---|
 | **Offline, zero API cost, any machine** | Blink Code on CPU (default) | `vera setup --blink-code` | ~17 MB one-time download, full local privacy, no GPU or ONNX Runtime needed. |
-| **Highest retrieval quality and agent context savings** | API mode (`qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b`) | `vera setup --api` | Highest measured nDCG@10 (`0.8647` vs `0.8538` on the 320-task slice) and `-48%` prompt tokens in the Flask agent benchmark. Requires network access, provider billing, and sending chunk text and queries to configured endpoints. |
+| **Highest measured retrieval quality** | API mode (`qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b`) | `vera setup --api` | Highest measured nDCG@10 (`0.8647` vs `0.8538` on the 320-task slice, Potion Code as the local model). Requires network access, provider billing, and sending chunk text and queries to configured endpoints. |
 | **Local neural embeddings on a GPU** | Jina ONNX on GPU | `vera setup --onnx-jina-cuda` (or ROCm, CoreML, DirectML, OpenVINO) | Runs Jina v5 nano, CodeRankEmbed, or custom ONNX models locally on supported accelerators. |
 | **No model / huge dependency trees** | Keyword-only | `vera index . --full-text-only` | BM25, regex, references, and structural search with zero embedding model or downloads. |
 
