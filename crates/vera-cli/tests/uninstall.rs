@@ -8,6 +8,7 @@ fn vera(home: &Path, args: &[&str]) -> Output {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env("VERA_USER_HOME", home)
         .env("VERA_HOME", home.join("vera-home"))
         .env("CARGO_HOME", home.join("cargo"))
         .env("VERA_NO_UPDATE_CHECK", "1")

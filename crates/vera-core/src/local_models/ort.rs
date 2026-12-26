@@ -156,6 +156,10 @@ pub(super) fn pip_package_for_ep(ep: OnnxExecutionProvider) -> Option<&'static s
     }
 }
 
+/// File inside a virtual environment that Vera created, so uninstall can tell
+/// it from one that was already there.
+pub const MANAGED_VENV_MARKER: &str = ".created-by-vera";
+
 /// Try installing ORT via pip into a managed venv under `~/.vera/venv/`.
 /// Returns the lib directory where .so files were copied on success.
 #[cfg(target_os = "linux")]
@@ -194,6 +198,7 @@ pub(super) async fn try_pip_install_ort(
                 venv_dir.display()
             );
         }
+        fs::write(venv_dir.join(MANAGED_VENV_MARKER), "").await?;
     }
 
     let venv_pip = venv_dir.join("bin").join("pip");
