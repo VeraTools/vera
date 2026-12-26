@@ -256,10 +256,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "find_references".to_string(),
-            description: "Find exact callers or callees of a symbol using Vera's persisted call graph.\n\
+            description: "Find callers or callees of a symbol in Vera's persisted call graph. \
+                          Matching is by name, so same-named symbols share results.\n\
                           \n\
                           WHEN TO USE: who calls a symbol, what a symbol calls, or when \
-                          narrowing exact call relationships to a diff.\n\
+                          narrowing calls to a diff.\n\
                           WHEN NOT TO USE: conceptual behavior queries or heuristic structural \
                           scans. Use search_code or structural_search for those."
                 .to_string(),

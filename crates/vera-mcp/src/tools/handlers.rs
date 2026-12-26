@@ -989,7 +989,7 @@ fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCal
                     Ok((json, emitted)) => {
                         let notices = if emitted < results.len() {
                             vec![format!(
-                                "Output truncated to {MCP_OUTPUT_BUDGET} bytes ({emitted} of {} callees shown). Pass a smaller `limit` or narrower `path` filter to narrow results.",
+                                "Output truncated to {MCP_OUTPUT_BUDGET} bytes ({emitted} of {} callees shown). Narrow with `changed`, `since`, or `base`.",
                                 results.len()
                             )]
                         } else {
