@@ -356,14 +356,26 @@ pub(crate) fn install_interactive() -> anyhow::Result<()> {
         }
     }
 
+    let detected: Vec<AgentClient> = AgentClient::all_concrete()
+        .filter(|client| client_detected(*client, &home))
+        .collect();
+    let preselected = if installed_clients.is_empty() {
+        detected.clone()
+    } else {
+        installed_clients
+    };
     let mut multi = cliclack::multiselect(
         "Select agents to add or update (Space toggles, Enter confirms; empty skips)",
     )
-    .initial_values(installed_clients)
+    .initial_values(preselected)
     .required(false)
     .max_rows(10);
     for status in &statuses {
-        multi = multi.item(status.client, status.client.display_name(), status.hint());
+        let mut hint = status.hint();
+        if hint.is_empty() && detected.contains(&status.client) {
+            hint = "found on this machine".to_string();
+        }
+        multi = multi.item(status.client, status.client.display_name(), hint);
     }
     let selected: Vec<AgentClient> = multi.interact()?;
     if selected.is_empty() {
@@ -1061,6 +1073,15 @@ pub(crate) fn all_skill_paths(cwd: Option<&Path>, home: &Path) -> anyhow::Result
     }
 
     Ok(paths.into_iter().collect())
+}
+
+/// Whether the client's own configuration directory exists. Directories shared
+/// by several clients (`~/.agents`, `~/.config/agents`) say nothing about one.
+fn client_detected(client: AgentClient, home: &Path) -> bool {
+    skill_path_for(client, AgentScope::Global, home, home)
+        .ok()
+        .and_then(|path| Some(path.parent()?.parent()?.to_path_buf()))
+        .is_some_and(|dir| !dir.ends_with(".agents") && !dir.ends_with("agents") && dir.is_dir())
 }
 
 fn collect_client_install_statuses(
@@ -2060,6 +2081,18 @@ mod tests {
                 root.join(".agents/skills/vera")
             );
         }
+    }
+
+    #[test]
+    fn only_clients_with_their_own_config_directory_are_detected() {
+        let home = tempdir().unwrap();
+        for dir in [".claude", ".agents", ".config/agents", ".config/opencode"] {
+            fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        let detected: Vec<_> = AgentClient::all_concrete()
+            .filter(|client| client_detected(*client, home.path()))
+            .collect();
+        assert_eq!(detected, [AgentClient::Claude, AgentClient::Opencode]);
     }
 
     #[test]

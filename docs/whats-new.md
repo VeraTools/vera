@@ -18,6 +18,7 @@ Release notes from v1.0 onward, newest first. Current benchmark results are on t
 - `vera search`, `grep` and `structural` print `No results found.` on stderr instead of nothing, and name a `--lang` value that is not a known language.
 - Searching a directory that has nothing to index says so, instead of telling you to run `vera index .` again.
 - `vera agent install --client agents` ("Universal" in the picker) installs globally to `~/.agents/skills`, which Codex, Cursor, Copilot, Gemini CLI and OpenCode read. It used `~/.config/agents/skills`, which only Amp and Kimi read. Copies there keep being updated.
+- `vera agent install` and the setup wizard preselect the coding agents they find on your machine. Before, nothing was selected and pressing Enter installed nothing.
 - Download progress and log colours are left out when stderr is not a terminal.
 - When a model download fails, or the project directory is read-only, the error includes a next step.
 
