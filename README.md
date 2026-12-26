@@ -19,7 +19,7 @@
 
 Vera indexes a repository and returns ranked functions, classes and call sites with file paths and line numbers. It also lists the callers of a function, HTTP routes, environment variable reads and implementations. It is one binary that runs on a CPU, with no server and no API key.
 
-On 1,251 search tasks across 63 open-source repositories, Vera 3.0 ties ColGREP 1.8.5 on ranking quality (0.843 and 0.844 nDCG@10). It indexed all 63 repositories in about 24 seconds, against about 1,054 for ColGREP. Timings are approximate because other jobs were running. [Method and full table](docs/benchmarks.md#vera-colgrep-and-zvec-grep-december-2026).
+On 1,251 search tasks across 63 open-source repositories, Vera 3.0 ties ColGREP 1.8.5 on ranking quality (0.843 and 0.844 nDCG@10). Indexing the code those tasks search took about 24 seconds, against about 1,054 for ColGREP. Timings are approximate because other jobs were running. [Method and full table](docs/benchmarks.md#vera-colgrep-and-zvec-grep-december-2026).
 
 ![vera search demo](docs/assets/vera-demo.gif)
 
