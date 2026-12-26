@@ -366,9 +366,10 @@ fn check_env_group_required(name: &'static str, keys: &[&'static str]) -> Doctor
     let mut check = check_env_group(name, keys);
     if matches!(check.status, CheckStatus::Warn) {
         check.status = CheckStatus::Fail;
-        check
-            .detail
-            .push_str(&format!(" (missing: {})", keys.join(", ")));
+        check.detail.push_str(&format!(
+            " (missing: {}); run `vera setup`",
+            keys.join(", ")
+        ));
     }
     check
 }

@@ -97,6 +97,7 @@ class Contracts(unittest.TestCase):
                     run.assert_not_called()
                     self.assertIn("vera agent install --client all --scope global", output.getvalue())
                 self.assertIn("Vera 1.0.0 installed.", output.getvalue())
+                self.assertIn("run `vera setup`", output.getvalue())
 
 
 class Fixture(unittest.TestCase):

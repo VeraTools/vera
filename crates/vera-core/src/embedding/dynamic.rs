@@ -185,7 +185,7 @@ pub async fn create_dynamic_provider(
         }
         InferenceBackend::Api => {
             let provider_config = EmbeddingProviderConfig::from_env_async().await
-                .map_err(|err| anyhow::anyhow!("embedding API not configured: {err}\nHint: set EMBEDDING_MODEL_BASE_URL, EMBEDDING_MODEL_ID, and EMBEDDING_MODEL_API_KEY environment variables, or use --potion-code for local CPU inference."))?;
+                .map_err(|err| anyhow::anyhow!("embedding API not configured: {err}\nHint: run `vera setup` to choose a local model or an API. To use an API without setup, set EMBEDDING_MODEL_BASE_URL, EMBEDDING_MODEL_ID, and EMBEDDING_MODEL_API_KEY."))?;
             let model_name = provider_config.model_id.clone();
             let mut provider_config = provider_config;
             provider_config.query_prefix = saved_prefix(

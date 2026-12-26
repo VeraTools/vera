@@ -166,8 +166,10 @@ test("headless install skips prompts but explicit arguments still reach agent in
   assert.equal(bare.stdout, "");
   assert.ok(bare.stderr.includes(`Vera ${packageVersion} installed.`));
   assert.ok(bare.stderr.includes("vera agent install --client all --scope global"));
+  assert.match(bare.stderr, /run `vera setup`/);
   const explicit = run("--client", "all", "--scope", "global");
   assert.equal(explicit.status, 7);
+  assert.match(explicit.stderr, /run `vera setup`/);
   assert.equal(explicit.stdout, "agent\ninstall\n--client\nall\n--scope\nglobal\n");
 });
 
@@ -177,7 +179,8 @@ test("agent prompts require both stdin and stderr terminals", async () => {
     const sandbox = sandboxWrapper({ process: { argv: ["node", "vera.js", "install"], stdin: { isTTY: stdin }, stderr: { isTTY: stderr } }, console: { error: (line) => messages.push(line) } });
     await vm.runInContext('ensureBinaryInstalled = async () => ({ binaryPath: "/binary", version: "1.0.0" }); runBinary = async () => { called = true; }; main();', sandbox);
     assert.equal(!!sandbox.called, stdin && stderr);
-    assert.equal(messages.length, stdin && stderr ? 1 : 2);
+    assert.equal(messages.length, 2);
+    assert.match(messages[1], /run `vera setup`/);
   }
 });
 
