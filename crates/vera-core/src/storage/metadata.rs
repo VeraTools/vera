@@ -131,16 +131,18 @@ const SQL_CHUNKS_BY_SYMBOL_NAME: &str =
                  WHERE lower(symbol_name) = lower(?1)
                  ORDER BY file_path, line_start";
 
+/// Matches in any case, exact case first, so a limit does not spend its slots
+/// on `Response(...)` when the query was `response`.
 const SQL_FIND_CALLERS: &str = "SELECT file_path, line, caller FROM [references]
                  WHERE lower(callee) = lower(?1)
-                 ORDER BY file_path, line";
+                 ORDER BY callee <> ?1, file_path, line";
 
 /// Same lookup restricted to calls made through one receiver, so callers of
 /// `state.add_url_rule()` can be separated from callers of `app.add_url_rule()`
 /// without resolving types.
 const SQL_FIND_CALLERS_BY_QUALIFIER: &str = "SELECT file_path, line, caller FROM [references]
                  WHERE lower(callee) = lower(?1) AND lower(qualifier) = lower(?2)
-                 ORDER BY file_path, line";
+                 ORDER BY callee <> ?1, file_path, line";
 
 const SQL_FIND_CALLEES: &str = "SELECT file_path, line, callee FROM [references]
                  WHERE lower(caller) = lower(?1)

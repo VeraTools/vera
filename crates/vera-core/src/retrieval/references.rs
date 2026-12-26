@@ -101,8 +101,7 @@ pub fn search_callers_through(
         };
         if !loaded.fresh {
             // Stored caller line numbers may no longer align with edited live source.
-            // Callers arrive ordered by file, so checking the last entry deduplicates.
-            if changed_files.last() != Some(&caller.file_path) {
+            if !changed_files.contains(&caller.file_path) {
                 changed_files.push(caller.file_path);
             }
             continue;
@@ -254,6 +253,28 @@ mod tests {
             "warning: callers in files changed since indexing are not shown: b.rs. \
              Run `vera update .` to include them."
         );
+    }
+
+    #[tokio::test]
+    async fn exact_case_callers_come_before_other_cases() {
+        let dir = index_repo(&[
+            ("a.py", "def build():\n    return Response()\n"),
+            ("b.py", "def show():\n    return response()\n"),
+        ])
+        .await;
+        let index_dir = crate::indexing::index_dir(dir.path());
+        let callers = |symbol: &str, limit| -> Vec<String> {
+            search_callers(&index_dir, symbol, limit, &SearchFilters::default())
+                .unwrap()
+                .results
+                .into_iter()
+                .map(|result| result.file_path)
+                .collect()
+        };
+
+        assert_eq!(callers("response", 1), ["b.py"]);
+        assert_eq!(callers("response", 10), ["b.py", "a.py"]);
+        assert_eq!(callers("Response", 10), ["a.py", "b.py"]);
     }
 
     #[test]
