@@ -607,7 +607,8 @@ pub(super) fn content_role(features: &QueryFeatures, result: &SearchResult) -> C
 pub(super) fn is_lockfile(name: &str) -> bool {
     matches!(
         name,
-        "cargo.lock"
+        ".terraform.lock.hcl"
+            | "cargo.lock"
             | "gemfile.lock"
             | "package.resolved"
             | "pipfile.lock"
