@@ -10,6 +10,17 @@ A few terms used below:
 
 Unless a section says otherwise, scores use Vera's graded scoring described in [benchmark methodology](benchmarks.md#provenance), and "full suite" means the 1,251-task Semble v0.5.5 task set across 63 repositories.
 
+## Inline tests and lockfiles (2026-12-26)
+
+Two ranking changes were measured on the full 1,251-task suite with the default local model (Blink Code, no reranker). Both reuse one set of indexes, built from commit `f829efb`. The score checks line ranges, so it is not comparable with the file-level figures on the benchmarks page.
+
+| Change | Problem | nDCG@10 without → with | Tasks up / down | Decision |
+|---|---|---:|---:|---|
+| Rank Rust and Zig tests inside source files as tests | A descriptive test name can outrank the function it tests | 0.8451 → 0.8447 (-0.06%) | 3 / 2 | Not shipped |
+| Rank dependency lockfiles below source unless the query names them | On Flask, `uv.lock` came first for "how large can an uploaded file be" | 0.8451 → 0.8455 (+0.05%) | 3 / 1 | Not shipped |
+
+Neither reaches the +0.5% bar. The inline-test change fixed both queries that prompted it but lowered `IntoResponse` in axum from first to second, and made 16 development queries on other repositories slightly worse (MRR 0.469 → 0.438). The suite has few queries that a lockfile could answer wrongly, so it says little about how much the second change helps.
+
 ## Reranker budget sweep (2026-11-03)
 
 This run checked how many fused candidates the reranker needs and how much of each one it has to read. It used the 320-task subset (16 repositories) at v2.3.0 with API models, `qwen/qwen3-embedding-8b` embeddings and the `Qwen/Qwen3-Reranker-8B` reranker, and reused one index for every lane. Reranking ran on 249 of the 320 tasks; the skip heuristics leave short identifier and path queries unreranked. Tokens are the reranker's billed input tokens per reranked query.
