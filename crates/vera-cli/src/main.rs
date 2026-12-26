@@ -15,6 +15,7 @@ mod skill_assets;
 mod state;
 mod update_check;
 
+use std::io::IsTerminal;
 use std::process;
 
 use clap::Parser;
@@ -33,6 +34,10 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .with_writer(std::io::stderr)
+        .with_ansi(
+            std::io::stderr().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
+        )
         .init();
 
     vera_core::init_tls();

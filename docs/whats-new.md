@@ -13,6 +13,7 @@ Release notes from v1.0 onward, newest first. Current benchmark results are on t
 - Damaged index files are reported as such, with the command that rebuilds them. `vera doctor` now checks the index files instead of only looking for the directory, and shows a warning when they are damaged.
 - `vera search`, `grep` and `structural` print `No results found.` on stderr instead of nothing, and name a `--lang` value that is not a known language.
 - Searching a directory that has nothing to index says so, instead of telling you to run `vera index .` again.
+- Download progress and log colours are left out when stderr is not a terminal.
 
 ## v3.0.1
 

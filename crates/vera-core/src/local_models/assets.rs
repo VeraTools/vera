@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use futures::StreamExt;
 use reqwest::{Response, StatusCode};
 use std::fs::File;
+use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tokio::fs;
@@ -578,12 +579,16 @@ pub(super) async fn ensure_model_file_impl_with_revision(
         temp_created = true;
         let mut hasher = Sha256::new();
         let mut stream = res.bytes_stream();
+        let show_progress = std::io::stderr().is_terminal();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| anyhow::anyhow!("Download error: {}", e))?;
             hasher.update(&chunk);
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
 
+            if !show_progress {
+                continue;
+            }
             if let Some(total) = total_size {
                 eprint!(
                     "\rProgress: {} MB / {} MB",
@@ -612,7 +617,10 @@ pub(super) async fn ensure_model_file_impl_with_revision(
                 "downloaded model {file_path} SHA-256 mismatch: expected {expected}, got {actual_digest}"
             );
         }
-        eprintln!("\nDownload complete: {}", file_path);
+        if show_progress {
+            eprintln!();
+        }
+        eprintln!("Download complete: {}", file_path);
 
         let rename_from = temp_path.clone();
         let rename_to = target_path.clone();
