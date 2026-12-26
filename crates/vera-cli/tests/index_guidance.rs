@@ -69,6 +69,24 @@ fn unconfigured_machine_is_pointed_to_setup() {
     assert!(stdout.contains("run `vera setup`"), "{stdout}");
 }
 
+#[test]
+fn searching_after_indexing_an_empty_directory_does_not_suggest_indexing_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let index = ["index", ".", "--full-text-only"];
+    assert!(vera(&repo, &index).status.success());
+    let search = |expected: &str| {
+        let output = vera(&repo, &["search", "foo"]);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    search("no indexable files were found");
+    std::fs::write(repo.join("lib.rs"), "fn foo() {}\n").unwrap();
+    search("Run `vera index .`");
+}
+
 struct TestEmbeddings;
 
 impl EmbeddingProvider for TestEmbeddings {

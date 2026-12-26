@@ -171,6 +171,11 @@ pub(super) fn ensure_index_and_watcher(root: &Path) -> Result<PathBuf, ToolCallR
             )));
         }
         auto_index_repository(root)?;
+        if !vera_core::indexing::index_dir(root).exists() {
+            return Err(ToolCallResult::error(
+                vera_core::indexing::no_indexable_files_message(root),
+            ));
+        }
     }
 
     register_watcher(root);

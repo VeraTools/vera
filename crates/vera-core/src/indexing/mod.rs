@@ -281,8 +281,24 @@ pub fn broad_root_reason(root: &std::path::Path) -> Option<&'static str> {
     (home.as_deref() == Some(resolved.as_path())).then_some("it is the home directory")
 }
 
+/// Indexing succeeds without creating an index when there is nothing to index.
+pub fn no_indexable_files_message(root: &std::path::Path) -> String {
+    format!(
+        "no indexable files were found in {}, so there is no index to search. Run Vera from a directory with source files, or check .gitignore and .veraignore.",
+        root.display()
+    )
+}
+
 /// Guidance for commands that require an index but could not find one.
 pub fn missing_index_message(root: &std::path::Path) -> String {
+    // The lock file shows that indexing already ran here, so repeating
+    // "run `vera index .`" may lead nowhere. Only then is a file walk worth it.
+    if lock::lock_path_for_repo(root).is_file()
+        && crate::discovery::discover_files(root, &crate::config::IndexingConfig::default())
+            .is_ok_and(|found| found.files.is_empty() && found.error_skipped == 0)
+    {
+        return no_indexable_files_message(root);
+    }
     let mut message = format!(
         "no index found in {} or any parent directory. Run `vera index .` from the repository root (a first index can take minutes), or search with rg until it exists.",
         root.display()
