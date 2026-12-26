@@ -483,14 +483,26 @@ fn is_vera_data_file(name: &str) -> bool {
         "update-check.json",
         "adaptive-batch-scaler.json",
     ];
-    if name == ".DS_Store" || FILES.contains(&name) {
+    // Lock files outlive the command that took them, so a normal setup leaves
+    // `.state.lock` behind.
+    const LOCKS: &[&str] = &[
+        ".state.lock",
+        ".lib.install.lock",
+        ".venv.install.lock",
+        "adaptive-batch-scaler.json.lock",
+    ];
+    if name == ".DS_Store" || FILES.contains(&name) || LOCKS.contains(&name) {
         return true;
     }
-    let Some((base, digits)) = name.rsplit_once(".tmp.") else {
+    // Interrupted atomic writes: `<file>.tmp.<pid>[.<counter>]`, which some
+    // writers prefix with a dot.
+    let Some((base, suffix)) = name.rsplit_once(".tmp.") else {
         return false;
     };
-    !digits.is_empty()
-        && digits.bytes().all(|ch| ch.is_ascii_digit())
+    let base = base.strip_prefix('.').unwrap_or(base);
+    suffix
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|ch| ch.is_ascii_digit()))
         && (FILES.contains(&base)
             || FILES
                 .iter()
@@ -512,30 +524,42 @@ fn holds_only_versioned_releases(bin: &Path) -> Result<bool> {
 }
 
 /// An override may name a shared directory. Delete it only when every entry
-/// has a name and file type Vera creates (no symlinks inside), and whenever
+/// has a name and file type Vera creates, and whenever
 /// generic subdirectories (`bin`, `models`, `lib`, `venv`) are present, at
 /// least one Vera metadata/receipt file (`config.json`, `credentials.json`,
 /// `install.json`, `update-check.json`, `adaptive-batch-scaler.json`) proves
 /// the directory actually belongs to Vera.
-fn contains_only_vera_files(dir: &Path) -> Result<bool> {
-    let mut saw_generic_dir = false;
+///
+/// Symlinks are refused, except the ones Vera's own installs create: links to a
+/// neighbouring file in `lib` (versioned ONNX Runtime names), and any link in a
+/// `venv` that Vera's venv lock file vouches for. Removal never follows links.
+///
+/// Returns the first entry that rules out deletion, or `None` when the
+/// directory is Vera's.
+fn first_foreign_entry(dir: &Path) -> Result<Option<PathBuf>> {
+    let mut generic_dir = None;
     let mut saw_vera_marker = false;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_symlink() {
-            return Ok(false);
+            return Ok(Some(entry.path()));
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let ours = if kind.is_dir() && name == "bin" {
-            saw_generic_dir = true;
+            generic_dir = Some(entry.path());
             holds_only_versioned_releases(&entry.path())?
         } else if kind.is_dir() {
-            saw_generic_dir = true;
-            matches!(name.as_ref(), "models" | "lib" | "venv")
-                && contains_symlinks_recursive(&entry.path(), 64)
-                    .is_ok_and(|has_symlinks| !has_symlinks)
+            generic_dir = Some(entry.path());
+            match name.as_ref() {
+                "venv" if dir.join(".venv.install.lock").is_file() => true,
+                "models" | "lib" | "venv" => {
+                    contains_symlinks_recursive(&entry.path(), name == "lib", 64)
+                        .is_ok_and(|has_symlinks| !has_symlinks)
+                }
+                _ => false,
+            }
         } else if kind.is_file() {
             if name != ".DS_Store" && is_vera_data_file(&name) {
                 saw_vera_marker = true;
@@ -545,13 +569,18 @@ fn contains_only_vera_files(dir: &Path) -> Result<bool> {
             false
         };
         if !ours {
-            return Ok(false);
+            return Ok(Some(entry.path()));
         }
     }
-    Ok(!(saw_generic_dir && !saw_vera_marker))
+    Ok(generic_dir.filter(|_| !saw_vera_marker))
 }
 
-fn contains_symlinks_recursive(dir: &Path, max_depth: usize) -> Result<bool> {
+/// `allow_sibling_links` ignores links that name a file in their own directory.
+fn contains_symlinks_recursive(
+    dir: &Path,
+    allow_sibling_links: bool,
+    max_depth: usize,
+) -> Result<bool> {
     if max_depth == 0 {
         return Ok(true);
     }
@@ -559,9 +588,15 @@ fn contains_symlinks_recursive(dir: &Path, max_depth: usize) -> Result<bool> {
         let entry = entry?;
         let ft = entry.file_type()?;
         if ft.is_symlink() {
+            let target = fs::read_link(entry.path())?;
+            if allow_sibling_links && target.file_name() == Some(target.as_os_str()) {
+                continue;
+            }
             return Ok(true);
         }
-        if ft.is_dir() && contains_symlinks_recursive(&entry.path(), max_depth - 1)? {
+        if ft.is_dir()
+            && contains_symlinks_recursive(&entry.path(), allow_sibling_links, max_depth - 1)?
+        {
             return Ok(true);
         }
     }
@@ -625,7 +660,12 @@ fn run_at(
     let mut removed = Vec::new();
     let mut left_in_place: Vec<(PathBuf, &'static str)> = Vec::new();
     let data_exists = vera_home.exists();
-    let owned_data = !data_exists || contains_only_vera_files(vera_home)?;
+    let foreign_entry = if data_exists {
+        first_foreign_entry(vera_home)?
+    } else {
+        None
+    };
+    let owned_data = foreign_entry.is_none();
     let bin_root = owned_data.then(|| vera_home.join("bin"));
 
     // 1. Remove agent skill files (all clients, all scopes).
@@ -700,7 +740,16 @@ fn run_at(
 
     // 3. Remove Vera data directory (binary cache, models, libs, config, credentials).
     if data_exists {
-        if owned_data {
+        if let Some(foreign) = &foreign_entry {
+            let reason = "contains files Vera did not create";
+            writeln!(
+                stderr,
+                "  Left in place: {}: {reason} ({})",
+                vera_home.display(),
+                foreign.display()
+            )?;
+            left_in_place.push((vera_home.to_path_buf(), reason));
+        } else {
             let remove_result = fs::canonicalize(vera_home)
                 .map_err(anyhow::Error::from)
                 .and_then(|target| remove_dir_best_effort(&target))
@@ -726,10 +775,6 @@ fn run_at(
                     leftover_failures.push((vera_home.to_path_buf(), error));
                 }
             }
-        } else {
-            let reason = "contains files Vera did not create";
-            writeln!(stderr, "  Left in place: {}: {reason}", vera_home.display())?;
-            left_in_place.push((vera_home.to_path_buf(), reason));
         }
     }
 
@@ -1000,6 +1045,11 @@ mod tests {
             "config.tmp.123",
             "install.tmp.9",
             "install.json.tmp.9",
+            ".config.json.tmp.9.1",
+            ".state.lock",
+            ".lib.install.lock",
+            ".venv.install.lock",
+            "adaptive-batch-scaler.json.lock",
             ".DS_Store",
         ] {
             fs::write(roots.vera_home.join(name), "data").unwrap();
@@ -1041,7 +1091,10 @@ mod tests {
             } else {
                 fs::write(temp.path().join(name), "foreign").unwrap();
             }
-            assert!(!contains_only_vera_files(temp.path()).unwrap(), "{name}");
+            assert_eq!(
+                first_foreign_entry(temp.path()).unwrap(),
+                Some(temp.path().join(name)),
+            );
         }
     }
 
@@ -1060,6 +1113,34 @@ mod tests {
         assert!(roots.vera_home.symlink_metadata().is_err());
         let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(document["complete"], true);
+    }
+
+    /// ONNX Runtime installs add versioned library links, and a Python venv
+    /// links its interpreter and `lib64`.
+    #[cfg(unix)]
+    #[test]
+    fn links_in_lib_and_venv_are_removed_without_touching_their_targets() {
+        let roots = roots();
+        let outside = roots.home.join("python3");
+        fs::write(&outside, "interpreter").unwrap();
+        for (link, target) in [
+            ("lib/libonnxruntime.so.1", Path::new("libonnxruntime.so")),
+            ("venv/bin/python3", outside.as_path()),
+        ] {
+            let link = roots.vera_home.join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        fs::write(roots.vera_home.join("config.json"), "{}").unwrap();
+
+        // Without Vera's lock file the venv may be somebody else's.
+        uninstall(&roots, true);
+        assert!(roots.vera_home.join("venv/bin").exists());
+
+        fs::write(roots.vera_home.join(".venv.install.lock"), "").unwrap();
+        uninstall(&roots, true);
+        assert!(!roots.vera_home.exists());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "interpreter");
     }
 
     #[test]

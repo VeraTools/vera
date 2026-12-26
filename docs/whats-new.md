@@ -8,6 +8,7 @@ Release notes from v1.0 onward, newest first. Current benchmark results are on t
 - The stale-index warning shows again as soon as a different file changes, or a file changes after `vera update`. Before, it stayed quiet for up to 10 minutes if the number of changed files was the same.
 - `vera references` and `find_references` say when `--limit` (20 by default) cut the results off. `find_references` also says when its output size cap dropped callers.
 - `vera references` says when several functions share the queried name and receiver names cannot tell their callers apart.
+- `vera uninstall` removes the data directory again. Since v3.0.0 it stopped at Vera's own `.state.lock` and left the binary, models and saved credentials behind. When it does find a file Vera did not create, it now names that file.
 
 ## v3.0.1
 
