@@ -748,9 +748,9 @@ def run() -> int:
         if not rest and not (sys.stdin.isatty() and sys.stderr.isatty()):
             print("Next, run `vera setup` to choose a search model. Run `vera agent install` in a terminal or `vera agent install --client all --scope global` to install agent skills.", file=sys.stderr)
             return 0
-        code = run_binary(binary_path, ["agent", "install", *rest])
-        print("If this is a new install, run `vera setup` next to choose a search model.", file=sys.stderr)
-        return code
+        # Printed first: on Unix the binary replaces this process.
+        print("If this is a new install, run `vera setup` afterwards to choose a search model.", file=sys.stderr, flush=True)
+        return run_binary(binary_path, ["agent", "install", *rest])
 
     if command == "help":
         return run_binary(binary_path, ["--help"])
