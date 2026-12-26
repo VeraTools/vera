@@ -101,6 +101,9 @@ pub struct IndexFreshness {
     pub files_added: usize,
     pub files_modified: usize,
     pub files_deleted: usize,
+    /// Identifies the changed paths and the index refresh they were compared
+    /// with, so equal counts for different drift can be told apart.
+    pub fingerprint: String,
 }
 
 impl IndexFreshness {
@@ -237,12 +240,31 @@ pub fn detect_staleness(
         }
     }
     Ok(IndexFreshness {
+        fingerprint: drift_fingerprint(&metadata_store, &classified)?,
         files_added: classified.added.len(),
         files_modified: classified.modified.len()
             + classified.unreadable.len()
             + classified.error_deferred.len().max(discovery.error_skipped),
         files_deleted: classified.deleted.len(),
     })
+}
+
+fn drift_fingerprint(
+    metadata_store: &MetadataStore,
+    classified: &FileClassification,
+) -> Result<String> {
+    let refreshed_at = metadata_store.get_index_meta(INDEX_REFRESHED_AT_KEY)?;
+    let mut paths = [
+        &classified.added,
+        &classified.modified,
+        &classified.deleted,
+        &classified.unreadable,
+        &classified.error_deferred,
+    ]
+    .map(|paths| paths.iter().collect::<Vec<_>>());
+    // Discovery walks in parallel, so its order is not stable between runs.
+    paths.iter_mut().for_each(|paths| paths.sort());
+    Ok(super::content_hash(&format!("{refreshed_at:?}{paths:?}")))
 }
 
 fn path_covered_by_error_prefix(path: &str, prefixes: &[String]) -> bool {
@@ -496,6 +518,7 @@ mod tests {
             files_added: 1,
             files_modified: 2,
             files_deleted: 3,
+            ..Default::default()
         };
         assert_eq!(
             freshness.stale_warning("vera").unwrap(),
@@ -593,14 +616,7 @@ mod tests {
             .unwrap();
 
         let freshness = detect_staleness(dir.path(), &IndexingConfig::default()).unwrap();
-        assert_eq!(
-            freshness,
-            IndexFreshness {
-                files_added: 1,
-                files_modified: 1,
-                files_deleted: 1,
-            }
-        );
+        assert_eq!(freshness.summary(), "1 added, 1 modified, 1 deleted");
     }
 
     #[test]

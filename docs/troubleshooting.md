@@ -96,7 +96,7 @@ vera update .
 
 This works from any subdirectory. To keep the index current while you edit, run `vera watch .`.
 
-Vera shows an identical stale-index warning at most once every 10 minutes per index; a changed file count warns right away. Set `VERA_STALE_WARNING_ALWAYS=1` to see it on every run.
+Vera shows the stale-index warning at most once every 10 minutes while the same files are out of date. It warns again right away when another file changes, or when a file changes after an update. Set `VERA_STALE_WARNING_ALWAYS=1` to see it on every run.
 
 If `vera update .` reports no changes but results are still stale, run `vera update . --verify`. It ignores recorded file metadata and hashes every file, which helps on filesystems with unreliable timestamps.
 
