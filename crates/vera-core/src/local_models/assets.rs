@@ -16,6 +16,10 @@ use super::*;
 
 const DOWNLOAD_FAILED: &str = "could not download a model file. If this machine is offline or blocks downloads, install the files by hand (https://github.com/VeraTools/Vera/blob/master/docs/manual-install.md) or run `vera index . --full-text-only`, which needs no model";
 
+fn download_failed(error: reqwest::Error) -> anyhow::Error {
+    anyhow::anyhow!("{DOWNLOAD_FAILED} ({error})")
+}
+
 /// Download a file from HuggingFace Hub using atomic writes.
 pub async fn ensure_model_file(repo_id: &str, file_path: &str) -> Result<PathBuf> {
     ensure_model_file_with_kind(repo_id, file_path, asset_kind_for_file(file_path)).await
@@ -551,7 +555,7 @@ pub(super) async fn ensure_model_file_impl_with_revision(
         .send()
         .await
         .and_then(Response::error_for_status)
-        .context(DOWNLOAD_FAILED)?;
+        .map_err(download_failed)?;
     let mut server_digest = sha256_digest_from_response(&res)?;
     if server_digest.is_none() && base_url.trim_end_matches('/') == HUB_URL {
         let head = no_redirect_client()?.head(&url).send().await?;
@@ -588,7 +592,7 @@ pub(super) async fn ensure_model_file_impl_with_revision(
         let mut stream = res.bytes_stream();
         let show_progress = std::io::stderr().is_terminal();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| anyhow::anyhow!("Download error: {}", e))?;
+            let chunk = chunk.map_err(download_failed)?;
             hasher.update(&chunk);
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
