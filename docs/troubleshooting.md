@@ -60,6 +60,14 @@ the index at ... is incomplete because an update stopped before it finished writ
 
 A `vera update` was interrupted. Vera refuses to read the partial index. Run `vera update .` to repair it or `vera index .` to rebuild.
 
+### Index is damaged
+
+Search errors and `vera doctor` say so when the files in `.vera/` cannot be read, for example after a full disk or a crash. Rebuild from the repository root:
+
+```bash
+vera index . --replace
+```
+
 ### Index format version mismatch
 
 ```text

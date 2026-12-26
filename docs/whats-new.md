@@ -10,6 +10,7 @@ Release notes from v1.0 onward, newest first. Current benchmark results are on t
 - `vera references` says when several functions share the queried name and receiver names cannot tell their callers apart.
 - `vera uninstall` removes the data directory again. Since v3.0.0 it stopped at Vera's own `.state.lock` and left the binary, models and saved credentials behind. When it does find a file Vera did not create, it now names that file.
 - Indexing before `vera setup` now says to run `vera setup`. `vera doctor` and the npm and Python installers say it too.
+- Damaged index files are reported as such, with the command that rebuilds them. `vera doctor` now checks the index files instead of only looking for the directory, and shows a warning when they are damaged.
 
 ## v3.0.1
 

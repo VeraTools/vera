@@ -53,6 +53,22 @@ pub(crate) fn usable_index_exists_under_lock(repo_root: &std::path::Path) -> boo
     usable_index_exists_inner(repo_root, true)
 }
 
+/// Fail, naming the command that fixes it, when files of the index at
+/// `repo_root` are damaged. Reads both databases in full.
+pub fn check_index_health(repo_root: &std::path::Path) -> anyhow::Result<()> {
+    let dir = index_dir(repo_root);
+    let metadata = dir.join("metadata.db");
+    crate::storage::metadata::MetadataStore::open_existing(&metadata)?;
+    let vectors = dir.join("vectors.db");
+    if !crate::storage::sqlite_file_is_intact(&metadata)
+        || (vectors.is_file() && !crate::storage::sqlite_file_is_intact(&vectors))
+        || crate::storage::bm25::Bm25Index::open_existing(&dir.join("bm25")).is_err()
+    {
+        return Err(crate::storage::damaged_index_error(&metadata));
+    }
+    Ok(())
+}
+
 fn usable_index_exists_inner(repo_root: &std::path::Path, lock_held: bool) -> bool {
     let idx_dir = index_dir(repo_root);
     let old_dir = pipeline::sibling_index_dir(&idx_dir, "old");

@@ -390,6 +390,9 @@ fn main() {
 
     if let Err(err) = result {
         eprintln!("Error: {err:#}");
+        if let Some(hint) = vera_core::storage::damaged_index_hint(&format!("{err:#}")) {
+            eprintln!("{hint}");
+        }
         process::exit(1);
     }
 

@@ -215,6 +215,16 @@ impl MetadataStore {
     /// database and report success. Here a missing file, or a file missing
     /// any required table, becomes a re-index hint instead.
     pub fn open_existing(db_path: &std::path::Path) -> Result<Self> {
+        Self::open_read_only(db_path).map_err(|err| {
+            if super::is_damage(&format!("{err:#}")) {
+                super::damaged_index_error(db_path)
+            } else {
+                err
+            }
+        })
+    }
+
+    fn open_read_only(db_path: &std::path::Path) -> Result<Self> {
         if !db_path.is_file() {
             anyhow::bail!(
                 "no index metadata found at: {}\nRun `vera index <path>` first to create an index.",

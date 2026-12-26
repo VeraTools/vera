@@ -731,7 +731,7 @@ fn handle_search_code(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRes
         false,
     )) {
         Ok(outcomes) => outcomes,
-        Err(err) => return ToolCallResult::error(format!("Search failed: {err}")),
+        Err(err) => return ToolCallResult::error(format!("Search failed: {err:#}")),
     };
     let mut lists = Vec::with_capacity(outcomes.len());
     let mut searched = Vec::new();
@@ -750,7 +750,7 @@ fn handle_search_code(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRes
                 searched.push(i);
                 lists.push(results);
             }
-            Err(err) if i == 0 => return ToolCallResult::error(format!("Search failed: {err}")),
+            Err(err) if i == 0 => return ToolCallResult::error(format!("Search failed: {err:#}")),
             Err(err) => {
                 notices.push(format!("warning: skipped {}: {err}", root.display()));
                 lists.push(Vec::new());
@@ -820,7 +820,7 @@ fn handle_get_stats(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResul
             Ok(json) => ToolCallResult::success(json),
             Err(e) => ToolCallResult::error(format!("Failed to serialize stats: {e}")),
         },
-        Err(e) => ToolCallResult::error(format!("Failed to collect stats: {e}")),
+        Err(e) => ToolCallResult::error(format!("Failed to collect stats: {e:#}")),
     }
 }
 
@@ -845,7 +845,7 @@ fn handle_get_overview(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRe
             Ok(json) => results_with_staleness(&repo.root, json),
             Err(e) => ToolCallResult::error(format!("Failed to serialize overview: {e}")),
         },
-        Err(e) => ToolCallResult::error(format!("Failed to collect overview: {e}")),
+        Err(e) => ToolCallResult::error(format!("Failed to collect overview: {e:#}")),
     }
 }
 
@@ -899,7 +899,7 @@ fn handle_regex_search(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRe
                 Err(e) => ToolCallResult::error(format!("Failed to serialize results: {e}")),
             }
         }
-        Err(e) => ToolCallResult::error(format!("Regex search failed: {e}")),
+        Err(e) => ToolCallResult::error(format!("Regex search failed: {e:#}")),
     }
 }
 
@@ -948,7 +948,7 @@ fn handle_structural_search(args: &Value, allowed_roots: &AllowedRoots) -> ToolC
                 Err(e) => ToolCallResult::error(format!("Failed to serialize results: {e}")),
             }
         }
-        Err(e) => ToolCallResult::error(format!("Structural search failed: {e}")),
+        Err(e) => ToolCallResult::error(format!("Structural search failed: {e:#}")),
     }
 }
 
@@ -1013,7 +1013,7 @@ fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCal
                     }
                 }
             }
-            Err(err) => ToolCallResult::error(format!("Reference lookup failed: {err}")),
+            Err(err) => ToolCallResult::error(format!("Reference lookup failed: {err:#}")),
         }
     } else {
         let filters = vera_core::types::SearchFilters {
@@ -1045,7 +1045,7 @@ fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCal
                     }
                 }
             }
-            Err(err) => ToolCallResult::error(format!("Reference lookup failed: {err}")),
+            Err(err) => ToolCallResult::error(format!("Reference lookup failed: {err:#}")),
         }
     }
 }

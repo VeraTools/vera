@@ -212,14 +212,22 @@ pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
         .as_deref()
         .map(vera_core::indexing::index_dir)
         .unwrap_or_else(|| vera_core::indexing::index_dir(&cwd));
+    // An index directory awaiting crash recovery has no files to check yet.
+    let damage = index_root
+        .as_deref()
+        .filter(|_| index_dir.exists())
+        .and_then(|root| vera_core::indexing::check_index_health(root).err());
     checks.push(DoctorCheck {
         name: "current-index",
-        status: if index_root.is_some() {
+        status: if index_root.is_some() && damage.is_none() {
             CheckStatus::Ok
         } else {
             CheckStatus::Warn
         },
-        detail: index_dir.display().to_string(),
+        detail: damage.map_or_else(
+            || index_dir.display().to_string(),
+            |err| err.to_string().replace('\n', " "),
+        ),
     });
 
     let verdict = check_verdict(&checks);
