@@ -2,7 +2,6 @@
 //! embedding helpers used by both full indexing (`pipeline.rs`) and incremental
 //! updates (`update.rs`).
 
-use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -111,64 +110,11 @@ pub(crate) fn detect_language_for_path(file_path: impl AsRef<Path>) -> Language 
         })
 }
 
-pub(crate) fn hash_for_indexing_source_with_config(
-    content: &str,
-    rel_path: &str,
-    language: Language,
-    repo_root: &Path,
-    config: &crate::config::IndexingConfig,
-) -> String {
-    content_hash(&source_for_indexing_hash_with_config(
-        content, rel_path, language, repo_root, config,
-    ))
-}
-
-#[cfg(test)]
-pub(crate) fn hash_for_indexing_source(
-    content: &str,
-    rel_path: &str,
-    language: Language,
-    repo_root: &Path,
-    max_file_size_bytes: u64,
-) -> String {
-    let config = crate::config::IndexingConfig {
-        max_file_size_bytes,
-        ..Default::default()
-    };
-    hash_for_indexing_source_with_config(content, rel_path, language, repo_root, &config)
-}
-
-pub(crate) fn source_for_indexing_hash_with_config<'a>(
-    content: &'a str,
-    rel_path: &str,
-    language: Language,
-    repo_root: &Path,
-    config: &crate::config::IndexingConfig,
-) -> Cow<'a, str> {
-    if language != Language::Rst {
-        return Cow::Borrowed(content);
-    }
-
-    let absolute_path = repo_root.join(rel_path);
-    match parsing::sphinx::preprocess_rst_with_config(content, &absolute_path, repo_root, config) {
-        Ok(preprocessed) => Cow::Owned(preprocessed),
-        Err(err) => {
-            warn!(
-                file = %rel_path,
-                error = %err,
-                "failed to preprocess rst; falling back to raw source"
-            );
-            Cow::Borrowed(content)
-        }
-    }
-}
-
 /// Read, hash, parse, chunk, and extract references/type relations for a slice
 /// of repository-relative paths in parallel, preserving input order.
 pub(crate) fn parse_paths_parallel(
     root_dir: &Dir,
     rel_paths: &[&str],
-    repo_root: &Path,
     config: &VeraConfig,
     cancellation: &CancellationToken,
 ) -> Result<Vec<ParsedFileOutcome>> {
@@ -193,28 +139,10 @@ pub(crate) fn parse_paths_parallel(
             };
 
             let language = detect_language_for_path(rel_path);
-            let stamp = stamp.filter(|_| language != Language::Rst);
-
-            // RST files need Sphinx preprocessing before chunking; RST has no
-            // call-site syntax. Computing the hash before parsing ensures
-            // parse-failing RST files record the hash of the attempted source
-            // instead of re-parsing forever.
-            let normalized_source = source_for_indexing_hash_with_config(
-                &source,
-                rel_path,
-                language,
-                repo_root,
-                &config.indexing,
-            );
-            let hash = content_hash(&normalized_source);
+            let hash = content_hash(&source);
 
             let (chunks, references, type_relations, state, parse_error) =
-                match parsing::parse_file_full(
-                    &normalized_source,
-                    rel_path,
-                    language,
-                    &config.indexing,
-                ) {
+                match parsing::parse_file_full(&source, rel_path, language, &config.indexing) {
                     Ok(parsing::ParsedFile {
                         chunks,
                         references,

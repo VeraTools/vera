@@ -121,7 +121,6 @@ pub enum PathReason {
     Gitignore,
     GitExclude,
     GitGlobal,
-    RstIncludeFragment,
     TooLarge,
     EmptyFile,
     BinaryExtension,
@@ -143,7 +142,6 @@ impl std::fmt::Display for PathReason {
             Self::Gitignore => "gitignore",
             Self::GitExclude => "git_exclude",
             Self::GitGlobal => "git_global",
-            Self::RstIncludeFragment => "rst_include_fragment",
             Self::TooLarge => "too_large",
             Self::EmptyFile => "empty_file",
             Self::BinaryExtension => "binary_extension",
@@ -462,52 +460,6 @@ impl ExclusionMatcher {
     }
 }
 
-/// Evaluates discovery exclusion and ignore rules for Sphinx `.. include::`
-/// targets without rejecting legitimate `.rst.inc` fragments.
-pub(crate) struct IncludePolicy {
-    canonical_root: PathBuf,
-    overrides: Override,
-    strategy: IgnoreStrategy,
-    no_ignore: bool,
-}
-
-impl IncludePolicy {
-    pub(crate) fn new(canonical_root: PathBuf, config: &IndexingConfig) -> Result<Self> {
-        let overrides = build_overrides(&canonical_root, config)?;
-        let strategy = determine_ignore_strategy(&canonical_root, config)?;
-        Ok(Self {
-            canonical_root,
-            overrides,
-            strategy,
-            no_ignore: config.no_ignore,
-        })
-    }
-
-    /// True if `relative` (already normalized relative to `canonical_root`) is
-    /// excluded by default excludes, CLI `--exclude`, `.veraignore`, `.ignore`,
-    /// `.gitignore`, `.git/info/exclude`, or global gitignore.
-    pub(crate) fn is_excluded(&self, relative: &Path) -> Result<bool> {
-        if override_matches_path_or_any_parents(&self.overrides, relative) {
-            return Ok(true);
-        }
-        if self.no_ignore {
-            return Ok(false);
-        }
-
-        let candidate = self.canonical_root.join(relative);
-        explain::is_excluded_by_ignore_rules(
-            &self.canonical_root,
-            relative,
-            &candidate,
-            &self.strategy,
-        )
-    }
-}
-
-pub(crate) fn normalize_relative_include_path(path: &Path) -> Option<PathBuf> {
-    explain::normalize_relative_path(path)
-}
-
 /// Discover source files in a directory tree.
 ///
 /// Walks the directory respecting .gitignore patterns and default exclusions.
@@ -547,12 +499,6 @@ pub(crate) fn discover_files_with_fingerprints(
     stored: Option<&HashMap<String, crate::storage::metadata::FileFingerprint>>,
 ) -> Result<DiscoveryResult> {
     discover_files_with_stamp_lookup(root, config, cancellation, |rel_path| {
-        // RST hashes include dependencies, so its own stat can never certify it.
-        if crate::indexing::ingest::detect_language_for_path(rel_path)
-            == crate::types::Language::Rst
-        {
-            return None;
-        }
         stored
             .and_then(|map| map.get(rel_path))
             .and_then(|fp| fp.file_stamp.as_deref())
@@ -760,13 +706,6 @@ fn discover_file<'a, F>(
 where
     F: Fn(&str) -> Option<&'a str>,
 {
-    // Sphinx include fragments are inlined into parent RST documents,
-    // so indexing them separately duplicates content by default.
-    if !config.no_default_excludes && is_rst_include_fragment(path) {
-        debug!("skipping rst include fragment: {}", path.display());
-        return DiscoveryOutcome::Skipped;
-    }
-
     let relative_path = match path.strip_prefix(root) {
         Ok(rel) => rel.to_string_lossy().to_string(),
         Err(_) => path.to_string_lossy().to_string(),
@@ -1010,14 +949,6 @@ pub(super) fn is_binary_extension(path: &Path) -> bool {
             BINARY_EXTENSIONS
                 .iter()
                 .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-        })
-}
-
-pub(super) fn is_rst_include_fragment(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.len() >= 8 && name.as_bytes()[name.len() - 8..].eq_ignore_ascii_case(b".rst.inc")
         })
 }
 
@@ -1627,65 +1558,6 @@ mod tests {
         assert!(
             !paths.iter().any(|p| p.starts_with("build")),
             "build should be excluded"
-        );
-    }
-
-    #[test]
-    fn rst_include_fragments_excluded_by_default() {
-        let dir = TempDir::new().unwrap();
-        let docs = dir.path().join("docs");
-        let includes = docs.join("includes");
-        fs::create_dir_all(&includes).unwrap();
-
-        fs::write(
-            docs.join("index.rst"),
-            ".. include:: includes/common.rst.inc\n",
-        )
-        .unwrap();
-        fs::write(includes.join("common.rst.inc"), "Shared include fragment\n").unwrap();
-
-        let result = discover_files(dir.path(), &default_config()).unwrap();
-        let names: Vec<&str> = result
-            .files
-            .iter()
-            .map(|f| f.relative_path.as_str())
-            .collect();
-
-        assert!(names.contains(&"docs/index.rst"));
-        assert!(
-            !names.contains(&"docs/includes/common.rst.inc"),
-            "rst include fragment should be excluded by default"
-        );
-    }
-
-    #[test]
-    fn rst_include_fragments_included_when_default_excludes_disabled() {
-        let dir = TempDir::new().unwrap();
-        let docs = dir.path().join("docs");
-        let includes = docs.join("includes");
-        fs::create_dir_all(&includes).unwrap();
-
-        fs::write(
-            docs.join("index.rst"),
-            ".. include:: includes/common.rst.inc\n",
-        )
-        .unwrap();
-        fs::write(includes.join("common.rst.inc"), "Shared include fragment\n").unwrap();
-
-        let mut config = default_config();
-        config.no_default_excludes = true;
-
-        let result = discover_files(dir.path(), &config).unwrap();
-        let names: Vec<&str> = result
-            .files
-            .iter()
-            .map(|f| f.relative_path.as_str())
-            .collect();
-
-        assert!(names.contains(&"docs/index.rst"));
-        assert!(
-            names.contains(&"docs/includes/common.rst.inc"),
-            "rst include fragment should be included with no_default_excludes"
         );
     }
 

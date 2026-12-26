@@ -100,7 +100,8 @@ fn parse_file_inner(
         });
     }
     if language == Language::Rst {
-        let (chunks, diagnostics) = parse_rst_section_chunks(source, file_path)?;
+        let (chunks, diagnostics) =
+            parse_rst_section_chunks(&sphinx::normalize_rst(source), file_path)?;
         return Ok(ParsedFile {
             chunks: chunker::split_oversized_chunks(chunks, config.max_chunk_bytes),
             references: Vec::new(),

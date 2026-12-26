@@ -572,6 +572,17 @@ impl MetadataStore {
             .context("failed to query files with chunks")
     }
 
+    /// Whether any chunk of `language` is indexed.
+    pub(crate) fn has_chunks_by_language(&self, language: Language) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunks WHERE language = ?1)",
+                [language.to_string()],
+                |row| row.get(0),
+            )
+            .context("failed to check indexed languages")
+    }
+
     /// Whether a file has any stored chunks, without loading their content.
     pub fn has_chunks_by_file(&self, file_path: &str) -> Result<bool> {
         let mut stmt = self
@@ -2816,7 +2827,7 @@ mod tests {
 
     #[test]
     fn legacy_index_without_part_column_upgrades_or_requires_reindex() {
-        // Legacy version "1" must not be considered current; current version is "2"
+        // Legacy version "1" must not be considered current; a missing version is not either
         let legacy_store = {
             let s = MetadataStore::open_in_memory().unwrap();
             s.set_index_meta(crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY, "1")

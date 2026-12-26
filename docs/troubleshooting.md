@@ -74,7 +74,7 @@ vera index . --replace
 Index format version mismatch. Run `vera index <path>` to rebuild the index.
 ```
 
-The index was built by an older Vera release (for example format v2 before v3.0.0 retired `sqlite-vec`). Rebuild it with `vera index <path>` (`--replace` is not required for outdated format indexes).
+The index was built by an older Vera release. Rebuild it with `vera index <path>`; you do not need `--replace`. Coming from 3.0.x, you only see this in repositories with reStructuredText (`.rst`) files, where the old index could cite wrong lines. Other 3.0.x indexes keep working.
 
 ### `.vera/` shows up in git
 

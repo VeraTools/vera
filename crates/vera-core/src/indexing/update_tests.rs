@@ -946,53 +946,6 @@ async fn update_modified_file() {
     assert!(!results.is_empty(), "BM25 should find new function");
 }
 
-#[tokio::test]
-async fn update_detects_rst_include_dependency_changes() {
-    let (dir, provider, config, _) = indexed_repo(&[
-        (
-            "docs/index.rst",
-            "Guide\n=====\n\n.. include:: includes/common.rst.inc\n",
-        ),
-        (
-            "docs/includes/common.rst.inc",
-            "Original include fragment text.\n",
-        ),
-    ])
-    .await;
-
-    let idx = index_dir(&dir.path().canonicalize().unwrap());
-    let metadata = MetadataStore::open(&idx.join("metadata.db")).unwrap();
-    let indexed_files = metadata.indexed_files().unwrap();
-    assert!(indexed_files.contains(&"docs/index.rst".to_string()));
-    assert!(
-        !indexed_files.contains(&"docs/includes/common.rst.inc".to_string()),
-        "rst include fragments should not be indexed as standalone files"
-    );
-
-    fs::write(
-        dir.path().join("docs/includes/common.rst.inc"),
-        "Updated include fragment text from dependency.\n",
-    )
-    .unwrap();
-
-    let update_summary = update_repository(dir.path(), &provider, &config, "mock-model")
-        .await
-        .unwrap();
-
-    assert_eq!(update_summary.files_modified, 1);
-    assert_eq!(update_summary.files_added, 0);
-    assert_eq!(update_summary.files_deleted, 0);
-
-    let bm25 = Bm25Index::open(&idx.join("bm25")).unwrap();
-    let results = bm25
-        .search("Updated include fragment text from dependency", 10)
-        .unwrap();
-    assert!(
-        !results.is_empty(),
-        "BM25 should reflect updated included RST content"
-    );
-}
-
 // ── Update: file added ──────────────────────────────────────────────
 
 #[tokio::test]
@@ -1433,7 +1386,6 @@ fn discovery_error_prefix_defers_deletions_for_affected_subtree() {
     let classified = crate::indexing::freshness::classify_files(
         &discovery,
         &stored,
-        dir.path(),
         &crate::config::IndexingConfig::default(),
         false,
         &CancellationToken::new(),

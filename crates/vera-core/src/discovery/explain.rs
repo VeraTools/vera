@@ -15,10 +15,9 @@ use tracing::warn;
 use crate::config::IndexingConfig;
 
 use super::{
-    IgnoreDecision, IgnoreMatchExplanation, IgnoreStrategy, PathDecision, PathExplanation,
-    PathReason, determine_ignore_strategy, is_binary_content, is_binary_extension,
-    is_rst_include_fragment, override_matches_path_or_any_parents, override_specs,
-    strip_root_prefix,
+    IgnoreDecision, IgnoreMatchExplanation, PathDecision, PathExplanation, PathReason,
+    determine_ignore_strategy, is_binary_content, is_binary_extension,
+    override_matches_path_or_any_parents, override_specs, strip_root_prefix,
 };
 
 /// Explain why a path would or would not be indexed.
@@ -195,23 +194,6 @@ pub fn explain_path(root: &Path, path: &Path, config: &IndexingConfig) -> Result
                 IgnoreDecision::None => {}
             }
         }
-    }
-
-    if !config.no_default_excludes && is_rst_include_fragment(&candidate) {
-        return Ok(path_excluded(
-            display_input,
-            absolute_display,
-            relative_path,
-            IgnoreMatchExplanation {
-                reason: PathReason::RstIncludeFragment,
-                source: Some("default excludes".to_string()),
-                pattern: Some("*.rst.inc".to_string()),
-                details: Some(
-                    "reStructuredText include fragments are skipped because their content is indexed through the parent document"
-                        .to_string(),
-                ),
-            },
-        ));
     }
 
     if metadata.len() > config.max_file_size_bytes {
@@ -492,86 +474,6 @@ fn find_git_worktree_root(start: &Path) -> Option<PathBuf> {
         current = dir.parent();
     }
     None
-}
-
-/// Evaluate ignore rules (`.veraignore`, `.ignore`, `.gitignore`,
-/// `.git/info/exclude`, global gitignore) with `WalkBuilder`-compatible
-/// top-down directory pruning for `IncludePolicy`.
-pub(super) fn is_excluded_by_ignore_rules(
-    canonical_root: &Path,
-    relative: &Path,
-    candidate: &Path,
-    strategy: &IgnoreStrategy,
-) -> Result<bool> {
-    let mut parents = Vec::new();
-    let mut current = relative.parent();
-    while let Some(parent) = current {
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        parents.push(parent);
-        current = parent.parent();
-    }
-
-    for parent in parents.into_iter().rev() {
-        let parent_abs = canonical_root.join(parent);
-        if eval_ignore_decision(canonical_root, parent, &parent_abs, strategy, true)? == Some(true)
-        {
-            return Ok(true);
-        }
-    }
-
-    Ok(
-        eval_ignore_decision(canonical_root, relative, candidate, strategy, false)?
-            .unwrap_or(false),
-    )
-}
-
-fn eval_ignore_decision(
-    canonical_root: &Path,
-    relative: &Path,
-    candidate: &Path,
-    strategy: &IgnoreStrategy,
-    is_dir: bool,
-) -> Result<Option<bool>> {
-    for decision in [
-        explain_custom_ignore_match(canonical_root, relative, strategy.use_veraignore)?,
-        explain_named_ignore_match(
-            canonical_root,
-            relative,
-            ".ignore",
-            PathReason::DotIgnore,
-            is_dir,
-        )?,
-        if strategy.use_gitignore {
-            explain_named_ignore_match(
-                canonical_root,
-                relative,
-                ".gitignore",
-                PathReason::Gitignore,
-                is_dir,
-            )?
-        } else {
-            IgnoreDecision::None
-        },
-        if strategy.use_gitignore {
-            explain_git_exclude_match(canonical_root, candidate)?
-        } else {
-            IgnoreDecision::None
-        },
-        if strategy.use_gitignore {
-            explain_git_global_match(candidate)?
-        } else {
-            IgnoreDecision::None
-        },
-    ] {
-        match decision {
-            IgnoreDecision::Ignore(_) => return Ok(Some(true)),
-            IgnoreDecision::Whitelist(_) => return Ok(Some(false)),
-            IgnoreDecision::None => {}
-        }
-    }
-    Ok(None)
 }
 
 /// Read a small regular text file without blocking on FIFOs.
