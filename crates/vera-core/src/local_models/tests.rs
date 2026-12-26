@@ -562,6 +562,22 @@ fn required_dependency_status_ignores_optional_cuda_tensorrt_libraries() {
 }
 
 #[tokio::test]
+async fn unreachable_model_host_gets_a_next_step() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let home = temp_dir.path().join(".vera");
+    let result = ensure_model_file_impl(
+        "test-repo",
+        "model.onnx",
+        LocalModelAssetKind::Onnx,
+        "http://127.0.0.1:0",
+        Some(&home),
+    )
+    .await;
+    let message = format!("{:#}", result.unwrap_err());
+    assert!(message.contains("--full-text-only"), "{message}");
+}
+
+#[tokio::test]
 async fn test_download_failure_cleanup() {
     let temp_dir = tempfile::tempdir().unwrap();
     let home = temp_dir.path().join(".vera");

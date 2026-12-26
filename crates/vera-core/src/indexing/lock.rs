@@ -106,12 +106,7 @@ impl IndexLock {
         if is_in_process_locked(lock_path) {
             return Ok(None);
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path)
-            .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+        let file = open_lock_file(lock_path)?;
         if !try_lock_exclusive(&file)? {
             return Ok(None);
         }
@@ -179,12 +174,7 @@ impl IndexLock {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path)
-            .with_context(|| format!("failed to open lock file {}", lock_path.display()));
+        let file = open_lock_file(lock_path);
         let file = match file {
             Ok(file) => file,
             Err(err) => {
@@ -281,11 +271,50 @@ fn unlock(file: &File) -> Result<()> {
     }
 }
 
+fn open_lock_file(lock_path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)
+        .map_err(|err| {
+            let mut message = format!("failed to open lock file {}", lock_path.display());
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                message.push_str(
+                    ". Vera keeps its index in the project directory, so make that directory writable or index a writable copy",
+                );
+            }
+            anyhow::Error::new(err).context(message)
+        })
+}
+
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_project_directory_gets_a_next_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        let read_only = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(repo.path(), read_only).unwrap();
+        if File::create(repo.path().join("probe")).is_ok() {
+            return; // root ignores directory permissions
+        }
+        let err = IndexLock::acquire_blocking_for_repo(repo.path())
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("make that directory writable"),
+            "{err:#}"
+        );
+    }
 
     #[test]
     fn index_lock_excludes_other_processes_and_releases() {
