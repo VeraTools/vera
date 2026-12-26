@@ -480,7 +480,19 @@ fn remove(
     };
 
     let locations = resolve_locations(resolved_client, resolved_scope)?;
-    do_remove(&locations, json_output)
+    do_remove(&locations, json_output)?;
+    // Before 3.1 this client installed to the directory Amp and Kimi read, so
+    // a copy there may belong to them.
+    if resolved_client == AgentClient::Agents && resolved_scope != AgentScope::Project {
+        let old = resolve_locations(AgentClient::Amp, AgentScope::Global)?;
+        for location in old.iter().filter(|l| l.path.join("SKILL.md").exists()) {
+            eprintln!(
+                "{} still holds a Vera skill, which Amp and Kimi read. To remove it, run `vera agent remove --client amp`.",
+                location.path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn remove_interactive() -> anyhow::Result<()> {

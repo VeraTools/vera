@@ -18,7 +18,7 @@ Release notes from v1.0 onward, newest first. Current benchmark results are on t
 - Damaged index files are reported as such, with the command that rebuilds them. `vera doctor` now checks the index files instead of only looking for the directory, and shows a warning when they are damaged.
 - `vera search`, `grep` and `structural` print `No results found.` on stderr instead of nothing, and name a `--lang` value that is not a known language.
 - Searching a directory that has nothing to index says so, instead of telling you to run `vera index .` again.
-- `vera agent install --client agents` ("Universal" in the picker) installs globally to `~/.agents/skills`, which Codex, Cursor, Copilot, Gemini CLI and OpenCode read. It used `~/.config/agents/skills`, which only Amp and Kimi read. Copies there keep being updated.
+- `vera agent install --client agents` ("Universal" in the picker) installs globally to `~/.agents/skills`, which Codex, Cursor, Copilot, Gemini CLI and OpenCode read. It used `~/.config/agents/skills`, which only Amp and Kimi read. `vera agent sync` still updates copies there.
 - `vera agent install` and the setup wizard preselect the coding agents they find on your machine. Before, nothing was selected and pressing Enter installed nothing.
 - `vera references response` lists calls to `response` before calls to `Response`. Matching still ignores case, but the exact case no longer loses its place to the limit.
 - `vera references Cache::flush` and `find_references` say to look up the bare name. Before, they reported no callers, which reads as unused.
