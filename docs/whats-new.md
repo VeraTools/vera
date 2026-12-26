@@ -2,6 +2,30 @@
 
 Release notes from v1.0 onward, newest first. Current benchmark results are on the [benchmarks page](benchmarks.md), and every command is described in the [feature guide](features.md). Upgrading from 2.x? Read the [v3 migration guide](migration-v3.md). Upgrading from 1.x? Read the [v2 migration guide](migration-v2.md) first.
 
+## Unreleased
+
+**Before you upgrade:** repositories that contain reStructuredText (`.rst`) files need one rebuild. Vera refuses the old index there and prints the command: `vera index <path>`. Other 3.0.x indexes keep working.
+
+- Search results from `.rst` files cite the real file and line. Vera used to copy the text of `.. include::` files into the page that included them, so a result could name a line past the end of the page, and an included changelog was indexed twice. Included files, and `.rst.inc` fragments, are now indexed once under their own path. Rewritten toctrees and roles no longer shift the line numbers below them. (Index format 4.)
+- `vera setup --api` now recommends `cohere/rerank-5-pro` instead of `qwen/qwen3-reranker-8b`, still with Qwen3 8B embeddings on OpenRouter. It costs less and ranked at least as well in our test: about $0.54 per 1,000 reranked searches against $1.25. Setup also sends this model 50 candidates per search instead of 20, because that ranked better. Existing setups keep their reranker and settings. Run `vera setup --api` again to switch; the index does not change. [Other tested models](models.md#other-rerankers-on-openrouter).
+- Dependency lockfiles such as `uv.lock` and `Cargo.lock` rank below source code unless the query names the file.
+- `vera references` and the MCP `find_references` tool now name the files whose callers they left out because the file changed after indexing. Before, those callers disappeared without a message, and the answer could be "No callers found". Run `vera update .` to include them.
+- The stale-index warning shows again as soon as a different file changes, or a file changes after `vera update`. Before, it stayed quiet for up to 10 minutes if the number of changed files was the same.
+- `vera references` and `find_references` say when `--limit` (20 by default) cut the results off. `find_references` also says when its output size cap dropped callers.
+- `vera references` says when several functions share the queried name and receiver names cannot tell their callers apart.
+- `vera uninstall` removes the data directory again. Since v3.0.0 it stopped at Vera's own `.state.lock` and left the binary, models and saved credentials behind. When it does find a file Vera did not create, it now names that file.
+- Indexing before `vera setup` now says to run `vera setup`. `vera doctor` and the npm and Python installers say it too.
+- Damaged index files are reported as such, with the command that rebuilds them. `vera doctor` now checks the index files instead of only looking for the directory, and shows a warning when they are damaged.
+- `vera search`, `grep` and `structural` print `No results found.` on stderr instead of nothing, and name a `--lang` value that is not a known language.
+- Searching a directory that has nothing to index says so, instead of telling you to run `vera index .` again.
+- `vera agent install --client agents` ("Universal" in the picker) installs globally to `~/.agents/skills`, which Codex, Cursor, Copilot, Gemini CLI and OpenCode read. It used `~/.config/agents/skills`, which only Amp and Kimi read. `vera agent sync` still updates copies there.
+- `vera agent install` and the setup wizard preselect the coding agents they find on your machine. Before, nothing was selected and pressing Enter installed nothing.
+- `vera references response` lists calls to `response` before calls to `Response`. Matching still ignores case, but the exact case no longer loses its place to the limit.
+- `vera references Cache::flush` and `find_references` say to look up the bare name. Before, they reported no callers, which reads as unused.
+- Vera is listed in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.VeraTools/vera`.
+- Download progress and log colours are left out when stderr is not a terminal.
+- When a model download fails, or the project directory is read-only, the error includes a next step.
+
 ## v3.0.1
 
 - Indexing large repositories through an embedding API is more reliable. Some endpoints apply the model's 32K-token context to the whole request, so batches of long chunks were rate limited or refused on every attempt and the index failed. Vera now limits each request to about 80 KB of text in addition to `embedding.batch_size`. If a batch still exhausts its rate-limit retries, Vera resends it as two smaller requests. Existing indexes stay valid.

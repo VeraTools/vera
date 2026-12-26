@@ -449,6 +449,7 @@ pub fn run(json_output: bool) -> Result<()> {
         InstallLayout {
             home: &home,
             vera_home: &vera_home,
+            is_default_vera_home: std::env::var_os("VERA_HOME").is_none_or(|v| v.is_empty()),
             cwd: &cwd,
             user_bin_dir: user_bin_dir.as_deref(),
             recorded_binary: recorded_binary.as_deref(),
@@ -465,6 +466,8 @@ pub fn run(json_output: bool) -> Result<()> {
 struct InstallLayout<'a> {
     home: &'a Path,
     vera_home: &'a Path,
+    /// Whether `vera_home` is Vera's own default directory, not an override.
+    is_default_vera_home: bool,
     cwd: &'a Path,
     user_bin_dir: Option<&'a Path>,
     /// The binary the installer recorded in `install.json`, read before the
@@ -475,6 +478,16 @@ struct InstallLayout<'a> {
     cargo_bin: &'a Path,
 }
 
+// Lock files outlive the command that took them, so a normal setup leaves
+// `.state.lock` behind. They prove nothing about ownership: Vera also takes
+// them in a shared directory, and around a virtual environment it reuses.
+const LOCK_FILES: &[&str] = &[
+    ".state.lock",
+    ".lib.install.lock",
+    ".venv.install.lock",
+    "adaptive-batch-scaler.json.lock",
+];
+
 fn is_vera_data_file(name: &str) -> bool {
     const FILES: &[&str] = &[
         "config.json",
@@ -483,14 +496,18 @@ fn is_vera_data_file(name: &str) -> bool {
         "update-check.json",
         "adaptive-batch-scaler.json",
     ];
-    if name == ".DS_Store" || FILES.contains(&name) {
+    if name == ".DS_Store" || FILES.contains(&name) || LOCK_FILES.contains(&name) {
         return true;
     }
-    let Some((base, digits)) = name.rsplit_once(".tmp.") else {
+    // Interrupted atomic writes: `<file>.tmp.<pid>[.<counter>]`, which some
+    // writers prefix with a dot.
+    let Some((base, suffix)) = name.rsplit_once(".tmp.") else {
         return false;
     };
-    !digits.is_empty()
-        && digits.bytes().all(|ch| ch.is_ascii_digit())
+    let base = base.strip_prefix('.').unwrap_or(base);
+    suffix
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|ch| ch.is_ascii_digit()))
         && (FILES.contains(&base)
             || FILES
                 .iter()
@@ -512,32 +529,56 @@ fn holds_only_versioned_releases(bin: &Path) -> Result<bool> {
 }
 
 /// An override may name a shared directory. Delete it only when every entry
-/// has a name and file type Vera creates (no symlinks inside), and whenever
+/// has a name and file type Vera creates, and whenever
 /// generic subdirectories (`bin`, `models`, `lib`, `venv`) are present, at
 /// least one Vera metadata/receipt file (`config.json`, `credentials.json`,
 /// `install.json`, `update-check.json`, `adaptive-batch-scaler.json`) proves
 /// the directory actually belongs to Vera.
-fn contains_only_vera_files(dir: &Path) -> Result<bool> {
-    let mut saw_generic_dir = false;
+///
+/// Symlinks are refused, except the ones Vera's own installs create: versioned
+/// library names in `lib`, and any link in a `venv` that Vera created. Removal
+/// never follows links. Installs before 3.1 did not mark the `venv`, so there
+/// the lock file vouches for it, but only in the default directory.
+///
+/// Returns the first entry that rules out deletion, or `None` when the
+/// directory is Vera's.
+fn first_foreign_entry(dir: &Path, is_default_dir: bool) -> Result<Option<PathBuf>> {
+    let mut generic_dir = None;
     let mut saw_vera_marker = false;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_symlink() {
-            return Ok(false);
+            return Ok(Some(entry.path()));
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let ours = if kind.is_dir() && name == "bin" {
-            saw_generic_dir = true;
+            generic_dir = Some(entry.path());
             holds_only_versioned_releases(&entry.path())?
         } else if kind.is_dir() {
-            saw_generic_dir = true;
-            matches!(name.as_ref(), "models" | "lib" | "venv")
-                && contains_symlinks_recursive(&entry.path(), 64)
-                    .is_ok_and(|has_symlinks| !has_symlinks)
+            generic_dir = Some(entry.path());
+            match name.as_ref() {
+                "venv"
+                    if entry
+                        .path()
+                        .join(vera_core::local_models::MANAGED_VENV_MARKER)
+                        .is_file()
+                        || is_default_dir && dir.join(".venv.install.lock").is_file() =>
+                {
+                    true
+                }
+                "models" | "lib" | "venv" => {
+                    contains_symlinks_recursive(&entry.path(), name == "lib", 64)
+                        .is_ok_and(|has_symlinks| !has_symlinks)
+                }
+                _ => false,
+            }
         } else if kind.is_file() {
-            if name != ".DS_Store" && is_vera_data_file(&name) {
+            if name != ".DS_Store"
+                && !LOCK_FILES.contains(&name.as_ref())
+                && is_vera_data_file(&name)
+            {
                 saw_vera_marker = true;
             }
             is_vera_data_file(&name)
@@ -545,13 +586,42 @@ fn contains_only_vera_files(dir: &Path) -> Result<bool> {
             false
         };
         if !ours {
-            return Ok(false);
+            return Ok(Some(entry.path()));
         }
     }
-    Ok(!(saw_generic_dir && !saw_vera_marker))
+    Ok(generic_dir.filter(|_| !saw_vera_marker))
 }
 
-fn contains_symlinks_recursive(dir: &Path, max_depth: usize) -> Result<bool> {
+/// Whether a link has the shape the ONNX Runtime installer gives it:
+/// `libfoo.so.1.2 -> libfoo.so` or `libfoo.1.2.dylib -> libfoo.dylib`.
+fn is_versioned_library_link(link: &Path) -> bool {
+    let Ok(target) = fs::read_link(link) else {
+        return false;
+    };
+    let (Some(name), Some(target)) = (link.file_name(), target.to_str()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    let version = if target.ends_with(".so") {
+        name.strip_prefix(target)
+    } else {
+        target.strip_suffix(".dylib").and_then(|stem| {
+            name.strip_prefix(stem)
+                .and_then(|rest| rest.strip_suffix(".dylib"))
+        })
+    };
+    !target.contains('/')
+        && version.is_some_and(|version| {
+            version.starts_with('.') && version[1..].starts_with(|ch: char| ch.is_ascii_digit())
+        })
+}
+
+/// `allow_library_links` ignores the links described above.
+fn contains_symlinks_recursive(
+    dir: &Path,
+    allow_library_links: bool,
+    max_depth: usize,
+) -> Result<bool> {
     if max_depth == 0 {
         return Ok(true);
     }
@@ -559,9 +629,14 @@ fn contains_symlinks_recursive(dir: &Path, max_depth: usize) -> Result<bool> {
         let entry = entry?;
         let ft = entry.file_type()?;
         if ft.is_symlink() {
+            if allow_library_links && is_versioned_library_link(&entry.path()) {
+                continue;
+            }
             return Ok(true);
         }
-        if ft.is_dir() && contains_symlinks_recursive(&entry.path(), max_depth - 1)? {
+        if ft.is_dir()
+            && contains_symlinks_recursive(&entry.path(), allow_library_links, max_depth - 1)?
+        {
             return Ok(true);
         }
     }
@@ -617,6 +692,7 @@ fn run_at(
     let InstallLayout {
         home,
         vera_home,
+        is_default_vera_home,
         cwd,
         user_bin_dir,
         recorded_binary,
@@ -625,7 +701,12 @@ fn run_at(
     let mut removed = Vec::new();
     let mut left_in_place: Vec<(PathBuf, &'static str)> = Vec::new();
     let data_exists = vera_home.exists();
-    let owned_data = !data_exists || contains_only_vera_files(vera_home)?;
+    let foreign_entry = if data_exists {
+        first_foreign_entry(vera_home, is_default_vera_home)?
+    } else {
+        None
+    };
+    let owned_data = foreign_entry.is_none();
     let bin_root = owned_data.then(|| vera_home.join("bin"));
 
     // 1. Remove agent skill files (all clients, all scopes).
@@ -700,7 +781,16 @@ fn run_at(
 
     // 3. Remove Vera data directory (binary cache, models, libs, config, credentials).
     if data_exists {
-        if owned_data {
+        if let Some(foreign) = &foreign_entry {
+            let reason = "contains files Vera did not create";
+            writeln!(
+                stderr,
+                "  Left in place: {}: {reason} ({})",
+                vera_home.display(),
+                foreign.display()
+            )?;
+            left_in_place.push((vera_home.to_path_buf(), reason));
+        } else {
             let remove_result = fs::canonicalize(vera_home)
                 .map_err(anyhow::Error::from)
                 .and_then(|target| remove_dir_best_effort(&target))
@@ -726,10 +816,6 @@ fn run_at(
                     leftover_failures.push((vera_home.to_path_buf(), error));
                 }
             }
-        } else {
-            let reason = "contains files Vera did not create";
-            writeln!(stderr, "  Left in place: {}: {reason}", vera_home.display())?;
-            left_in_place.push((vera_home.to_path_buf(), reason));
         }
     }
 
@@ -866,6 +952,7 @@ mod tests {
             InstallLayout {
                 home: &roots.home,
                 vera_home: &roots.vera_home,
+                is_default_vera_home: true,
                 cwd: &roots.cwd,
                 user_bin_dir: Some(roots.user_bin_dir.as_path()),
                 recorded_binary: None,
@@ -892,6 +979,7 @@ mod tests {
             InstallLayout {
                 home: &roots.home,
                 vera_home: &roots.vera_home,
+                is_default_vera_home: true,
                 cwd: &roots.cwd,
                 user_bin_dir: Some(roots.user_bin_dir.as_path()),
                 recorded_binary: None,
@@ -1000,6 +1088,11 @@ mod tests {
             "config.tmp.123",
             "install.tmp.9",
             "install.json.tmp.9",
+            ".config.json.tmp.9.1",
+            ".state.lock",
+            ".lib.install.lock",
+            ".venv.install.lock",
+            "adaptive-batch-scaler.json.lock",
             ".DS_Store",
         ] {
             fs::write(roots.vera_home.join(name), "data").unwrap();
@@ -1041,7 +1134,10 @@ mod tests {
             } else {
                 fs::write(temp.path().join(name), "foreign").unwrap();
             }
-            assert!(!contains_only_vera_files(temp.path()).unwrap(), "{name}");
+            assert_eq!(
+                first_foreign_entry(temp.path(), true).unwrap(),
+                Some(temp.path().join(name)),
+            );
         }
     }
 
@@ -1060,6 +1156,75 @@ mod tests {
         assert!(roots.vera_home.symlink_metadata().is_err());
         let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(document["complete"], true);
+    }
+
+    /// ONNX Runtime installs add versioned library links, and a Python venv
+    /// links its interpreter and `lib64`.
+    #[cfg(unix)]
+    #[test]
+    fn links_in_lib_and_venv_are_removed_without_touching_their_targets() {
+        let roots = roots();
+        let outside = roots.home.join("python3");
+        fs::write(&outside, "interpreter").unwrap();
+        for (link, target) in [
+            ("lib/libonnxruntime.so.1", Path::new("libonnxruntime.so")),
+            ("venv/bin/python3", outside.as_path()),
+        ] {
+            let link = roots.vera_home.join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        fs::write(roots.vera_home.join("config.json"), "{}").unwrap();
+
+        // Vera also takes the lock around a venv it reuses, so in a shared
+        // directory only the marker says who created it.
+        fs::write(roots.vera_home.join(".venv.install.lock"), "").unwrap();
+        assert_eq!(
+            first_foreign_entry(&roots.vera_home, false).unwrap(),
+            Some(roots.vera_home.join("venv"))
+        );
+        assert_eq!(first_foreign_entry(&roots.vera_home, true).unwrap(), None);
+
+        let marker = vera_core::local_models::MANAGED_VENV_MARKER;
+        fs::write(roots.vera_home.join("venv").join(marker), "").unwrap();
+        assert_eq!(first_foreign_entry(&roots.vera_home, false).unwrap(), None);
+        uninstall(&roots, true);
+        assert!(!roots.vera_home.exists());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "interpreter");
+    }
+
+    /// Running Vera once in a shared directory leaves its lock files there.
+    #[test]
+    fn lock_files_do_not_make_a_shared_directory_veras() {
+        let roots = roots();
+        fs::create_dir_all(roots.vera_home.join("models")).unwrap();
+        fs::write(roots.vera_home.join("models/weights.bin"), "user data").unwrap();
+        for lock in LOCK_FILES {
+            fs::write(roots.vera_home.join(lock), "").unwrap();
+        }
+
+        uninstall(&roots, true);
+
+        assert!(roots.vera_home.join("models/weights.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_vera_did_not_create_in_lib_keeps_the_directory() {
+        for (link, target, ours) in [
+            ("libonnxruntime.so.1.27.0", "libonnxruntime.so", true),
+            ("libonnxruntime.1.27.0.dylib", "libonnxruntime.dylib", true),
+            ("libssl.so", "libssl.so.3", false),
+            ("current", "release-2", false),
+            ("libonnxruntime.so.1", "/opt/libonnxruntime.so", false),
+        ] {
+            let roots = roots();
+            fs::create_dir_all(roots.vera_home.join("lib")).unwrap();
+            fs::write(roots.vera_home.join("config.json"), "{}").unwrap();
+            std::os::unix::fs::symlink(target, roots.vera_home.join("lib").join(link)).unwrap();
+            uninstall(&roots, true);
+            assert_eq!(!roots.vera_home.exists(), ours, "{link}");
+        }
     }
 
     #[test]
@@ -1194,6 +1359,7 @@ mod tests {
             InstallLayout {
                 home: &roots.home,
                 vera_home: &roots.vera_home,
+                is_default_vera_home: true,
                 cwd: &roots.cwd,
                 user_bin_dir: Some(&roots.user_bin_dir),
                 recorded_binary: Some(&recorded),
@@ -1801,6 +1967,7 @@ mod tests {
             InstallLayout {
                 home: &home,
                 vera_home: &vera_home,
+                is_default_vera_home: true,
                 cwd: &temp.path().join("project"),
                 user_bin_dir: Some(bin.as_path()),
                 recorded_binary: None,
@@ -1867,6 +2034,7 @@ mod tests {
             InstallLayout {
                 home: &roots.home,
                 vera_home: &roots.vera_home,
+                is_default_vera_home: true,
                 cwd: &roots.cwd,
                 user_bin_dir: Some(bin.as_path()),
                 recorded_binary: Some(recorded.as_path()),
@@ -2070,6 +2238,7 @@ mod tests {
             InstallLayout {
                 home: &roots.home,
                 vera_home: &roots.vera_home,
+                is_default_vera_home: true,
                 cwd: &roots.cwd,
                 user_bin_dir: Some(roots.user_bin_dir.as_path()),
                 recorded_binary: None,
@@ -2112,6 +2281,7 @@ mod tests {
             InstallLayout {
                 home: &roots.home,
                 vera_home: &roots.vera_home,
+                is_default_vera_home: true,
                 cwd: &roots.cwd,
                 user_bin_dir: Some(roots.user_bin_dir.as_path()),
                 recorded_binary: None,

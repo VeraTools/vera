@@ -84,7 +84,7 @@ class Contracts(unittest.TestCase):
         for stdin, stderr, rest in [(True, True, []), (True, False, []), (False, True, []), (False, False, []), (False, False, ["--client", "all", "--scope", "global"])]:
             with self.subTest(stdin=stdin, stderr=stderr, rest=rest), patch.object(sys, "argv", ["vera-ai", "install", *rest]), \
                     patch.object(wrapper, "ensure_binary_installed", return_value=(Path("binary"), "1.0.0")) as ensure, \
-                    patch.object(wrapper, "run_binary", return_value=7) as run, \
+                    patch.object(wrapper, "run_binary", side_effect=lambda *_: self.assertIn("run `vera setup`", output.getvalue()) or 7) as run, \
                     patch.object(sys.stdin, "isatty", return_value=stdin), \
                     patch.object(sys, "stderr", new_callable=io.StringIO) as output:
                 with patch.object(output, "isatty", return_value=stderr):
@@ -97,6 +97,7 @@ class Contracts(unittest.TestCase):
                     run.assert_not_called()
                     self.assertIn("vera agent install --client all --scope global", output.getvalue())
                 self.assertIn("Vera 1.0.0 installed.", output.getvalue())
+                self.assertIn("run `vera setup`", output.getvalue())
 
 
 class Fixture(unittest.TestCase):

@@ -2,17 +2,17 @@
 
 use crate::chunk_text::file_name;
 use crate::config::RetrievalConfig;
-use crate::corpus::{ContentClass, classify_content};
+use crate::corpus::ContentClass;
 use crate::retrieval::query_classifier::QueryType;
 use crate::retrieval::query_utils::{file_stem, path_depth};
 use crate::types::{SearchFilters, SearchResult, SymbolType};
 
 use super::RankingStage;
 use super::content::{
-    COVERAGE_EXPONENT, content_defines_query_keyword, coverage_ratio, coverage_weight,
-    is_definition_symbol, is_public_symbol, is_reexport_barrel, looks_like_impl_block,
-    prefers_source_over_docs, prefers_structural_chunks, structural_chunk_bias,
-    symbol_keyword_bonus,
+    COVERAGE_EXPONENT, content_defines_query_keyword, content_role, coverage_ratio,
+    coverage_weight, is_definition_symbol, is_public_symbol, is_reexport_barrel,
+    looks_like_impl_block, prefers_source_over_docs, prefers_structural_chunks,
+    structural_chunk_bias, symbol_keyword_bonus,
 };
 use super::path::{
     file_stem_prefix_matches_identifier, identifier_matches_parent_dir, is_compat_path,
@@ -33,7 +33,7 @@ pub(super) fn score_prior_with_config(
         RankingStage::PostRerank => 0.55,
     };
     let depth = path_depth(&result.file_path) as f64;
-    let role = classify_content(&result.file_path, result.language, &result.content);
+    let role = content_role(features, result);
     let mut bonus = 0.0;
     let file_path = result.file_path.to_ascii_lowercase();
     let result_filename = file_name(&result.file_path).to_ascii_lowercase();

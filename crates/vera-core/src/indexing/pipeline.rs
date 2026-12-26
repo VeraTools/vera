@@ -468,7 +468,6 @@ where
 
     let spawn_parse = |start_file_index: usize| {
         let discovery = Arc::clone(&discovery);
-        let repo_root = Arc::clone(&repo_root);
         let config = config.clone();
         let cancellation = cancellation.clone();
         tokio::task::spawn_blocking(move || {
@@ -478,7 +477,6 @@ where
                 start_file_index,
                 window_chunk_target,
                 parse_group_size,
-                &repo_root,
                 &config,
                 &cancellation,
             )?;
@@ -702,7 +700,6 @@ fn parse_window(
     start_file_index: usize,
     window_chunk_target: usize,
     parse_group_size: usize,
-    repo_root: &Path,
     config: &VeraConfig,
     cancellation: &CancellationToken,
 ) -> Result<ParsedWindow> {
@@ -730,7 +727,6 @@ fn parse_window(
         ) = parse_discovered_files_parallel(
             discovery,
             &discovery.files[window.next_file_index..group_end],
-            repo_root,
             config,
             cancellation,
         )?;
@@ -1044,7 +1040,6 @@ fn store_worker(
 pub(crate) fn parse_discovered_files_parallel(
     discovery: &DiscoveryResult,
     files: &[discovery::DiscoveredFile],
-    repo_root: &Path,
     config: &VeraConfig,
     cancellation: &CancellationToken,
 ) -> Result<(
@@ -1056,13 +1051,7 @@ pub(crate) fn parse_discovered_files_parallel(
     Vec<FileIndexState>,
 )> {
     let rel_paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
-    let outcomes = parse_paths_parallel(
-        &discovery.root_dir,
-        &rel_paths,
-        repo_root,
-        config,
-        cancellation,
-    )?;
+    let outcomes = parse_paths_parallel(&discovery.root_dir, &rel_paths, config, cancellation)?;
 
     let mut all_chunks = Vec::new();
     let mut parse_errors = Vec::new();

@@ -115,3 +115,79 @@ fn full_text_only_commands_need_no_embedding_configuration() {
     assert!(summary.contains("full-text only"));
     assert!(!summary.contains("Embeddings generated"));
 }
+
+#[test]
+fn stale_warning_repeats_only_when_different_files_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for file in ["a.rs", "b.rs"] {
+        std::fs::write(repo.join(file), "pub fn target() {}\n").unwrap();
+    }
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vera"))
+            .current_dir(&repo)
+            .env("HOME", dir.path().join("home"))
+            .env("VERA_HOME", dir.path().join("vera-home"))
+            .env("VERA_NO_UPDATE_CHECK", "1")
+            .env_remove("VERA_STALE_WARNING_ALWAYS")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        stderr
+    };
+    let warns = || run(&["grep", "target"]).contains("1 modified");
+    let edit = |file: &str, text: &str| std::fs::write(repo.join(file), text).unwrap();
+
+    run(&["index", ".", "--full-text-only"]);
+    edit("a.rs", "pub fn target() { one(); }\n");
+    assert!(warns());
+    assert!(!warns(), "the same drift must stay quiet");
+
+    // One modified file again, but a different one.
+    edit("a.rs", "pub fn target() {}\n");
+    edit("b.rs", "pub fn target() { two(); }\n");
+    assert!(warns());
+
+    // The same file drifts again after an update.
+    run(&["update", "."]);
+    edit("b.rs", "pub fn target() { three(); }\n");
+    assert!(warns());
+    assert!(!warns(), "the same drift must stay quiet");
+}
+
+#[test]
+fn references_name_definitions_that_receivers_cannot_tell_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "impl Cache {\n    pub fn flush(&self) {}\n}\n\
+         impl Disk {\n    pub fn flush(&self) {}\n}\n\
+         pub fn one(store: Cache) {\n    store.flush();\n    single();\n}\n\
+         pub fn two(store: Disk) {\n    store.flush();\n}\n\
+         pub fn single() {}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vera"))
+            .current_dir(dir.path())
+            .env("VERA_HOME", dir.path().join(".vera-home"))
+            .env("VERA_NO_UPDATE_CHECK", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        stderr
+    };
+    run(&["index", ".", "--full-text-only"]);
+    let stderr = run(&["references", "flush"]);
+    assert!(
+        stderr.contains("2 definitions are named 'flush'"),
+        "{stderr}"
+    );
+    let stderr = run(&["references", "single"]);
+    assert!(!stderr.contains("definitions"), "{stderr}");
+}

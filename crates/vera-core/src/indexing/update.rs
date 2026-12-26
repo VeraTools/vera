@@ -432,7 +432,6 @@ where
 
     let (metadata_store, disc, stored, vectorless_files, mut classified) = {
         let idx_dir = idx_dir.clone();
-        let repo_root = repo_root.clone();
         let indexing_config = config.indexing.clone();
         let verify = options.verify;
         let cancellation = cancellation.clone();
@@ -450,7 +449,6 @@ where
             let classified = super::freshness::classify_files(
                 &disc,
                 &stored,
-                &repo_root,
                 &indexing_config,
                 verify,
                 &cancellation,
@@ -555,18 +553,11 @@ where
         // stay staged in memory and are written only after embedding succeeds.
         let (parsed_prepared, parsed_errors, read_errors) = {
             let root_dir = disc.root_dir.clone();
-            let repo_root = repo_root.clone();
             let config = config.clone();
             let cancellation = cancellation.clone();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let rel_paths: Vec<&str> = files_to_index.iter().map(|(p, _)| p.as_str()).collect();
-                let outcomes = parse_paths_parallel(
-                    &root_dir,
-                    &rel_paths,
-                    &repo_root,
-                    &config,
-                    &cancellation,
-                )?;
+                let outcomes = parse_paths_parallel(&root_dir, &rel_paths, &config, &cancellation)?;
                 let (prepared, errors, unreadable) = super::ingest::collect_parsed_outcomes(
                     outcomes
                         .into_iter()
@@ -796,6 +787,12 @@ where
                     store
                         .backfill_file_stamps(&backfills)
                         .context("failed to refresh unchanged file stamps")?;
+                    // New chunks are in the current format even when a file that
+                    // stays dirty keeps the snapshot below from being recorded.
+                    store.set_index_meta(
+                        crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY,
+                        crate::indexing::freshness::INDEX_FORMAT_VERSION,
+                    )?;
                     let dirty = store.dirty_file_paths()?;
                     if dirty.is_empty() {
                         super::freshness::record_index_snapshot(store, &indexing_config)
@@ -1153,7 +1150,6 @@ mod checkpoint_tests {
 
 #[cfg(test)]
 mod regression_tests {
-    use super::super::ingest::hash_for_indexing_source;
     use super::content_hash;
     use crate::config::VeraConfig;
     use crate::embedding::test_helpers::MockProvider;
@@ -1163,32 +1159,7 @@ mod regression_tests {
     };
     use crate::storage::bm25::Bm25Index;
     use crate::storage::metadata::MetadataStore;
-    use crate::types::Language;
     use tempfile::tempdir;
-
-    #[test]
-    fn rst_update_hash_matches_the_preprocessed_source_the_pipeline_indexes() {
-        // The pipeline hashes the preprocessed RST it chunks (even in its
-        // parse-error branch), so the update-side hash must agree or the file
-        // is re-parsed on every run.
-        let temp = tempdir().unwrap();
-        let source_path = temp.path().join("guide.rst");
-        let source = "Guide\n=====\n\nSee :doc:`Other </other>`.\n";
-        std::fs::write(&source_path, source).unwrap();
-
-        let preprocessed = crate::parsing::sphinx::preprocess_rst_with_limit(
-            source,
-            &source_path,
-            temp.path(),
-            1024,
-        )
-        .unwrap();
-        let update_hash =
-            hash_for_indexing_source(source, "guide.rst", Language::Rst, temp.path(), 1024);
-
-        assert_ne!(content_hash(source), update_hash);
-        assert_eq!(content_hash(&preprocessed), update_hash);
-    }
 
     #[tokio::test]
     async fn retired_character_cap_blocks_search_and_update_without_replacing_chunks() {
@@ -1257,7 +1228,8 @@ mod regression_tests {
                     5,
                     &filters,
                 ),
-                crate::retrieval::search_callers(&idx, "old_name", 5, &filters),
+                crate::retrieval::search_callers(&idx, "old_name", 5, &filters)
+                    .map(|callers| callers.results),
                 crate::retrieval::type_relations::search_explicit_implementations(
                     &idx, "old_name", 5, &filters,
                 ),

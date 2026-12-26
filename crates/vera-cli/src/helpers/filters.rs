@@ -92,6 +92,28 @@ pub fn prepare_indexed_search(
     Ok((index_dir, filters))
 }
 
+/// Explain an empty result on stderr. `--json` and `--raw` already say so on
+/// stdout, so they only get the hint about a `--lang` value that can never match.
+pub fn print_no_results_note(filters: &vera_core::types::SearchFilters, stdout_says_so: bool) {
+    if !stdout_says_so {
+        eprintln!("No results found.");
+    }
+    if let Some(language) = unknown_language(filters) {
+        eprintln!(
+            "hint: `{language}` is not a language Vera knows. Use the full name, such as `python` or `typescript`."
+        );
+    }
+}
+
+fn unknown_language(filters: &vera_core::types::SearchFilters) -> Option<&str> {
+    filters.language.as_deref().filter(|language| {
+        language
+            .to_ascii_lowercase()
+            .parse::<vera_core::types::Language>()
+            .is_err()
+    })
+}
+
 /// Warn when a `--path` pattern matched none of the indexed files.
 ///
 /// Empty results look the same whether the query found nothing or the filter

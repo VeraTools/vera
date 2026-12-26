@@ -356,14 +356,26 @@ pub(crate) fn install_interactive() -> anyhow::Result<()> {
         }
     }
 
+    let detected: Vec<AgentClient> = AgentClient::all_concrete()
+        .filter(|client| client_detected(*client, &home))
+        .collect();
+    let preselected = if installed_clients.is_empty() {
+        detected.clone()
+    } else {
+        installed_clients
+    };
     let mut multi = cliclack::multiselect(
         "Select agents to add or update (Space toggles, Enter confirms; empty skips)",
     )
-    .initial_values(installed_clients)
+    .initial_values(preselected)
     .required(false)
     .max_rows(10);
     for status in &statuses {
-        multi = multi.item(status.client, status.client.display_name(), status.hint());
+        let mut hint = status.hint();
+        if hint.is_empty() && detected.contains(&status.client) {
+            hint = "found on this machine".to_string();
+        }
+        multi = multi.item(status.client, status.client.display_name(), hint);
     }
     let selected: Vec<AgentClient> = multi.interact()?;
     if selected.is_empty() {
@@ -468,7 +480,19 @@ fn remove(
     };
 
     let locations = resolve_locations(resolved_client, resolved_scope)?;
-    do_remove(&locations, json_output)
+    do_remove(&locations, json_output)?;
+    // Before 3.1 this client installed to the directory Amp and Kimi read, so
+    // a copy there may belong to them.
+    if resolved_client == AgentClient::Agents && resolved_scope != AgentScope::Project {
+        let old = resolve_locations(AgentClient::Amp, AgentScope::Global)?;
+        for location in old.iter().filter(|l| l.path.join("SKILL.md").exists()) {
+            eprintln!(
+                "{} still holds a Vera skill, which Amp and Kimi read. To remove it, run `vera agent remove --client amp`.",
+                location.path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn remove_interactive() -> anyhow::Result<()> {
@@ -784,12 +808,14 @@ fn remove_owned_skill_files(target_dir: &Path) -> anyhow::Result<bool> {
     // Prune now-empty subdirectories and the skill root non-recursively so any
     // user-authored extra files remain intact, while still surfacing permission
     // errors when an empty directory cannot be removed.
-    let refs_dir = target_dir.join("references");
-    if fs::symlink_metadata(&refs_dir).is_ok_and(|m| m.is_dir())
-        && let Err(err) = fs::remove_dir(&refs_dir)
-        && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
-    {
-        return Err(err).with_context(|| format!("failed to remove {}", refs_dir.display()));
+    for name in ["references", "agents"] {
+        let dir = target_dir.join(name);
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            && let Err(err) = fs::remove_dir(&dir)
+            && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
+        {
+            return Err(err).with_context(|| format!("failed to remove {}", dir.display()));
+        }
     }
     if let Err(err) = fs::remove_dir(target_dir)
         && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
@@ -1061,6 +1087,15 @@ pub(crate) fn all_skill_paths(cwd: Option<&Path>, home: &Path) -> anyhow::Result
     Ok(paths.into_iter().collect())
 }
 
+/// Whether the client's own configuration directory exists. Directories shared
+/// by several clients (`~/.agents`, `~/.config/agents`) say nothing about one.
+fn client_detected(client: AgentClient, home: &Path) -> bool {
+    skill_path_for(client, AgentScope::Global, home, home)
+        .ok()
+        .and_then(|path| Some(path.parent()?.parent()?.to_path_buf()))
+        .is_some_and(|dir| !dir.ends_with(".agents") && !dir.ends_with("agents") && dir.is_dir())
+}
+
 fn collect_client_install_statuses(
     scope: AgentScope,
     cwd: &Path,
@@ -1157,9 +1192,7 @@ fn skill_path_for(
     }
 
     let base = match (client, scope) {
-        (AgentClient::Agents, AgentScope::Global) => {
-            home.join(".config").join("agents").join("skills")
-        }
+        (AgentClient::Agents, AgentScope::Global) => home.join(".agents").join("skills"),
         (AgentClient::Agents, AgentScope::Project) => cwd.join(".agents").join("skills"),
         (AgentClient::Amp, AgentScope::Global) => {
             home.join(".config").join("agents").join("skills")
@@ -2048,6 +2081,30 @@ mod tests {
                 .iter()
                 .any(|location| location.scope == AgentScope::Project)
         );
+    }
+
+    #[test]
+    fn universal_skill_uses_agents_dir_in_both_scopes() {
+        let cwd = Path::new("/tmp/project");
+        let home = Path::new("/tmp/home");
+        for (scope, root) in [(AgentScope::Global, home), (AgentScope::Project, cwd)] {
+            assert_eq!(
+                skill_path_for(AgentClient::Agents, scope, cwd, home).unwrap(),
+                root.join(".agents/skills/vera")
+            );
+        }
+    }
+
+    #[test]
+    fn only_clients_with_their_own_config_directory_are_detected() {
+        let home = tempdir().unwrap();
+        for dir in [".claude", ".agents", ".config/agents", ".config/opencode"] {
+            fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        let detected: Vec<_> = AgentClient::all_concrete()
+            .filter(|client| client_detected(*client, home.path()))
+            .collect();
+        assert_eq!(detected, [AgentClient::Claude, AgentClient::Opencode]);
     }
 
     #[test]

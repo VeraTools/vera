@@ -71,13 +71,8 @@ pub async fn estimate_index<P: EmbeddingProvider>(
         let mut embed_sample = Vec::new();
         let start = Instant::now();
         for group in files.chunks(MAX_PARSE_FILE_GROUP) {
-            let (chunks, ..) = parse_discovered_files_parallel(
-                &discovery,
-                group,
-                &repo_root,
-                &parse_config,
-                &cancellation,
-            )?;
+            let (chunks, ..) =
+                parse_discovered_files_parallel(&discovery, group, &parse_config, &cancellation)?;
             sampled_chunks += chunks.len();
             embed_sample.extend(stride_sample(&chunks, per_group_sample));
         }

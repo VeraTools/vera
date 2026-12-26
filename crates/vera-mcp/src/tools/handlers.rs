@@ -731,7 +731,7 @@ fn handle_search_code(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRes
         false,
     )) {
         Ok(outcomes) => outcomes,
-        Err(err) => return ToolCallResult::error(format!("Search failed: {err}")),
+        Err(err) => return ToolCallResult::error(format!("Search failed: {err:#}")),
     };
     let mut lists = Vec::with_capacity(outcomes.len());
     let mut searched = Vec::new();
@@ -750,7 +750,7 @@ fn handle_search_code(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRes
                 searched.push(i);
                 lists.push(results);
             }
-            Err(err) if i == 0 => return ToolCallResult::error(format!("Search failed: {err}")),
+            Err(err) if i == 0 => return ToolCallResult::error(format!("Search failed: {err:#}")),
             Err(err) => {
                 notices.push(format!("warning: skipped {}: {err}", root.display()));
                 lists.push(Vec::new());
@@ -820,7 +820,7 @@ fn handle_get_stats(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallResul
             Ok(json) => ToolCallResult::success(json),
             Err(e) => ToolCallResult::error(format!("Failed to serialize stats: {e}")),
         },
-        Err(e) => ToolCallResult::error(format!("Failed to collect stats: {e}")),
+        Err(e) => ToolCallResult::error(format!("Failed to collect stats: {e:#}")),
     }
 }
 
@@ -845,7 +845,7 @@ fn handle_get_overview(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRe
             Ok(json) => results_with_staleness(&repo.root, json),
             Err(e) => ToolCallResult::error(format!("Failed to serialize overview: {e}")),
         },
-        Err(e) => ToolCallResult::error(format!("Failed to collect overview: {e}")),
+        Err(e) => ToolCallResult::error(format!("Failed to collect overview: {e:#}")),
     }
 }
 
@@ -899,7 +899,7 @@ fn handle_regex_search(args: &Value, allowed_roots: &AllowedRoots) -> ToolCallRe
                 Err(e) => ToolCallResult::error(format!("Failed to serialize results: {e}")),
             }
         }
-        Err(e) => ToolCallResult::error(format!("Regex search failed: {e}")),
+        Err(e) => ToolCallResult::error(format!("Regex search failed: {e:#}")),
     }
 }
 
@@ -948,7 +948,28 @@ fn handle_structural_search(args: &Value, allowed_roots: &AllowedRoots) -> ToolC
                 Err(e) => ToolCallResult::error(format!("Failed to serialize results: {e}")),
             }
         }
-        Err(e) => ToolCallResult::error(format!("Structural search failed: {e}")),
+        Err(e) => ToolCallResult::error(format!("Structural search failed: {e:#}")),
+    }
+}
+
+/// Notice for `find_references` results cut off by the output budget or, when
+/// `more` is set, by the requested limit.
+fn cutoff_notice(emitted: usize, found: usize, more: bool, what: &str) -> Option<String> {
+    const NARROW: &str = "narrow with `changed`, `since`, or `base`";
+    if emitted < found {
+        Some(format!(
+            "Output truncated to {MCP_OUTPUT_BUDGET} bytes ({emitted} of {found} {what} shown). To see the rest, {NARROW}."
+        ))
+    } else if more && found >= MAX_LIMIT {
+        Some(format!(
+            "Only the first {found} {what} are shown, which is the maximum. To see the rest, {NARROW}."
+        ))
+    } else if more {
+        Some(format!(
+            "Only the first {found} {what} are shown. Raise `limit` (max {MAX_LIMIT}) or {NARROW}."
+        ))
+    } else {
+        None
     }
 }
 
@@ -984,25 +1005,19 @@ fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCal
                 if let Some(paths) = exact_paths.as_ref() {
                     results.retain(|result| paths.contains(&result.file_path));
                 }
+                let more = results.len() > limit;
                 results.truncate(limit);
                 match budgeted_json_array(&results, MCP_OUTPUT_BUDGET) {
                     Ok((json, emitted)) => {
-                        let notices = if emitted < results.len() {
-                            vec![format!(
-                                "Output truncated to {MCP_OUTPUT_BUDGET} bytes ({emitted} of {} callees shown). Pass a smaller `limit` or narrower `path` filter to narrow results.",
-                                results.len()
-                            )]
-                        } else {
-                            Vec::new()
-                        };
-                        results_with_notices(&repo.root, json, notices)
+                        let notice = cutoff_notice(emitted, results.len(), more, "callees");
+                        results_with_notices(&repo.root, json, notice.into_iter().collect())
                     }
                     Err(err) => {
                         ToolCallResult::error(format!("Failed to serialize references: {err}"))
                     }
                 }
             }
-            Err(err) => ToolCallResult::error(format!("Reference lookup failed: {err}")),
+            Err(err) => ToolCallResult::error(format!("Reference lookup failed: {err:#}")),
         }
     } else {
         let filters = vera_core::types::SearchFilters {
@@ -1012,19 +1027,33 @@ fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCal
             ..Default::default()
         };
         match vera_core::retrieval::search_callers(&index_dir, symbol, limit, &filters) {
-            Ok(results) => {
+            Ok(search) => {
                 let signatures_only = args
                     .get("compact")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                match compact_results_json(&results, MCP_OUTPUT_BUDGET, signatures_only) {
-                    Ok(json) => results_with_staleness(&repo.root, json),
+                match compact_results_json(&search.results, MCP_OUTPUT_BUDGET, signatures_only) {
+                    Ok(json) => {
+                        let command = crate::staleness::vera_command(&repo.root);
+                        let emitted = serde_json::from_str::<Vec<serde::de::IgnoredAny>>(&json)
+                            .map_or(0, |items| items.len());
+                        let found = search.results.len();
+                        let notices = cutoff_notice(emitted, found, search.truncated, "callers")
+                            .into_iter()
+                            .chain(
+                                vera_core::retrieval::qualified_symbol_hint(symbol)
+                                    .filter(|_| found == 0),
+                            )
+                            .chain(search.changed_files_warning(&command))
+                            .collect();
+                        results_with_notices(&repo.root, json, notices)
+                    }
                     Err(err) => {
                         ToolCallResult::error(format!("Failed to serialize references: {err}"))
                     }
                 }
             }
-            Err(err) => ToolCallResult::error(format!("Reference lookup failed: {err}")),
+            Err(err) => ToolCallResult::error(format!("Reference lookup failed: {err:#}")),
         }
     }
 }
@@ -1090,11 +1119,16 @@ mod tests {
             "src/dependency.rs",
             "pub fn dependency_marker() {}\npub fn dependency_caller() { dependency_marker(); }\n",
         );
+        index_keyword_only(dir.path());
+        dir
+    }
+
+    fn index_keyword_only(root: &std::path::Path) {
         search_runtime()
             .unwrap()
             .block_on(
                 vera_core::indexing::pipeline::index_repository_with_progress_and_cancellation(
-                    dir.path(),
+                    root,
                     None::<&vera_core::embedding::DynamicProvider>,
                     &vera_core::config::VeraConfig::default(),
                     "",
@@ -1103,7 +1137,6 @@ mod tests {
                 ),
             )
             .unwrap();
-        dir
     }
 
     fn allow_paths(paths: &[&std::path::Path]) -> AllowedRoots {
@@ -1309,6 +1342,69 @@ mod tests {
             }));
             assert_eq!(result.content.len(), 1, "{tool}: {:?}", result.content);
         }
+    }
+
+    #[test]
+    fn callers_in_a_changed_file_are_reported_as_skipped() {
+        let dir = keyword_repo();
+        crate::test_support::write_file(
+            dir.path(),
+            "src/dependency.rs",
+            "// moved\npub fn dependency_marker() {}\npub fn dependency_caller() { dependency_marker(); }\n",
+        );
+        let result = handle_tool_call_with_roots(
+            "find_references",
+            &serde_json::json!({"repo": dir.path(), "symbol": "dependency_marker"}),
+            &allow_paths(&[dir.path()]),
+        );
+        assert_eq!(result.content[0].text, "[]");
+        let notice = &result.content[1].text;
+        assert!(
+            notice.contains("not shown: src/dependency.rs. Run `vera -C "),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn references_cut_off_by_limit_or_budget_say_so() {
+        let dir = temporary_repo();
+        let calls: String = (0..150)
+            .map(|i| format!("pub fn caller_{i}() {{ target(); other(); }}\n"))
+            .collect();
+        crate::test_support::write_file(
+            dir.path(),
+            "src/lib.rs",
+            &format!("pub fn target() {{}}\npub fn other() {{}}\n{calls}"),
+        );
+        index_keyword_only(dir.path());
+        let allowed = allow_paths(&[dir.path()]);
+        for (args, expected) in [
+            (
+                serde_json::json!({"symbol": "target"}),
+                "Only the first 20 callers are shown. Raise `limit`",
+            ),
+            (
+                serde_json::json!({"symbol": "target", "limit": 200}),
+                "of 150 callers shown). To see the rest, narrow with `changed`",
+            ),
+            (
+                serde_json::json!({"symbol": "caller_1", "callees": true, "limit": 1}),
+                "Only the first 1 callees are shown. Raise `limit`",
+            ),
+        ] {
+            let mut args = args;
+            args["repo"] = serde_json::json!(dir.path());
+            let result = handle_tool_call_with_roots("find_references", &args, &allowed);
+            assert!(!result.is_error, "{:?}", result.content);
+            let notice = &result.content[1].text;
+            assert!(notice.contains(expected), "{notice}");
+        }
+        let all = handle_tool_call_with_roots(
+            "find_references",
+            &serde_json::json!({"repo": dir.path(), "symbol": "caller_1", "callees": true}),
+            &allowed,
+        );
+        assert_eq!(all.content.len(), 1, "{:?}", all.content);
     }
 
     #[test]

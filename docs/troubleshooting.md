@@ -60,13 +60,21 @@ the index at ... is incomplete because an update stopped before it finished writ
 
 A `vera update` was interrupted. Vera refuses to read the partial index. Run `vera update .` to repair it or `vera index .` to rebuild.
 
+### Index is damaged
+
+Search errors and `vera doctor` say so when files in `.vera/` are corrupted, for example after a full disk or a crash. Rebuild from the repository root:
+
+```bash
+vera index . --replace   # add --full-text-only for a keyword-only index
+```
+
 ### Index format version mismatch
 
 ```text
 Index format version mismatch. Run `vera index <path>` to rebuild the index.
 ```
 
-The index was built by an older Vera release (for example format v2 before v3.0.0 retired `sqlite-vec`). Rebuild it with `vera index <path>` (`--replace` is not required for outdated format indexes).
+The index was built by an older Vera release. Rebuild it with `vera index <path>`; you do not need `--replace`. Coming from 3.0.x, you only see this in repositories with reStructuredText (`.rst`) files, where the old index could cite wrong lines. Other 3.0.x indexes keep working.
 
 ### `.vera/` shows up in git
 
@@ -96,7 +104,7 @@ vera update .
 
 This works from any subdirectory. To keep the index current while you edit, run `vera watch .`.
 
-Vera shows an identical stale-index warning at most once every 10 minutes per index; a changed file count warns right away. Set `VERA_STALE_WARNING_ALWAYS=1` to see it on every run.
+Vera shows the stale-index warning at most once every 10 minutes while the same files are out of date. It warns again right away when another file changes, or when a file changes after an update. Set `VERA_STALE_WARNING_ALWAYS=1` to see it on every run.
 
 If `vera update .` reports no changes but results are still stale, run `vera update . --verify`. It ignores recorded file metadata and hashes every file, which helps on filesystems with unreliable timestamps.
 

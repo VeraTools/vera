@@ -23,39 +23,147 @@ fn default_config() -> VeraConfig {
 
 #[cfg(any(unix, windows))]
 #[tokio::test]
-async fn full_index_publishes_stamps_for_stable_reads_but_not_rst_dependencies() {
+async fn full_index_publishes_stamps_for_stable_reads() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("lib.rs"), "fn stable() {}\n").unwrap();
-    fs::write(
-        root.path().join("guide.rst"),
-        "Guide\n=====\n\n.. include:: fragment.rst.inc\n",
-    )
-    .unwrap();
-    fs::write(
-        root.path().join("fragment.rst.inc"),
-        "Before include edit\n",
-    )
-    .unwrap();
+    fs::write(root.path().join("guide.rst"), "Guide\n=====\n").unwrap();
     std::thread::sleep(Duration::from_millis(3100));
-    let config = default_config();
-    index_repository(root.path(), &MockProvider::new(8), &config, "mock-model")
-        .await
-        .unwrap();
+    index_repository(
+        root.path(),
+        &MockProvider::new(8),
+        &default_config(),
+        "mock-model",
+    )
+    .await
+    .unwrap();
     let metadata = MetadataStore::open(&index_dir(root.path()).join("metadata.db")).unwrap();
     let files = metadata.file_fingerprints().unwrap();
     assert!(files["lib.rs"].file_stamp.is_some());
-    assert!(files["guide.rst"].file_stamp.is_none());
+    assert!(files["guide.rst"].file_stamp.is_some());
     assert_eq!(
         files["lib.rs"].content_hash,
         content_hash("fn stable() {}\n")
     );
-    fs::write(root.path().join("fragment.rst.inc"), "After include edit\n").unwrap();
-    assert_eq!(
-        crate::indexing::detect_staleness(root.path(), &config.indexing)
-            .unwrap()
-            .files_modified,
-        1
+}
+
+/// Every chunk cites lines that exist in the file it names, whether a page
+/// includes a changelog that is indexed anyway or a `.rst.inc` fragment.
+#[tokio::test]
+async fn rst_includes_are_cited_at_their_real_file_and_line() {
+    let root = tempfile::tempdir().unwrap();
+    let changelog = format!(
+        "Changelog\n=========\n\n{}\nVersion 1.0\n-----------\n\nwalrus support\n",
+        "- entry\n".repeat(40)
     );
+    let files = [
+        (
+            "docs/changes.rst",
+            "Changes\n=======\n\n.. toctree::\n\n   other\n\nSee :doc:`the\nguide </guide>`.\n\n.. include:: ../CHANGES.rst\n\nafter the include\n\n.. include:: note.rst.inc\n".to_string(),
+        ),
+        ("CHANGES.rst", changelog),
+        ("docs/note.rst.inc", "narwhal fragment\n".to_string()),
+    ];
+    fs::create_dir(root.path().join("docs")).unwrap();
+    for (path, content) in &files {
+        fs::write(root.path().join(path), content).unwrap();
+    }
+    index_repository(
+        root.path(),
+        &MockProvider::new(8),
+        &default_config(),
+        "mock-model",
+    )
+    .await
+    .unwrap();
+
+    let metadata = MetadataStore::open(&index_dir(root.path()).join("metadata.db")).unwrap();
+    let mut chunks = Vec::new();
+    for (path, content) in &files {
+        let in_file = metadata.get_chunks_by_file(path).unwrap();
+        assert!(!in_file.is_empty(), "{path} is indexed");
+        for chunk in &in_file {
+            assert!(
+                chunk.line_end as usize <= content.lines().count(),
+                "{chunk:?}"
+            );
+        }
+        chunks.extend(in_file);
+    }
+    let cited = |text: &str| {
+        let hits: Vec<_> = chunks.iter().filter(|c| c.content.contains(text)).collect();
+        assert_eq!(hits.len(), 1, "{text} is stored once");
+        let offset = hits[0].content.lines().position(|l| l == text).unwrap();
+        (
+            hits[0].file_path.clone(),
+            hits[0].line_start as usize + offset,
+        )
+    };
+    assert_eq!(cited("walrus support"), ("CHANGES.rst".into(), 48));
+    assert_eq!(cited("narwhal fragment"), ("docs/note.rst.inc".into(), 1));
+    assert_eq!(cited("after the include"), ("docs/changes.rst".into(), 13));
+}
+
+/// Format 3 stored included text under the wrong file and line. Such an index is
+/// refused with the command to run, while one without RST stays usable and is
+/// upgraded by the next update.
+#[tokio::test]
+async fn format_3_index_is_refused_only_when_it_holds_rst() {
+    use super::super::freshness::{INDEX_FORMAT_VERSION, INDEX_FORMAT_VERSION_KEY};
+    let config = default_config();
+    let provider = MockProvider::new(8);
+    let filters = crate::types::SearchFilters::default();
+    let search = crate::retrieval::search_service::SearchContext::bm25_only();
+    for (file, content, usable) in [
+        ("lib.rs", "fn walrus() {}\n", true),
+        ("guide.rst", "Guide\n=====\n\nwalrus\n", false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(file), content).unwrap();
+        index_repository(root.path(), &provider, &config, "mock-model")
+            .await
+            .unwrap();
+        let idx = index_dir(root.path());
+        let store = MetadataStore::open(&idx.join("metadata.db")).unwrap();
+        store.set_index_meta(INDEX_FORMAT_VERSION_KEY, "3").unwrap();
+        let health = super::super::check_index_health(root.path());
+        assert_eq!(health.is_ok(), usable, "{health:?}");
+
+        let found = search
+            .search(&idx, "walrus", None, &config, &filters, 5)
+            .await;
+        let updated =
+            crate::indexing::update_repository(root.path(), &provider, &config, "mock-model").await;
+        assert_eq!(super::super::usable_index_exists(root.path()), usable);
+        if usable {
+            assert_eq!(found.unwrap().0.len(), 1);
+            updated.unwrap();
+            assert_eq!(
+                store
+                    .get_index_meta(INDEX_FORMAT_VERSION_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some(INDEX_FORMAT_VERSION)
+            );
+        } else {
+            for error in [found.err().unwrap(), updated.err().unwrap()] {
+                let error = error.to_string();
+                assert!(error.contains("Run `vera index "), "{error}");
+            }
+            // `vera index` replaces it without `--replace`.
+            index_repository_with_progress_and_cancellation_with_replace(
+                root.path(),
+                Some(&provider),
+                &config,
+                "mock-model",
+                |_| {},
+                &CancellationToken::new(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(super::super::usable_index_exists(root.path()));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1142,4 +1250,38 @@ async fn successful_index_publishes_hashes_and_freshness() {
             .unwrap()
             .is_some()
     );
+}
+
+/// `vera doctor` must not call an index healthy when search cannot use it.
+#[tokio::test]
+async fn health_check_covers_vectors_and_interrupted_updates() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("lib.rs"), "fn stable() {}\n").unwrap();
+    index_repository(
+        root.path(),
+        &MockProvider::new(8),
+        &default_config(),
+        "mock-model",
+    )
+    .await
+    .unwrap();
+    let check = || crate::indexing::check_index_health(root.path());
+    check().unwrap();
+
+    let dir = index_dir(root.path());
+    let metadata = MetadataStore::open(&dir.join("metadata.db")).unwrap();
+    metadata.set_index_meta("index_complete", "0").unwrap();
+    assert!(check().unwrap_err().to_string().contains("vera update"));
+    metadata.set_index_meta("index_complete", "1").unwrap();
+    check().unwrap();
+
+    let vectors = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "f32"))
+        .unwrap();
+    fs::write(&vectors, [0u8; 3]).unwrap();
+    assert!(check().unwrap_err().to_string().contains("--replace"));
+    fs::remove_file(dir.join("vectors.db")).unwrap();
+    assert!(check().unwrap_err().to_string().contains("--replace"));
 }

@@ -2,12 +2,13 @@
 
 use crate::chunk_text::file_name;
 use crate::config::RetrievalConfig;
-use crate::corpus::{ContentClass, classify_content, classify_path, content_class_label};
+use crate::corpus::{ContentClass, classify_path, content_class_label};
 use crate::retrieval::query_classifier::QueryType;
 use crate::retrieval::query_utils::file_stem;
 use crate::types::{Language, SearchResult};
 use std::collections::HashMap;
 
+use super::content::content_role;
 use super::query::{QueryFeatures, common_prefix_len, identifier_stems};
 
 /// Pool-relative filename and parent-directory keyword boost scale.
@@ -66,8 +67,7 @@ pub(super) fn apply_keyword_path_boost(
             let bonus = *bonus_cache
                 .entry(result.file_path.as_str())
                 .or_insert_with(|| {
-                    let role =
-                        classify_content(&result.file_path, result.language, &result.content);
+                    let role = content_role(features, result);
                     if !matches!(
                         role,
                         ContentClass::Source | ContentClass::Config | ContentClass::Unknown

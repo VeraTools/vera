@@ -56,6 +56,19 @@ pub fn set_directory_override(enabled: bool) {
     DIRECTORY_OVERRIDE.store(enabled, Ordering::Relaxed);
 }
 
+/// Command prefix for hints that ask the user to run Vera on `repo_path`.
+pub fn vera_command_hint(repo_path: &Path) -> String {
+    vera_command(repo_path, DIRECTORY_OVERRIDE.load(Ordering::Relaxed))
+}
+
+fn vera_command(repo_path: &Path, explicit_root: bool) -> String {
+    if explicit_root {
+        vera_core::indexing::freshness::vera_command_for_repo(repo_path)
+    } else {
+        "vera".to_string()
+    }
+}
+
 pub fn warn_if_index_stale(repo_path: &Path, indexing_config: &vera_core::config::IndexingConfig) {
     warn_if_index_stale_at(
         repo_path,
@@ -71,15 +84,11 @@ pub fn warn_if_index_stale_at(
 ) {
     match vera_core::indexing::detect_staleness(repo_path, indexing_config) {
         Ok(freshness) => {
-            let command = if explicit_root {
-                vera_core::indexing::freshness::vera_command_for_repo(repo_path)
-            } else {
-                "vera".to_string()
-            };
+            let command = vera_command(repo_path, explicit_root);
             if let Some(warning) = freshness.stale_warning(&command) {
                 print_stale_warning(
                     &vera_core::indexing::index_dir(repo_path),
-                    &freshness.summary(),
+                    &freshness.fingerprint,
                     &warning,
                 );
             }
@@ -97,33 +106,34 @@ const STALE_WARNING_DEDUP_SECS: u64 = 600;
 
 #[derive(serde::Deserialize)]
 struct StaleWarningRecord {
-    summary: String,
+    fingerprint: String,
     warned_at_unix_secs: u64,
 }
 
 /// Whether the stale-index warning should print again: only when the stored
-/// summary differs from the current one or the last print is older than the
-/// dedupe window.
+/// drift fingerprint differs from the current one or the last print is older
+/// than the dedupe window.
 fn stale_warning_should_print(
     stored: Option<(&str, u64)>,
-    current_summary: &str,
+    current_fingerprint: &str,
     now_unix_secs: u64,
 ) -> bool {
     match stored {
-        Some((summary, warned_at)) => {
-            summary != current_summary
+        Some((fingerprint, warned_at)) => {
+            fingerprint != current_fingerprint
                 || now_unix_secs.saturating_sub(warned_at) >= STALE_WARNING_DEDUP_SECS
         }
         None => true,
     }
 }
 
-/// Print the stale-index warning, deduplicated per index: an identical warning
-/// that was printed within [`STALE_WARNING_DEDUP_SECS`] is suppressed, and the
-/// `{summary, warned_at_unix_secs}` record is rewritten on each print.
+/// Print the stale-index warning, deduplicated per index: a warning about
+/// the same drift that was printed within [`STALE_WARNING_DEDUP_SECS`] is
+/// suppressed, and the `{fingerprint, warned_at_unix_secs}` record is rewritten
+/// on each print.
 /// `VERA_STALE_WARNING_ALWAYS=1` bypasses the dedupe; any IO failure falls
 /// back to printing.
-fn print_stale_warning(index_dir: &Path, summary: &str, warning: &str) {
+fn print_stale_warning(index_dir: &Path, fingerprint: &str, warning: &str) {
     let always = std::env::var("VERA_STALE_WARNING_ALWAYS").is_ok_and(|v| v == "1");
     if !always {
         let record_path = index_dir.join(STALE_WARNING_FILE);
@@ -137,8 +147,8 @@ fn print_stale_warning(index_dir: &Path, summary: &str, warning: &str) {
         if !stale_warning_should_print(
             stored
                 .as_ref()
-                .map(|r| (r.summary.as_str(), r.warned_at_unix_secs)),
-            summary,
+                .map(|r| (r.fingerprint.as_str(), r.warned_at_unix_secs)),
+            fingerprint,
             now,
         ) {
             return;
@@ -146,7 +156,7 @@ fn print_stale_warning(index_dir: &Path, summary: &str, warning: &str) {
         let stderr = std::io::stderr();
         let mut err = stderr.lock();
         let _ = writeln!(err, "{warning}");
-        let record = serde_json::json!({"summary": summary, "warned_at_unix_secs": now});
+        let record = serde_json::json!({"fingerprint": fingerprint, "warned_at_unix_secs": now});
         let _ = write_file_atomic(&record_path, record.to_string().as_bytes());
     } else {
         let stderr = std::io::stderr();
@@ -320,6 +330,7 @@ mod tests {
             files_added: 2,
             files_modified: 1,
             files_deleted: 3,
+            ..Default::default()
         };
         assert_eq!(freshness.summary(), "2 added, 1 modified, 3 deleted");
     }
@@ -355,24 +366,12 @@ mod tests {
     #[test]
     fn stale_warning_dedupe_suppresses_a_repeat_inside_the_window() {
         // No record: print.
-        assert!(stale_warning_should_print(None, "1 added", 1_000));
-        // Same summary inside the window: suppress.
-        assert!(!stale_warning_should_print(
-            Some(("1 added", 900)),
-            "1 added",
-            1_000
-        ));
-        // Same summary past the window: print again.
-        assert!(stale_warning_should_print(
-            Some(("1 added", 100)),
-            "1 added",
-            1_000
-        ));
-        // Changed summary inside the window: print.
-        assert!(stale_warning_should_print(
-            Some(("1 added", 900)),
-            "2 added",
-            1_000
-        ));
+        assert!(stale_warning_should_print(None, "a", 1_000));
+        // Same drift inside the window: suppress.
+        assert!(!stale_warning_should_print(Some(("a", 900)), "a", 1_000));
+        // Same drift past the window: print again.
+        assert!(stale_warning_should_print(Some(("a", 100)), "a", 1_000));
+        // Changed drift inside the window: print.
+        assert!(stale_warning_should_print(Some(("a", 900)), "b", 1_000));
     }
 }

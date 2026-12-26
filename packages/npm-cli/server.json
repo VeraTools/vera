@@ -1,0 +1,17 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.VeraTools/vera",
+  "title": "Vera",
+  "description": "Local code search: find code by behavior, symbol, caller, route or regex. Runs on your CPU.",
+  "repository": { "url": "https://github.com/VeraTools/Vera", "source": "github" },
+  "version": "1.4.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@vera-ai/cli",
+      "version": "1.4.0",
+      "transport": { "type": "stdio" },
+      "packageArguments": [{ "type": "positional", "value": "mcp" }]
+    }
+  ]
+}

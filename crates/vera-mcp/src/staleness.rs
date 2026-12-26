@@ -35,11 +35,13 @@ fn cache_key(repo: &Path) -> PathBuf {
     std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf())
 }
 
-fn vera_command(repo: &Path) -> String {
+/// CLI prefix for hints that ask the agent to run Vera on `repo`.
+pub fn vera_command(repo: &Path) -> String {
+    let repo = cache_key(repo);
     if std::env::current_dir().is_ok_and(|cwd| cache_key(&cwd) == repo) {
         "vera".to_string()
     } else {
-        vera_core::indexing::freshness::vera_command_for_repo(repo)
+        vera_core::indexing::freshness::vera_command_for_repo(&repo)
     }
 }
 

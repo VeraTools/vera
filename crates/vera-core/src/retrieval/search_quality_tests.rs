@@ -528,7 +528,8 @@ async fn references_search_finds_authenticate_handler() {
         10,
         &SearchFilters::default(),
     )
-    .unwrap();
+    .unwrap()
+    .results;
 
     assert!(
         results

@@ -109,7 +109,7 @@ bash scripts/release.sh 2.0.0
 
 Before tagging, the helper checks local and remote `master`, existing tags, and CI status. Versions come from the tag, so do not commit version bumps to the manifests.
 
-npm and PyPI publish in separate jobs. If one fails, rerun that job from its workflow run; package versions that were already published stay as they are. Docker recovery checks the requested archive against its release manifest. Versioned images are never overwritten, and the moving variant tags (such as `cpu`) only ever point at the newest stable release.
+npm and PyPI publish in separate jobs, and the [MCP registry](https://registry.modelcontextprotocol.io) entry (`packages/npm-cli/server.json`) follows npm. If one fails, rerun that job from its workflow run; package versions that were already published stay as they are. Docker recovery checks the requested archive against its release manifest. Versioned images are never overwritten, and the moving variant tags (such as `cpu`) only ever point at the newest stable release.
 
 To rerun the release for an existing tag on GitHub-hosted runners:
 

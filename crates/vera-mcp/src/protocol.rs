@@ -185,10 +185,15 @@ impl ToolCallResult {
 
     /// Create an error result with text content.
     pub fn error(text: impl Into<String>) -> Self {
+        let mut text = text.into();
+        if let Some(hint) = vera_core::storage::damaged_index_hint(&text) {
+            text.push('\n');
+            text.push_str(hint);
+        }
         Self {
             content: vec![TextContent {
                 r#type: "text",
-                text: text.into(),
+                text,
             }],
             is_error: true,
         }
@@ -214,6 +219,13 @@ mod tests {
         let json = serde_json::to_string(&err).unwrap();
         assert!(json.contains("\"code\":-32601"));
         assert!(json.contains("\"message\":\"not found\""));
+    }
+
+    #[test]
+    fn errors_from_damaged_index_files_say_how_to_rebuild() {
+        let error = |text: &str| ToolCallResult::error(text).content.remove(0).text;
+        assert!(error("Search failed: database disk image is malformed").contains("--replace"));
+        assert_eq!(error("Search failed: timeout"), "Search failed: timeout");
     }
 
     #[test]

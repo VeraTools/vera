@@ -12,8 +12,9 @@ use crate::CancellationToken;
 use crate::config::IndexingConfig;
 use crate::discovery;
 use crate::storage::metadata::{FileFingerprint, MetadataStore, StampedFileHash};
+use crate::types::Language;
 
-use super::ingest::{detect_language_for_path, hash_for_indexing_source_with_config};
+use super::ingest::content_hash;
 use super::{file_stamp, index_dir};
 
 pub const INDEXING_CONFIG_KEY: &str = "indexing_config";
@@ -22,7 +23,7 @@ pub const INDEX_FORMAT_VERSION_KEY: &str = "index_format_version";
 /// Increment this when the on-disk chunk or index format changes incompatibly.
 /// Eval harness `reuse_index` gates on this value; a missing or mismatched
 /// version forces a full re-index so stale chunk identity is never reused.
-pub const INDEX_FORMAT_VERSION: &str = "3";
+pub const INDEX_FORMAT_VERSION: &str = "4";
 /// Written last during index publication; its absence means the index was not
 /// fully written (interrupted build). `reuse_index` refuses to reuse an index
 /// lacking this marker.
@@ -52,12 +53,23 @@ pub(crate) fn ensure_index_complete_with_store(
     Ok(())
 }
 
-/// Returns true if the stored index format version matches the current binary.
+/// Whether this binary can use the index without a rebuild.
+///
+/// Format 4 changed only how reStructuredText is chunked: format 3 stored
+/// included text under the page that included it, with line numbers past the end
+/// of the file. A format 3 index without any RST chunks is identical to a
+/// format 4 one, and the next update marks it as such.
 pub fn index_format_is_current(metadata_store: &MetadataStore) -> bool {
-    matches!(
-        metadata_store.get_index_meta(INDEX_FORMAT_VERSION_KEY),
-        Ok(Some(stored)) if stored == INDEX_FORMAT_VERSION
-    )
+    match metadata_store.get_index_meta(INDEX_FORMAT_VERSION_KEY) {
+        Ok(Some(stored)) if stored == INDEX_FORMAT_VERSION => true,
+        Ok(Some(stored)) if stored == "3" => {
+            matches!(
+                metadata_store.has_chunks_by_language(Language::Rst),
+                Ok(false)
+            )
+        }
+        _ => false,
+    }
 }
 
 /// Reject indexes built with the retired character-cap chunking experiment.
@@ -101,6 +113,9 @@ pub struct IndexFreshness {
     pub files_added: usize,
     pub files_modified: usize,
     pub files_deleted: usize,
+    /// Identifies the changed paths and the index refresh they were compared
+    /// with, so equal counts for different drift can be told apart.
+    pub fingerprint: String,
 }
 
 impl IndexFreshness {
@@ -207,14 +222,7 @@ pub fn detect_staleness(
         Some(&stored),
     )
     .context("failed to discover files for freshness scan")?;
-    let classified = classify_files(
-        &discovery,
-        &stored,
-        &repo_root,
-        &indexing_config,
-        false,
-        &cancellation,
-    )?;
+    let classified = classify_files(&discovery, &stored, &indexing_config, false, &cancellation)?;
     // Guard best-effort stamp backfill with a non-blocking index lock so
     // freshness scans never mutate `metadata.db` while a writer or worktree
     // seeder holds `IndexLock`.
@@ -237,12 +245,31 @@ pub fn detect_staleness(
         }
     }
     Ok(IndexFreshness {
+        fingerprint: drift_fingerprint(&metadata_store, &classified)?,
         files_added: classified.added.len(),
         files_modified: classified.modified.len()
             + classified.unreadable.len()
             + classified.error_deferred.len().max(discovery.error_skipped),
         files_deleted: classified.deleted.len(),
     })
+}
+
+fn drift_fingerprint(
+    metadata_store: &MetadataStore,
+    classified: &FileClassification,
+) -> Result<String> {
+    let refreshed_at = metadata_store.get_index_meta(INDEX_REFRESHED_AT_KEY)?;
+    let mut paths = [
+        &classified.added,
+        &classified.modified,
+        &classified.deleted,
+        &classified.unreadable,
+        &classified.error_deferred,
+    ]
+    .map(|paths| paths.iter().collect::<Vec<_>>());
+    // Discovery walks in parallel, so its order is not stable between runs.
+    paths.iter_mut().for_each(|paths| paths.sort());
+    Ok(super::content_hash(&format!("{refreshed_at:?}{paths:?}")))
 }
 
 fn path_covered_by_error_prefix(path: &str, prefixes: &[String]) -> bool {
@@ -274,7 +301,6 @@ pub(crate) struct FileClassification {
 pub(crate) fn classify_files(
     discovery: &discovery::DiscoveryResult,
     stored: &HashMap<String, FileFingerprint>,
-    repo_root: &Path,
     indexing_config: &IndexingConfig,
     verify: bool,
     cancellation: &CancellationToken,
@@ -294,8 +320,7 @@ pub(crate) fn classify_files(
             let Some(previous) = stored.get(rel_path) else {
                 return Ok((rel_path.clone(), Status::Added));
             };
-            let language = detect_language_for_path(rel_path);
-            if !verify && language != crate::types::Language::Rst {
+            if !verify {
                 if file.stamp_matched {
                     return Ok((rel_path.clone(), Status::Unchanged(None)));
                 }
@@ -323,15 +348,8 @@ pub(crate) fn classify_files(
                     return Ok((rel_path.clone(), Status::Unreadable));
                 }
             };
-            let current_hash = hash_for_indexing_source_with_config(
-                &content,
-                rel_path,
-                language,
-                repo_root,
-                indexing_config,
-            );
+            let current_hash = content_hash(&content);
             let status = if current_hash == previous.content_hash {
-                let stamp = stamp.filter(|_| language != crate::types::Language::Rst);
                 let backfill = (stamp.is_some() && stamp != previous.file_stamp)
                     .then(|| (rel_path.clone(), current_hash, stamp));
                 Status::Unchanged(backfill)
@@ -496,6 +514,7 @@ mod tests {
             files_added: 1,
             files_modified: 2,
             files_deleted: 3,
+            ..Default::default()
         };
         assert_eq!(
             freshness.stale_warning("vera").unwrap(),
@@ -593,14 +612,7 @@ mod tests {
             .unwrap();
 
         let freshness = detect_staleness(dir.path(), &IndexingConfig::default()).unwrap();
-        assert_eq!(
-            freshness,
-            IndexFreshness {
-                files_added: 1,
-                files_modified: 1,
-                files_deleted: 1,
-            }
-        );
+        assert_eq!(freshness.summary(), "1 added, 1 modified, 1 deleted");
     }
 
     #[test]
@@ -647,7 +659,6 @@ mod tests {
         let classified = classify_files(
             &discovery,
             &metadata.file_fingerprints().unwrap(),
-            dir.path(),
             &IndexingConfig::default(),
             false,
             &CancellationToken::new(),

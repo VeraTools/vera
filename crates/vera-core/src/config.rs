@@ -17,7 +17,7 @@ pub(crate) use indexing::DEFAULT_MAX_FILE_SIZE_BYTES;
 pub use indexing::IndexingConfig;
 pub use retrieval::{
     DEFAULT_RRF_K, RESERVED_RERANKER_TASK_FIELDS, RerankerProtocol, RetrievalConfig,
-    is_reserved_reranker_task_field,
+    is_reserved_reranker_task_field, reranker_budget,
 };
 
 use serde::{Deserialize, Serialize};

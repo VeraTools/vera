@@ -131,16 +131,18 @@ const SQL_CHUNKS_BY_SYMBOL_NAME: &str =
                  WHERE lower(symbol_name) = lower(?1)
                  ORDER BY file_path, line_start";
 
+/// Matches in any case, exact case first, so a limit does not spend its slots
+/// on `Response(...)` when the query was `response`.
 const SQL_FIND_CALLERS: &str = "SELECT file_path, line, caller FROM [references]
                  WHERE lower(callee) = lower(?1)
-                 ORDER BY file_path, line";
+                 ORDER BY callee <> ?1, file_path, line";
 
 /// Same lookup restricted to calls made through one receiver, so callers of
 /// `state.add_url_rule()` can be separated from callers of `app.add_url_rule()`
 /// without resolving types.
 const SQL_FIND_CALLERS_BY_QUALIFIER: &str = "SELECT file_path, line, caller FROM [references]
                  WHERE lower(callee) = lower(?1) AND lower(qualifier) = lower(?2)
-                 ORDER BY file_path, line";
+                 ORDER BY callee <> ?1, file_path, line";
 
 const SQL_FIND_CALLEES: &str = "SELECT file_path, line, callee FROM [references]
                  WHERE lower(caller) = lower(?1)
@@ -215,6 +217,16 @@ impl MetadataStore {
     /// database and report success. Here a missing file, or a file missing
     /// any required table, becomes a re-index hint instead.
     pub fn open_existing(db_path: &std::path::Path) -> Result<Self> {
+        Self::open_read_only(db_path).map_err(|err| {
+            if super::is_damage(&format!("{err:#}")) {
+                super::damaged_index_error(db_path)
+            } else {
+                err
+            }
+        })
+    }
+
+    fn open_read_only(db_path: &std::path::Path) -> Result<Self> {
         if !db_path.is_file() {
             anyhow::bail!(
                 "no index metadata found at: {}\nRun `vera index <path>` first to create an index.",
@@ -560,6 +572,17 @@ impl MetadataStore {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()
             .context("failed to query files with chunks")
+    }
+
+    /// Whether any chunk of `language` is indexed.
+    pub(crate) fn has_chunks_by_language(&self, language: Language) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunks WHERE language = ?1)",
+                [language.to_string()],
+                |row| row.get(0),
+            )
+            .context("failed to check indexed languages")
     }
 
     /// Whether a file has any stored chunks, without loading their content.
@@ -2806,7 +2829,7 @@ mod tests {
 
     #[test]
     fn legacy_index_without_part_column_upgrades_or_requires_reindex() {
-        // Legacy version "1" must not be considered current; current version is "2"
+        // Legacy version "1" must not be considered current; a missing version is not either
         let legacy_store = {
             let s = MetadataStore::open_in_memory().unwrap();
             s.set_index_meta(crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY, "1")

@@ -1,6 +1,7 @@
 {
   "name": "@vera-ai/cli",
   "version": "1.4.0",
+  "mcpName": "io.github.VeraTools/vera",
   "description": "Bootstrap installer and wrapper for the Vera CLI",
   "license": "MIT",
   "homepage": "https://github.com/VeraTools/Vera#readme",

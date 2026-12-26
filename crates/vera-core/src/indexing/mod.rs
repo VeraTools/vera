@@ -53,6 +53,44 @@ pub(crate) fn usable_index_exists_under_lock(repo_root: &std::path::Path) -> boo
     usable_index_exists_inner(repo_root, true)
 }
 
+/// Fail, naming the command that fixes it, when the index at `repo_root` is
+/// damaged, too old, or left incomplete by an interrupted update. Reads both databases in full.
+pub fn check_index_health(repo_root: &std::path::Path) -> anyhow::Result<()> {
+    use crate::storage::{damaged_index_error, sqlite_file_is_intact};
+
+    let dir = index_dir(repo_root);
+    let metadata = dir.join("metadata.db");
+    let store = crate::storage::metadata::MetadataStore::open_existing(&metadata)?;
+    if !sqlite_file_is_intact(&metadata)
+        || crate::storage::bm25::Bm25Index::open_existing(&dir.join("bm25")).is_err()
+    {
+        return Err(damaged_index_error(&metadata));
+    }
+    if !freshness::index_format_is_current(&store) {
+        anyhow::bail!(
+            "the index at {} was made by another Vera version. Run `{} index .` to rebuild it.",
+            dir.display(),
+            freshness::vera_command_for_repo(repo_root)
+        );
+    }
+    freshness::ensure_index_chunking_compatible(&store, repo_root)?;
+    freshness::ensure_index_complete_with_store(&dir, &store)?;
+    if pipeline::store_is_full_text_only(&store)? {
+        return Ok(());
+    }
+    let vectors = dir.join("vectors.db");
+    let dim = store
+        .get_index_meta("embedding_dim")?
+        .and_then(|dim| dim.parse().ok());
+    if let Some(dim) = dim
+        && (!sqlite_file_is_intact(&vectors)
+            || crate::storage::vector::VectorStore::open_existing_readonly(&vectors, dim).is_err())
+    {
+        return Err(damaged_index_error(&vectors));
+    }
+    Ok(())
+}
+
 fn usable_index_exists_inner(repo_root: &std::path::Path, lock_held: bool) -> bool {
     let idx_dir = index_dir(repo_root);
     let old_dir = pipeline::sibling_index_dir(&idx_dir, "old");
@@ -265,8 +303,24 @@ pub fn broad_root_reason(root: &std::path::Path) -> Option<&'static str> {
     (home.as_deref() == Some(resolved.as_path())).then_some("it is the home directory")
 }
 
+/// Indexing succeeds without creating an index when there is nothing to index.
+pub fn no_indexable_files_message(root: &std::path::Path) -> String {
+    format!(
+        "no indexable files were found in {}, so there is no index to search. Run Vera from a directory with source files, or check .gitignore and .veraignore.",
+        root.display()
+    )
+}
+
 /// Guidance for commands that require an index but could not find one.
 pub fn missing_index_message(root: &std::path::Path) -> String {
+    // The lock file shows that indexing already ran here, so repeating
+    // "run `vera index .`" may lead nowhere. Only then is a file walk worth it.
+    if lock::lock_path_for_repo(root).is_file()
+        && crate::discovery::discover_files(root, &crate::config::IndexingConfig::default())
+            .is_ok_and(|found| found.files.is_empty() && found.error_skipped == 0)
+    {
+        return no_indexable_files_message(root);
+    }
     let mut message = format!(
         "no index found in {} or any parent directory. Run `vera index .` from the repository root (a first index can take minutes), or search with rg until it exists.",
         root.display()

@@ -11,13 +11,52 @@ use crate::retrieval::file_scan::{
 };
 use crate::types::{SearchFilters, SearchResult};
 
-/// Search exact call sites of `symbol` using the persisted call graph.
+/// Call sites found for a symbol, and what the lookup had to leave out.
+#[derive(Debug, Default)]
+pub struct CallerSearch {
+    pub results: Vec<SearchResult>,
+    /// Files with recorded call sites that were edited after indexing. The
+    /// stored line numbers may no longer match, so their callers are omitted.
+    pub changed_files: Vec<String>,
+    /// Whether more call sites exist beyond the requested limit.
+    pub truncated: bool,
+}
+
+impl CallerSearch {
+    /// Warning that names the omitted files, or `None` when there are none.
+    /// Shared by the CLI and the MCP server so the two agree.
+    pub fn changed_files_warning(&self, vera_command: &str) -> Option<String> {
+        const MAX_LISTED: usize = 5;
+        let total = self.changed_files.len();
+        if total == 0 {
+            return None;
+        }
+        let mut listed = self.changed_files[..total.min(MAX_LISTED)].join(", ");
+        if total > MAX_LISTED {
+            listed.push_str(&format!(" and {} more", total - MAX_LISTED));
+        }
+        Some(format!(
+            "warning: callers in files changed since indexing are not shown: {listed}. Run `{vera_command} update .` to include them."
+        ))
+    }
+}
+
+/// Advice for an empty caller lookup of a qualified name. Calls are stored under
+/// the bare callee, so `Cache::flush` never matches and would read as unused.
+pub fn qualified_symbol_hint(symbol: &str) -> Option<String> {
+    let bare = symbol.rsplit([':', '.', '#']).next()?;
+    (bare != symbol && !bare.is_empty()).then(|| {
+        format!("note: calls are indexed by bare name. Look up '{bare}' instead of '{symbol}'.")
+    })
+}
+
+/// Search call sites of `symbol` by name using the persisted call graph.
 pub fn search_callers(
     index_dir: &Path,
     symbol: &str,
     limit: usize,
     filters: &SearchFilters,
-) -> Result<Vec<SearchResult>> {
+) -> Result<CallerSearch> {
     search_callers_through(index_dir, symbol, None, limit, filters)
 }
 
@@ -32,7 +71,7 @@ pub fn search_callers_through(
     receiver: Option<&str>,
     limit: usize,
     filters: &SearchFilters,
-) -> Result<Vec<SearchResult>> {
+) -> Result<CallerSearch> {
     if limit == 0 {
         anyhow::bail!("limit must be greater than zero");
     }
@@ -44,16 +83,15 @@ pub fn search_callers_through(
     let max_file_size_bytes = super::configured_max_file_size_bytes(&store);
     let callers = store.find_callers_through(symbol, receiver)?;
     let mut results = Vec::new();
+    let mut changed_files: Vec<String> = Vec::new();
     let mut seen: HashSet<(String, u32)> = HashSet::new();
     // 1-entry file cache avoids repeated disk reads and SQLite chunk fetches
     // when consecutive call sites belong to the same file.
     let mut cached_file = CachedSourceFile::default();
 
-    for caller in callers {
-        if results.len() >= limit {
-            break;
-        }
+    let mut truncated = false;
 
+    for caller in callers {
         let language = languages.language(&caller.file_path);
         if !filters.matches_file(&caller.file_path, language) {
             continue;
@@ -72,6 +110,9 @@ pub fn search_callers_through(
         };
         if !loaded.fresh {
             // Stored caller line numbers may no longer align with edited live source.
+            if !changed_files.contains(&caller.file_path) {
+                changed_files.push(caller.file_path);
+            }
             continue;
         }
         let content = &loaded.content;
@@ -89,6 +130,11 @@ pub fn search_callers_through(
             continue;
         }
 
+        if results.len() >= limit {
+            truncated = true;
+            break;
+        }
+
         results.push(SearchResult {
             file_path: caller.file_path,
             line_start,
@@ -102,7 +148,11 @@ pub fn search_callers_through(
         });
     }
 
-    Ok(results)
+    Ok(CallerSearch {
+        results,
+        changed_files,
+        truncated,
+    })
 }
 
 #[cfg(test)]
@@ -160,7 +210,9 @@ mod tests {
                 &index_dir, "Box", 10, false, 0, &filters,
             )
             .unwrap();
-            let callers = search_callers(&index_dir, "helper", 10, &filters).unwrap();
+            let callers = search_callers(&index_dir, "helper", 10, &filters)
+                .unwrap()
+                .results;
 
             for results in [grep, callers] {
                 assert_eq!(results.len(), expected_count, "{language}");
@@ -170,6 +222,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn callers_in_changed_files_are_named_instead_of_dropped_silently() {
+        let dir = index_repo(&[
+            ("a.rs", "fn target() {}\nfn kept() { target(); }\n"),
+            (
+                "b.rs",
+                "fn first() { target(); }\nfn second() { target(); }\n",
+            ),
+            ("c.rs", "fn unrelated() {}\n"),
+        ])
+        .await;
+        let index_dir = crate::indexing::index_dir(dir.path());
+        let search =
+            || search_callers(&index_dir, "target", 10, &SearchFilters::default()).unwrap();
+
+        let fresh = search();
+        assert_eq!(fresh.results.len(), 3);
+        assert!(!fresh.truncated);
+        for (limit, truncated) in [(2, true), (3, false)] {
+            let limited =
+                search_callers(&index_dir, "target", limit, &SearchFilters::default()).unwrap();
+            assert_eq!(limited.results.len(), limit);
+            assert_eq!(limited.truncated, truncated, "limit {limit}");
+        }
+        assert_eq!(fresh.changed_files_warning("vera"), None);
+
+        for file in ["b.rs", "c.rs"] {
+            let path = dir.path().join(file);
+            let source = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("// moved\n{source}")).unwrap();
+        }
+        let stale = search();
+        assert_eq!(stale.results.len(), 1);
+        assert_eq!(
+            stale.changed_files_warning("vera").unwrap(),
+            "warning: callers in files changed since indexing are not shown: b.rs. \
+             Run `vera update .` to include them."
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_case_callers_come_before_other_cases() {
+        let dir = index_repo(&[
+            ("a.py", "def build():\n    return Response()\n"),
+            ("b.py", "def show():\n    return response()\n"),
+        ])
+        .await;
+        let index_dir = crate::indexing::index_dir(dir.path());
+        let callers = |symbol: &str, limit| -> Vec<String> {
+            search_callers(&index_dir, symbol, limit, &SearchFilters::default())
+                .unwrap()
+                .results
+                .into_iter()
+                .map(|result| result.file_path)
+                .collect()
+        };
+
+        assert_eq!(callers("response", 1), ["b.py"]);
+        assert_eq!(callers("response", 10), ["b.py", "a.py"]);
+        assert_eq!(callers("Response", 10), ["a.py", "b.py"]);
+    }
+
+    #[test]
+    fn qualified_symbols_point_at_the_bare_name() {
+        for symbol in ["Cache::flush", "cache.flush", "Cache#flush"] {
+            let hint = qualified_symbol_hint(symbol).unwrap();
+            assert!(hint.contains("Look up 'flush'"), "{hint}");
+        }
+        assert_eq!(qualified_symbol_hint("flush"), None);
+    }
+
+    #[test]
+    fn changed_files_warning_caps_the_listed_files() {
+        let search = CallerSearch {
+            changed_files: (0..7).map(|i| format!("f{i}.rs")).collect(),
+            ..Default::default()
+        };
+        let warning = search.changed_files_warning("vera").unwrap();
+        assert!(warning.contains("f4.rs and 2 more."), "{warning}");
+        assert!(!warning.contains("f5.rs"), "{warning}");
     }
 
     #[tokio::test]
@@ -183,8 +317,9 @@ mod tests {
         let chunks = store.get_chunks_by_symbol_name("MixerConsole").unwrap();
         assert!(chunks.len() >= 2, "MixerConsole must be split");
 
-        let callers =
-            search_callers(&index_dir, "MixerConsole", 10, &SearchFilters::default()).unwrap();
+        let callers = search_callers(&index_dir, "MixerConsole", 10, &SearchFilters::default())
+            .unwrap()
+            .results;
         assert_eq!(
             callers.len(),
             1,

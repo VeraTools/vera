@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::helpers::{
     SearchFilterArgs, apply_git_scope, output_results, prepare_indexed_repo,
-    rewrite_absolute_path_filters,
+    rewrite_absolute_path_filters, vera_command_hint,
 };
 use crate::state;
 
@@ -52,6 +52,7 @@ pub fn run(
         results.retain(|result| {
             filters.matches_file(&result.file_path, vera_core::types::Language::Unknown)
         });
+        let truncated = results.len() > result_limit;
         results.truncate(result_limit);
         if json {
             println!("{}", serde_json::to_string(&results)?);
@@ -66,19 +67,27 @@ pub fn run(
                 println!("  {}:{} → {}", r.file_path, r.line, r.callee);
             }
         }
+        if truncated {
+            print_limit_note(result_limit, "callees");
+        }
     } else {
-        let results = vera_core::retrieval::search_callers_through(
+        let search = vera_core::retrieval::search_callers_through(
             &index_dir,
             symbol,
             receiver,
             result_limit,
             &filters,
         )?;
+        let results = &search.results;
         if results.is_empty() && !json && !raw {
-            println!("No callers found for '{symbol}'.");
+            if search.changed_files.is_empty() {
+                println!("No callers found for '{symbol}'.");
+            } else {
+                println!("No callers found for '{symbol}' in unchanged files.");
+            }
         } else {
             output_results(
-                &results,
+                results,
                 json,
                 raw,
                 compact,
@@ -88,12 +97,27 @@ pub fn run(
                 print_receiver_hint(&index_dir, symbol)?;
             }
         }
+        if results.is_empty()
+            && let Some(hint) = vera_core::retrieval::qualified_symbol_hint(symbol)
+        {
+            eprintln!("{hint}");
+        }
+        if search.truncated {
+            print_limit_note(result_limit, "callers");
+        }
+        if let Some(warning) = search.changed_files_warning(&vera_command_hint(&cwd)) {
+            eprintln!("{warning}");
+        }
     }
     Ok(())
 }
 
+fn print_limit_note(limit: usize, what: &str) {
+    eprintln!("note: only the first {limit} {what} are shown. Raise --limit to see more.");
+}
+
 /// Report the receivers these call sites went through when more than one is
-/// present.
+/// present, or else that several functions share the name.
 ///
 /// Callers are matched by name, so `state.add_url_rule()` and
 /// `app.add_url_rule()` land in the same answer even though they reach
@@ -104,6 +128,19 @@ fn print_receiver_hint(index_dir: &std::path::Path, symbol: &str) -> Result<()> 
         vera_core::storage::metadata::MetadataStore::open_existing(&index_dir.join("metadata.db"))?;
     let receivers = store.caller_qualifiers(symbol)?;
     if receivers.len() < 2 {
+        use vera_core::types::SymbolType::{Function, Method};
+        // Long functions are split into parts; count only the first.
+        let definitions = store
+            .get_chunks_by_symbol_name(symbol)?
+            .iter()
+            .filter(|chunk| matches!(chunk.symbol_type, Some(Function | Method)))
+            .filter(|chunk| chunk.part_index.is_none_or(|part| part == 1))
+            .count();
+        if definitions > 1 {
+            eprintln!(
+                "\n{definitions} definitions are named '{symbol}'. Callers are matched by name and may belong to any of them."
+            );
+        }
         return Ok(());
     }
     let listed: Vec<String> = receivers

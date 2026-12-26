@@ -479,6 +479,43 @@ jobs:
             npm dist-tag add "@vera-ai/cli@$VERSION" latest
           fi
 
+  mcp-registry:
+    name: MCP registry entry
+    # The registry reads `mcpName` from the published npm package.
+    needs: npm
+    if: ${{ !contains(inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BUILD_REF }}
+      # Rebuilds of releases before 3.1 have no registry entry.
+      - name: Install mcp-publisher
+        if: hashFiles('packages/npm-cli/server.json') != ''
+        run: |
+          curl --fail --location --silent --show-error \
+            https://github.com/modelcontextprotocol/registry/releases/download/v1.8.28/mcp-publisher_linux_amd64.tar.gz \
+            -o "$RUNNER_TEMP/mcp-publisher.tar.gz"
+          printf '%s  %s\n' 8ba42ca239ce11eea875c006dd258e7992ee0bbac2ebc8adcb3a5aeeb9493943 "$RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
+      - name: Stamp and check registry entry
+        if: hashFiles('packages/npm-cli/server.json') != ''
+        working-directory: packages/npm-cli
+        run: |
+          jq --arg v "${RELEASE_TAG#v}" '.version = $v | .packages[].version = $v' server.json > server.tmp
+          mv server.tmp server.json
+          "$RUNNER_TEMP/mcp-publisher" validate
+      - name: Publish registry entry
+        if: env.PUBLISH == 'true' && hashFiles('packages/npm-cli/server.json') != ''
+        working-directory: packages/npm-cli
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish --skip-existing
+
   pypi:
     name: PyPI package
     needs: release

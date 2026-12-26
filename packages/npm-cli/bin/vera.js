@@ -773,10 +773,11 @@ async function main() {
   if (command === "install") {
     console.error(`Vera ${version} installed.`);
     if (rest.length === 0 && (!process.stdin.isTTY || !process.stderr.isTTY)) {
-      console.error("Run `vera agent install` in a terminal or `vera agent install --client all --scope global` to install agent skills.");
+      console.error("Next, run `vera setup` to choose a search model. Run `vera agent install` in a terminal or `vera agent install --client all --scope global` to install agent skills.");
       return;
     }
     await runBinary(binaryPath, ["agent", "install", ...rest]);
+    console.error("If this is a new install, run `vera setup` next to choose a search model.");
     return;
   }
 

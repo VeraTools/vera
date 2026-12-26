@@ -18,6 +18,12 @@ fn vera(root: &Path, args: &[&str]) -> Output {
     command
         .current_dir(root)
         .env("VERA_HOME", root.join("vera-home"))
+        .env("VERA_NO_UPDATE_CHECK", "1")
+        .env_remove("VERA_BACKEND")
+        .env_remove("VERA_LOCAL")
+        .env_remove("EMBEDDING_MODEL_BASE_URL")
+        .env_remove("EMBEDDING_MODEL_ID")
+        .env_remove("EMBEDDING_MODEL_API_KEY")
         .args(args)
         .output()
         .unwrap()
@@ -48,6 +54,37 @@ fn commands_share_no_index_guidance_and_resume_hint() {
         );
     }
     assert!(vera(&root, &["explain-path", "foo.rs"]).status.success());
+}
+
+#[test]
+fn unconfigured_machine_is_pointed_to_setup() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("lib.rs"), "fn target() {}\n").unwrap();
+    let index = vera(temp.path(), &["index", "."]);
+    assert_eq!(index.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&index.stderr);
+    assert!(stderr.contains("run `vera setup`"), "{stderr}");
+    let doctor = vera(temp.path(), &["doctor"]);
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    assert!(stdout.contains("run `vera setup`"), "{stdout}");
+}
+
+#[test]
+fn searching_after_indexing_an_empty_directory_does_not_suggest_indexing_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let index = ["index", ".", "--full-text-only"];
+    assert!(vera(&repo, &index).status.success());
+    let search = |expected: &str| {
+        let output = vera(&repo, &["search", "foo"]);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    search("no indexable files were found");
+    std::fs::write(repo.join("lib.rs"), "fn foo() {}\n").unwrap();
+    search("Run `vera index .`");
 }
 
 struct TestEmbeddings;

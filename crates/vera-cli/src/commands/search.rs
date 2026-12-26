@@ -199,6 +199,9 @@ pub fn run(
         }
     });
 
+    if results.is_empty() {
+        crate::helpers::print_no_results_note(filters, json_output || raw);
+    }
     if results.is_empty() && !json_output {
         for i in searched {
             print_path_glob_hint(

@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use futures::StreamExt;
 use reqwest::{Response, StatusCode};
 use std::fs::File;
+use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tokio::fs;
@@ -12,6 +13,12 @@ use tokio::io::AsyncWriteExt;
 
 use super::ort::*;
 use super::*;
+
+const DOWNLOAD_FAILED: &str = "could not download a model file. If this machine is offline or blocks downloads, install the files by hand (https://github.com/VeraTools/Vera/blob/master/docs/manual-install.md) or run `vera index . --full-text-only`, which needs no model";
+
+fn download_failed(error: reqwest::Error) -> anyhow::Error {
+    anyhow::anyhow!("{DOWNLOAD_FAILED} ({error})")
+}
 
 /// Download a file from HuggingFace Hub using atomic writes.
 pub async fn ensure_model_file(repo_id: &str, file_path: &str) -> Result<PathBuf> {
@@ -543,7 +550,12 @@ pub(super) async fn ensure_model_file_impl_with_revision(
     eprintln!("Downloading {}...", url);
 
     let client = download_client()?;
-    let res = client.get(&url).send().await?.error_for_status()?;
+    let res = client
+        .get(&url)
+        .send()
+        .await
+        .and_then(Response::error_for_status)
+        .map_err(download_failed)?;
     let mut server_digest = sha256_digest_from_response(&res)?;
     if server_digest.is_none() && base_url.trim_end_matches('/') == HUB_URL {
         let head = no_redirect_client()?.head(&url).send().await?;
@@ -578,12 +590,16 @@ pub(super) async fn ensure_model_file_impl_with_revision(
         temp_created = true;
         let mut hasher = Sha256::new();
         let mut stream = res.bytes_stream();
+        let show_progress = std::io::stderr().is_terminal();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| anyhow::anyhow!("Download error: {}", e))?;
+            let chunk = chunk.map_err(download_failed)?;
             hasher.update(&chunk);
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
 
+            if !show_progress {
+                continue;
+            }
             if let Some(total) = total_size {
                 eprint!(
                     "\rProgress: {} MB / {} MB",
@@ -612,7 +628,10 @@ pub(super) async fn ensure_model_file_impl_with_revision(
                 "downloaded model {file_path} SHA-256 mismatch: expected {expected}, got {actual_digest}"
             );
         }
-        eprintln!("\nDownload complete: {}", file_path);
+        if show_progress {
+            eprintln!();
+        }
+        eprintln!("Download complete: {}", file_path);
 
         let rename_from = temp_path.clone();
         let rename_to = target_path.clone();
