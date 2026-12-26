@@ -1111,6 +1111,7 @@ mod tests {
                 "src/keep.tmp",
                 "src/lib.rs",
                 "src/nested/.gitignore",
+                "src/nested/include.rst.inc",
                 "src/nested/keep.txt",
                 "src/nested/live.rs",
                 "src/notes.txt",
