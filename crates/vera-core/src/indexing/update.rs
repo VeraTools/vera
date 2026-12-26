@@ -1257,7 +1257,8 @@ mod regression_tests {
                     5,
                     &filters,
                 ),
-                crate::retrieval::search_callers(&idx, "old_name", 5, &filters),
+                crate::retrieval::search_callers(&idx, "old_name", 5, &filters)
+                    .map(|callers| callers.results),
                 crate::retrieval::type_relations::search_explicit_implementations(
                     &idx, "old_name", 5, &filters,
                 ),

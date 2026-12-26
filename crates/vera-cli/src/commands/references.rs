@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::helpers::{
     SearchFilterArgs, apply_git_scope, output_results, prepare_indexed_repo,
-    rewrite_absolute_path_filters,
+    rewrite_absolute_path_filters, vera_command_hint,
 };
 use crate::state;
 
@@ -67,18 +67,23 @@ pub fn run(
             }
         }
     } else {
-        let results = vera_core::retrieval::search_callers_through(
+        let search = vera_core::retrieval::search_callers_through(
             &index_dir,
             symbol,
             receiver,
             result_limit,
             &filters,
         )?;
+        let results = &search.results;
         if results.is_empty() && !json && !raw {
-            println!("No callers found for '{symbol}'.");
+            if search.changed_files.is_empty() {
+                println!("No callers found for '{symbol}'.");
+            } else {
+                println!("No callers found for '{symbol}' in unchanged files.");
+            }
         } else {
             output_results(
-                &results,
+                results,
                 json,
                 raw,
                 compact,
@@ -87,6 +92,9 @@ pub fn run(
             if receiver.is_none() && !json {
                 print_receiver_hint(&index_dir, symbol)?;
             }
+        }
+        if let Some(warning) = search.changed_files_warning(&vera_command_hint(&cwd)) {
+            eprintln!("{warning}");
         }
     }
     Ok(())

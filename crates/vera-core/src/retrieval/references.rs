@@ -11,13 +11,41 @@ use crate::retrieval::file_scan::{
 };
 use crate::types::{SearchFilters, SearchResult};
 
-/// Search exact call sites of `symbol` using the persisted call graph.
+/// Call sites found for a symbol, and what the lookup had to leave out.
+#[derive(Debug, Default)]
+pub struct CallerSearch {
+    pub results: Vec<SearchResult>,
+    /// Files with recorded call sites that were edited after indexing. The
+    /// stored line numbers may no longer match, so their callers are omitted.
+    pub changed_files: Vec<String>,
+}
+
+impl CallerSearch {
+    /// Warning that names the omitted files, or `None` when there are none.
+    /// Shared by the CLI and the MCP server so the two agree.
+    pub fn changed_files_warning(&self, vera_command: &str) -> Option<String> {
+        const MAX_LISTED: usize = 5;
+        let total = self.changed_files.len();
+        if total == 0 {
+            return None;
+        }
+        let mut listed = self.changed_files[..total.min(MAX_LISTED)].join(", ");
+        if total > MAX_LISTED {
+            listed.push_str(&format!(" and {} more", total - MAX_LISTED));
+        }
+        Some(format!(
+            "warning: callers in files changed since indexing are not shown: {listed}. Run `{vera_command} update .` to include them."
+        ))
+    }
+}
+
+/// Search call sites of `symbol` by name using the persisted call graph.
 pub fn search_callers(
     index_dir: &Path,
     symbol: &str,
     limit: usize,
     filters: &SearchFilters,
-) -> Result<Vec<SearchResult>> {
+) -> Result<CallerSearch> {
     search_callers_through(index_dir, symbol, None, limit, filters)
 }
 
@@ -32,7 +60,7 @@ pub fn search_callers_through(
     receiver: Option<&str>,
     limit: usize,
     filters: &SearchFilters,
-) -> Result<Vec<SearchResult>> {
+) -> Result<CallerSearch> {
     if limit == 0 {
         anyhow::bail!("limit must be greater than zero");
     }
@@ -44,6 +72,7 @@ pub fn search_callers_through(
     let max_file_size_bytes = super::configured_max_file_size_bytes(&store);
     let callers = store.find_callers_through(symbol, receiver)?;
     let mut results = Vec::new();
+    let mut changed_files: Vec<String> = Vec::new();
     let mut seen: HashSet<(String, u32)> = HashSet::new();
     // 1-entry file cache avoids repeated disk reads and SQLite chunk fetches
     // when consecutive call sites belong to the same file.
@@ -72,6 +101,10 @@ pub fn search_callers_through(
         };
         if !loaded.fresh {
             // Stored caller line numbers may no longer align with edited live source.
+            // Callers arrive ordered by file, so checking the last entry deduplicates.
+            if changed_files.last() != Some(&caller.file_path) {
+                changed_files.push(caller.file_path);
+            }
             continue;
         }
         let content = &loaded.content;
@@ -102,7 +135,10 @@ pub fn search_callers_through(
         });
     }
 
-    Ok(results)
+    Ok(CallerSearch {
+        results,
+        changed_files,
+    })
 }
 
 #[cfg(test)]
@@ -160,7 +196,9 @@ mod tests {
                 &index_dir, "Box", 10, false, 0, &filters,
             )
             .unwrap();
-            let callers = search_callers(&index_dir, "helper", 10, &filters).unwrap();
+            let callers = search_callers(&index_dir, "helper", 10, &filters)
+                .unwrap()
+                .results;
 
             for results in [grep, callers] {
                 assert_eq!(results.len(), expected_count, "{language}");
@@ -170,6 +208,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn callers_in_changed_files_are_named_instead_of_dropped_silently() {
+        let dir = index_repo(&[
+            ("a.rs", "fn target() {}\nfn kept() { target(); }\n"),
+            (
+                "b.rs",
+                "fn first() { target(); }\nfn second() { target(); }\n",
+            ),
+            ("c.rs", "fn unrelated() {}\n"),
+        ])
+        .await;
+        let index_dir = crate::indexing::index_dir(dir.path());
+        let search =
+            || search_callers(&index_dir, "target", 10, &SearchFilters::default()).unwrap();
+
+        let fresh = search();
+        assert_eq!(fresh.results.len(), 3);
+        assert_eq!(fresh.changed_files_warning("vera"), None);
+
+        for file in ["b.rs", "c.rs"] {
+            let path = dir.path().join(file);
+            let source = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("// moved\n{source}")).unwrap();
+        }
+        let stale = search();
+        assert_eq!(stale.results.len(), 1);
+        assert_eq!(
+            stale.changed_files_warning("vera").unwrap(),
+            "warning: callers in files changed since indexing are not shown: b.rs. \
+             Run `vera update .` to include them."
+        );
+    }
+
+    #[test]
+    fn changed_files_warning_caps_the_listed_files() {
+        let search = CallerSearch {
+            changed_files: (0..7).map(|i| format!("f{i}.rs")).collect(),
+            ..Default::default()
+        };
+        let warning = search.changed_files_warning("vera").unwrap();
+        assert!(warning.contains("f4.rs and 2 more."), "{warning}");
+        assert!(!warning.contains("f5.rs"), "{warning}");
     }
 
     #[tokio::test]
@@ -183,8 +265,9 @@ mod tests {
         let chunks = store.get_chunks_by_symbol_name("MixerConsole").unwrap();
         assert!(chunks.len() >= 2, "MixerConsole must be split");
 
-        let callers =
-            search_callers(&index_dir, "MixerConsole", 10, &SearchFilters::default()).unwrap();
+        let callers = search_callers(&index_dir, "MixerConsole", 10, &SearchFilters::default())
+            .unwrap()
+            .results;
         assert_eq!(
             callers.len(),
             1,

@@ -96,6 +96,8 @@ vera references get --path src --path 'tests/**/*.rs'  # callers matching either
 
 Calls with no receiver, such as a plain `get()`, do not match any `--receiver` value.
 
+Callers in files that changed after indexing are left out, because their stored line numbers may be wrong. A warning on stderr names those files; run `vera update .` to include them.
+
 ## When to use `vera grep` vs `rg`
 
 Use `vera grep` for exact text or regex in indexed files. It shares `vera search`'s filters and git scopes:

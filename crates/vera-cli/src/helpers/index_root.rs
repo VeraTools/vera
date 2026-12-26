@@ -56,6 +56,19 @@ pub fn set_directory_override(enabled: bool) {
     DIRECTORY_OVERRIDE.store(enabled, Ordering::Relaxed);
 }
 
+/// Command prefix for hints that ask the user to run Vera on `repo_path`.
+pub fn vera_command_hint(repo_path: &Path) -> String {
+    vera_command(repo_path, DIRECTORY_OVERRIDE.load(Ordering::Relaxed))
+}
+
+fn vera_command(repo_path: &Path, explicit_root: bool) -> String {
+    if explicit_root {
+        vera_core::indexing::freshness::vera_command_for_repo(repo_path)
+    } else {
+        "vera".to_string()
+    }
+}
+
 pub fn warn_if_index_stale(repo_path: &Path, indexing_config: &vera_core::config::IndexingConfig) {
     warn_if_index_stale_at(
         repo_path,
@@ -71,11 +84,7 @@ pub fn warn_if_index_stale_at(
 ) {
     match vera_core::indexing::detect_staleness(repo_path, indexing_config) {
         Ok(freshness) => {
-            let command = if explicit_root {
-                vera_core::indexing::freshness::vera_command_for_repo(repo_path)
-            } else {
-                "vera".to_string()
-            };
+            let command = vera_command(repo_path, explicit_root);
             if let Some(warning) = freshness.stale_warning(&command) {
                 print_stale_warning(
                     &vera_core::indexing::index_dir(repo_path),

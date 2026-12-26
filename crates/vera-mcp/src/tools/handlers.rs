@@ -1012,13 +1012,17 @@ fn handle_find_references(args: &Value, allowed_roots: &AllowedRoots) -> ToolCal
             ..Default::default()
         };
         match vera_core::retrieval::search_callers(&index_dir, symbol, limit, &filters) {
-            Ok(results) => {
+            Ok(search) => {
                 let signatures_only = args
                     .get("compact")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                match compact_results_json(&results, MCP_OUTPUT_BUDGET, signatures_only) {
-                    Ok(json) => results_with_staleness(&repo.root, json),
+                match compact_results_json(&search.results, MCP_OUTPUT_BUDGET, signatures_only) {
+                    Ok(json) => {
+                        let command = crate::staleness::vera_command(&repo.root);
+                        let notices = search.changed_files_warning(&command).into_iter().collect();
+                        results_with_notices(&repo.root, json, notices)
+                    }
                     Err(err) => {
                         ToolCallResult::error(format!("Failed to serialize references: {err}"))
                     }
@@ -1309,6 +1313,27 @@ mod tests {
             }));
             assert_eq!(result.content.len(), 1, "{tool}: {:?}", result.content);
         }
+    }
+
+    #[test]
+    fn callers_in_a_changed_file_are_reported_as_skipped() {
+        let dir = keyword_repo();
+        crate::test_support::write_file(
+            dir.path(),
+            "src/dependency.rs",
+            "// moved\npub fn dependency_marker() {}\npub fn dependency_caller() { dependency_marker(); }\n",
+        );
+        let result = handle_tool_call_with_roots(
+            "find_references",
+            &serde_json::json!({"repo": dir.path(), "symbol": "dependency_marker"}),
+            &allow_paths(&[dir.path()]),
+        );
+        assert_eq!(result.content[0].text, "[]");
+        let notice = &result.content[1].text;
+        assert!(
+            notice.contains("not shown: src/dependency.rs. Run `vera -C "),
+            "{notice}"
+        );
     }
 
     #[test]
