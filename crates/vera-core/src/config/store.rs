@@ -449,11 +449,19 @@ pub fn save_api_setup(
 pub fn clear_reranker_setup(shell_reranker_configured: bool) -> Result<()> {
     with_state_lock(|| {
         let mut config = load_saved_config()?;
-        if config.reranker_api.take().is_some()
-            && !shell_reranker_configured
+        if let Some(cleared) = config.reranker_api.take()
             && let Some(core) = config.core_config.as_mut()
         {
-            core.retrieval.reranking_enabled = false;
+            let retrieval = &mut core.retrieval;
+            if !shell_reranker_configured {
+                retrieval.reranking_enabled = false;
+            }
+            if (retrieval.rerank_candidates, retrieval.max_rerank_batch)
+                == super::reranker_budget(Some(&cleared.model_id))
+            {
+                (retrieval.rerank_candidates, retrieval.max_rerank_batch) =
+                    super::reranker_budget(None);
+            }
         }
         save_config(&config)?;
 

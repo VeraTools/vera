@@ -200,6 +200,18 @@ fn default_max_output_chars() -> usize {
     0
 }
 
+/// Candidates per search and documents per request for a reranker model.
+///
+/// Rerank 5 Pro ranked better with 50 candidates in one request; see
+/// `docs/benchmarks-history.md`. Other models keep the general defaults.
+pub fn reranker_budget(model_id: Option<&str>) -> (usize, usize) {
+    if model_id == Some("cohere/rerank-5-pro") {
+        return (50, 50);
+    }
+    let defaults = RetrievalConfig::default();
+    (defaults.rerank_candidates, defaults.max_rerank_batch)
+}
+
 fn default_max_rerank_batch() -> usize {
     20
 }

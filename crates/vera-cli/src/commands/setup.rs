@@ -885,18 +885,6 @@ fn apply_reranker_protocol_update(
     runtime.retrieval.reranker_task_field = update.task_field;
 }
 
-/// Candidates per search and documents per request for a reranker model.
-///
-/// Rerank 5 Pro ranked better with 50 candidates in one request; see
-/// `docs/benchmarks-history.md`. Other models keep the general defaults.
-fn reranker_budget(model_id: Option<&str>) -> (usize, usize) {
-    if model_id == Some("cohere/rerank-5-pro") {
-        return (50, 50);
-    }
-    let defaults = vera_core::config::RetrievalConfig::default();
-    (defaults.rerank_candidates, defaults.max_rerank_batch)
-}
-
 /// Move to the new model's budget, unless the saved values were customized.
 fn apply_reranker_budget(
     runtime: &mut vera_core::config::VeraConfig,
@@ -907,8 +895,9 @@ fn apply_reranker_budget(
     let new_model = reranker.map(|reranker| reranker.model_id.as_str());
     let retrieval = &mut runtime.retrieval;
     let current = (retrieval.rerank_candidates, retrieval.max_rerank_batch);
-    if saved_model != new_model && current == reranker_budget(saved_model) {
-        (retrieval.rerank_candidates, retrieval.max_rerank_batch) = reranker_budget(new_model);
+    if saved_model != new_model && current == vera_core::config::reranker_budget(saved_model) {
+        (retrieval.rerank_candidates, retrieval.max_rerank_batch) =
+            vera_core::config::reranker_budget(new_model);
     }
     Ok(())
 }
@@ -1373,6 +1362,15 @@ mod tests {
         assert_eq!(set_up(Some("qwen/qwen3-reranker-8b")), (20, 20));
         assert_eq!(set_up(Some(pro)), (50, 50));
         assert_eq!(set_up(None), (20, 20));
+
+        // Switching to a local backend drops the reranker and its budget.
+        set_up(Some(pro));
+        state::clear_reranker_setup().unwrap();
+        let retrieval = state::load_saved_core_config().unwrap().retrieval;
+        assert_eq!(
+            (retrieval.rerank_candidates, retrieval.max_rerank_batch),
+            (20, 20)
+        );
 
         // A saved Rerank 5 Pro setup keeps 20, and so does a custom value.
         set_up(Some(pro));
