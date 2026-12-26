@@ -52,6 +52,7 @@ pub fn run(
         results.retain(|result| {
             filters.matches_file(&result.file_path, vera_core::types::Language::Unknown)
         });
+        let truncated = results.len() > result_limit;
         results.truncate(result_limit);
         if json {
             println!("{}", serde_json::to_string(&results)?);
@@ -65,6 +66,9 @@ pub fn run(
             for r in &results {
                 println!("  {}:{} → {}", r.file_path, r.line, r.callee);
             }
+        }
+        if truncated {
+            print_limit_note(result_limit, "callees");
         }
     } else {
         let search = vera_core::retrieval::search_callers_through(
@@ -93,11 +97,18 @@ pub fn run(
                 print_receiver_hint(&index_dir, symbol)?;
             }
         }
+        if search.truncated {
+            print_limit_note(result_limit, "callers");
+        }
         if let Some(warning) = search.changed_files_warning(&vera_command_hint(&cwd)) {
             eprintln!("{warning}");
         }
     }
     Ok(())
+}
+
+fn print_limit_note(limit: usize, what: &str) {
+    eprintln!("note: only the first {limit} {what} are shown. Raise --limit to see more.");
 }
 
 /// Report the receivers these call sites went through when more than one is

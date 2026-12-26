@@ -98,6 +98,8 @@ Calls with no receiver, such as a plain `get()`, do not match any `--receiver` v
 
 Callers in files that changed after indexing are left out, because their stored line numbers may be wrong. A warning on stderr names those files; run `vera update .` to include them.
 
+Vera shows the first 20 results. When there are more, a note on stderr says so; raise `--limit` to see them.
+
 ## When to use `vera grep` vs `rg`
 
 Use `vera grep` for exact text or regex in indexed files. It shares `vera search`'s filters and git scopes:

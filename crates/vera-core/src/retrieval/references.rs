@@ -18,6 +18,8 @@ pub struct CallerSearch {
     /// Files with recorded call sites that were edited after indexing. The
     /// stored line numbers may no longer match, so their callers are omitted.
     pub changed_files: Vec<String>,
+    /// Whether more call sites exist beyond the requested limit.
+    pub truncated: bool,
 }
 
 impl CallerSearch {
@@ -78,11 +80,9 @@ pub fn search_callers_through(
     // when consecutive call sites belong to the same file.
     let mut cached_file = CachedSourceFile::default();
 
-    for caller in callers {
-        if results.len() >= limit {
-            break;
-        }
+    let mut truncated = false;
 
+    for caller in callers {
         let language = languages.language(&caller.file_path);
         if !filters.matches_file(&caller.file_path, language) {
             continue;
@@ -122,6 +122,11 @@ pub fn search_callers_through(
             continue;
         }
 
+        if results.len() >= limit {
+            truncated = true;
+            break;
+        }
+
         results.push(SearchResult {
             file_path: caller.file_path,
             line_start,
@@ -138,6 +143,7 @@ pub fn search_callers_through(
     Ok(CallerSearch {
         results,
         changed_files,
+        truncated,
     })
 }
 
@@ -227,6 +233,13 @@ mod tests {
 
         let fresh = search();
         assert_eq!(fresh.results.len(), 3);
+        assert!(!fresh.truncated);
+        for (limit, truncated) in [(2, true), (3, false)] {
+            let limited =
+                search_callers(&index_dir, "target", limit, &SearchFilters::default()).unwrap();
+            assert_eq!(limited.results.len(), limit);
+            assert_eq!(limited.truncated, truncated, "limit {limit}");
+        }
         assert_eq!(fresh.changed_files_warning("vera"), None);
 
         for file in ["b.rs", "c.rs"] {
