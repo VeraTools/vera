@@ -47,6 +47,7 @@ pub fn run(
             config.retrieval.max_output_chars,
         );
         if results.is_empty() {
+            crate::helpers::print_no_results_note(&filters, json_output || raw);
             let stderr = std::io::stderr();
             let mut err = stderr.lock();
             if let Some(hint) = alternation_hint(pattern) {

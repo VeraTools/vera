@@ -11,6 +11,7 @@ Release notes from v1.0 onward, newest first. Current benchmark results are on t
 - `vera uninstall` removes the data directory again. Since v3.0.0 it stopped at Vera's own `.state.lock` and left the binary, models and saved credentials behind. When it does find a file Vera did not create, it now names that file.
 - Indexing before `vera setup` now says to run `vera setup`. `vera doctor` and the npm and Python installers say it too.
 - Damaged index files are reported as such, with the command that rebuilds them. `vera doctor` now checks the index files instead of only looking for the directory, and shows a warning when they are damaged.
+- `vera search`, `grep` and `structural` print `No results found.` on stderr instead of nothing, and name a `--lang` value that is not a known language.
 
 ## v3.0.1
 
