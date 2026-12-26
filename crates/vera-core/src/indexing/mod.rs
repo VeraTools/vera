@@ -54,7 +54,7 @@ pub(crate) fn usable_index_exists_under_lock(repo_root: &std::path::Path) -> boo
 }
 
 /// Fail, naming the command that fixes it, when the index at `repo_root` is
-/// damaged or an update of it was interrupted. Reads both databases in full.
+/// damaged, too old, or left incomplete by an interrupted update. Reads both databases in full.
 pub fn check_index_health(repo_root: &std::path::Path) -> anyhow::Result<()> {
     use crate::storage::{damaged_index_error, sqlite_file_is_intact};
 
@@ -66,6 +66,14 @@ pub fn check_index_health(repo_root: &std::path::Path) -> anyhow::Result<()> {
     {
         return Err(damaged_index_error(&metadata));
     }
+    if !freshness::index_format_is_current(&store) {
+        anyhow::bail!(
+            "the index at {} was made by another Vera version. Run `{} index .` to rebuild it.",
+            dir.display(),
+            freshness::vera_command_for_repo(repo_root)
+        );
+    }
+    freshness::ensure_index_chunking_compatible(&store, repo_root)?;
     freshness::ensure_index_complete_with_store(&dir, &store)?;
     if pipeline::store_is_full_text_only(&store)? {
         return Ok(());

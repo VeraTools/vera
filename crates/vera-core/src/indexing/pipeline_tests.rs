@@ -125,6 +125,8 @@ async fn format_3_index_is_refused_only_when_it_holds_rst() {
         let idx = index_dir(root.path());
         let store = MetadataStore::open(&idx.join("metadata.db")).unwrap();
         store.set_index_meta(INDEX_FORMAT_VERSION_KEY, "3").unwrap();
+        let health = super::super::check_index_health(root.path());
+        assert_eq!(health.is_ok(), usable, "{health:?}");
 
         let found = search
             .search(&idx, "walrus", None, &config, &filters, 5)
