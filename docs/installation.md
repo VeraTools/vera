@@ -75,7 +75,7 @@ Downloads Blink Code (~17 MB, offline after first download, no GPU or ONNX Runti
 vera setup --api
 ```
 
-Uses any OpenAI-compatible embedding endpoint plus optional reranking (Qwen preset recommended). Provider details, privacy notes, and non-interactive setup are in [models: API mode](models.md#api-mode).
+Uses any OpenAI-compatible embedding endpoint plus optional reranking (OpenRouter preset recommended). Provider details, privacy notes, and non-interactive setup are in [models: API mode](models.md#api-mode).
 
 ### Local GPU
 

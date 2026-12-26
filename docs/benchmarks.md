@@ -101,7 +101,7 @@ Scores are nDCG@10. Because MinishLab published both `potion-code-16M-v2` and th
 
 ### Qwen3 API backend on the 320-task subset
 
-With `qwen/qwen3-embedding-8b` embeddings and `qwen/qwen3-reranker-8b` reranking through OpenRouter, Vera scored **`0.8647` nDCG@10** on the 320-task subset (versus `0.8538` for local Potion Code) and gained three percentage points on Recall@1. A follow-up [reranker budget sweep](benchmarks-history.md#reranker-budget-sweep-2026-11-03) at v2.3.0 reduced the default rerank pool from 50 x 4,800 chars to 20 x 2,000 chars, cutting reranker input tokens by 68% within `0.001` nDCG@10. The Qwen pair was measured on the 320-task subset rather than the full 1,251-task suite; see [models](models.md) for backend setup.
+With `qwen/qwen3-embedding-8b` embeddings and `qwen/qwen3-reranker-8b` reranking through OpenRouter, Vera scored **`0.8647` nDCG@10** on the 320-task subset (versus `0.8538` for local Potion Code) and gained three percentage points on Recall@1. A follow-up [reranker budget sweep](benchmarks-history.md#reranker-budget-sweep-2026-11-03) at v2.3.0 reduced the default rerank pool from 50 x 4,800 chars to 20 x 2,000 chars, cutting reranker input tokens by 68% within `0.001` nDCG@10. The Qwen pair was measured on the 320-task subset rather than the full 1,251-task suite. Since 3.1 the API preset uses `cohere/rerank-5-pro` instead, which is [cheaper with similar quality](benchmarks-history.md#openrouter-rerankers-2026-12-26); see [models](models.md) for backend setup.
 
 ## Methodology
 

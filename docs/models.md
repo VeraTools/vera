@@ -9,7 +9,7 @@ Most users should start with one of the first two rows below:
 | Recommended setup | Backend | Command | Tradeoffs |
 |---|---|---|---|
 | **Offline, zero API cost, any machine** | Blink Code on CPU (default) | `vera setup --blink-code` | ~17 MB one-time download, full local privacy, no GPU or ONNX Runtime needed. |
-| **Highest measured retrieval quality** | API mode (`qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b`) | `vera setup --api` | Highest measured nDCG@10 (`0.8647` vs `0.8538` on the 320-task slice, Potion Code as the local model). Requires network access, provider billing, and sending chunk text and queries to configured endpoints. |
+| **Highest measured retrieval quality** | API mode (`qwen/qwen3-embedding-8b` + `cohere/rerank-5-pro`) | `vera setup --api` | Highest measured nDCG@10: `0.8636` on the 320-task slice in December 2026. Vera 2.0.1 scored `0.8647` with the Qwen reranker and `0.8538` with local Potion Code. Requires network access, provider billing, and sending chunk text and queries to configured endpoints. |
 | **Local neural embeddings on a GPU** | Jina ONNX on GPU | `vera setup --onnx-jina-cuda` (or ROCm, CoreML, DirectML, OpenVINO) | Runs Jina v5 nano, CodeRankEmbed, or custom ONNX models locally on supported accelerators. |
 | **No model / huge dependency trees** | Keyword-only | `vera index . --full-text-only` | BM25, regex, references, and structural search with zero embedding model or downloads. |
 
@@ -71,7 +71,7 @@ In local mode you can leave it off. In the 2026-08-23 screening, no tested local
 | `jina-reranker-v2-base-multilingual` | 0.8473 / 0.7557 |
 | `gte-reranker-modernbert-base` | 0.8472 / 0.7525 |
 
-The Qwen API reranker was measured separately and is part of the 0.8647 result above.
+API rerankers were measured separately; see [other rerankers on OpenRouter](#other-rerankers-on-openrouter).
 
 If you want a local reranker anyway, `mxbai-rerank-xsmall-v1` came closest to the baseline. Select it with these environment variables:
 
@@ -96,7 +96,7 @@ vera setup --api
 
 | Preset | Embedding model | Reranker | Provider |
 |---|---|---|---|
-| Qwen (recommended) | `qwen/qwen3-embedding-8b` | `qwen/qwen3-reranker-8b` | [OpenRouter](https://openrouter.ai/) |
+| OpenRouter (recommended) | `qwen/qwen3-embedding-8b` | `cohere/rerank-5-pro` | [OpenRouter](https://openrouter.ai/) |
 | OpenAI | `text-embedding-3-small` | none built in | [OpenAI](https://platform.openai.com/) |
 | Jina AI | `jina-embeddings-v3` | `jina-reranker-v2-base-multilingual` | [Jina AI](https://jina.ai/) |
 | Voyage AI | `voyage-code-3` | `rerank-2` | [Voyage AI](https://www.voyageai.com/) |
@@ -104,7 +104,7 @@ vera setup --api
 
 Check pricing, quotas, and data retention policies with your chosen provider. Because embedding and reranker endpoints are configured independently, you can also split them across providers (for instance, using OpenRouter for `qwen/qwen3-embedding-8b` and SiliconFlow or another `/rerank` host for `Qwen/Qwen3-Reranker-8B`).
 
-For a reranker, setup also asks for the wire protocol (`auto`, `generic`, or `voyage`), an optional endpoint path, and an optional task instruction. The Qwen preset sets the `generic` protocol for you and skips these questions. Switching to Qwen clears endpoint and task overrides left over from another provider.
+For a reranker, setup also asks for the wire protocol (`auto`, `generic`, or `voyage`), an optional endpoint path, and an optional task instruction. The OpenRouter preset sets the `generic` protocol for you and skips these questions. Switching to it clears endpoint and task overrides left over from another provider.
 
 Reranking persistence rules:
 
@@ -134,29 +134,29 @@ vera config set retrieval.reranker_endpoint_path "/rerank"
 vera config set retrieval.reranker_task_instruction "Given a query, retrieve relevant code"
 ```
 
-For Qwen through OpenRouter:
+For the OpenRouter preset:
 
 ```bash
 export EMBEDDING_MODEL_BASE_URL=https://openrouter.ai/api/v1
 export EMBEDDING_MODEL_ID=qwen/qwen3-embedding-8b
 export EMBEDDING_MODEL_API_KEY=your-openrouter-key
 export RERANKER_MODEL_BASE_URL=https://openrouter.ai/api/v1
-export RERANKER_MODEL_ID=qwen/qwen3-reranker-8b
+export RERANKER_MODEL_ID=cohere/rerank-5-pro
 export RERANKER_MODEL_API_KEY=your-openrouter-key
 
 vera setup --api --yes
 vera config set retrieval.reranker_protocol generic
 ```
 
-#### Cheaper rerankers on OpenRouter
+#### Other rerankers on OpenRouter
 
-These also work: set `RERANKER_MODEL_ID` to one of them in the commands above. On the 320-task subset with Qwen3 embeddings they ranked as well as the Qwen reranker (within 0.003 nDCG@10) and cost less:
+The preset used `qwen/qwen3-reranker-8b` before 3.1. Rerank 5 Pro replaced it because it is cheaper with similar quality. A saved setup keeps its reranker; run `vera setup --api` again to switch. To use another model, set `RERANKER_MODEL_ID` in the commands above. On the 320-task subset with Qwen3 embeddings, all of these scored within 0.003 nDCG@10 of each other:
 
 | `RERANKER_MODEL_ID` | nDCG@10 | Cost per 1,000 reranked searches |
 |---|---|---|
-| `qwen/qwen3-reranker-8b` (preset) | 0.8620 | $1.25 |
+| `cohere/rerank-5-pro` (preset) | 0.8636 | $0.23 |
 | `cohere/rerank-5-fast` | 0.8611 | $0.10 |
-| `cohere/rerank-5-pro` | 0.8636 | $0.23 |
+| `qwen/qwen3-reranker-8b` | 0.8620 | $1.25 |
 | `nvidia/nemotron-3.5-rerank-8b` | 0.8639 | $0.26 |
 
 Without a reranker the same setup scored 0.8534. This was one run in December 2026, on tasks also used for tuning, and prices change. The Cohere and Nemotron models ignore `retrieval.reranker_task_instruction`. [Full results](benchmarks-history.md#openrouter-rerankers-2026-12-26).

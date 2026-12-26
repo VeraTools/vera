@@ -28,7 +28,7 @@ GPU flags download the matching ONNX Runtime build automatically.
 
 ## API Mode
 
-Qwen/OpenRouter is first and recommended among API presets (paid usage, one shared key for embeddings and reranking). OpenAI, Jina, Voyage, and custom OpenAI-compatible endpoints follow:
+OpenRouter (Qwen3 embeddings, Cohere Rerank 5 Pro) is first and recommended among API presets (paid usage, one shared key for embeddings and reranking). OpenAI, Jina, Voyage, and custom OpenAI-compatible endpoints follow:
 
 ```sh
 vera setup --api

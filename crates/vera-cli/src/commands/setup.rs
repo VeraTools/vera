@@ -51,12 +51,12 @@ pub(crate) struct ApiPreset {
 pub(crate) const API_PRESETS: &[ApiPreset] = &[
     ApiPreset {
         id: ApiPresetId::Qwen,
-        label: "Qwen (OpenRouter, recommended)",
-        hint: "qwen3-embedding-8b + qwen3-reranker-8b via OpenRouter (paid usage)",
+        label: "OpenRouter (recommended)",
+        hint: "qwen3-embedding-8b + cohere rerank-5-pro (paid usage)",
         embedding_base_url: "https://openrouter.ai/api/v1",
         embedding_model: "qwen/qwen3-embedding-8b",
         reranker_base_url: "https://openrouter.ai/api/v1",
-        reranker_model: "qwen/qwen3-reranker-8b",
+        reranker_model: "cohere/rerank-5-pro",
     },
     ApiPreset {
         id: ApiPresetId::OpenAi,
@@ -1631,9 +1631,9 @@ mod tests {
         // Round-trip: the canonical Qwen entry still round-trips through id.
         let qwen = preset_by_id(ApiPresetId::Qwen);
         assert_eq!(qwen.id, ApiPresetId::Qwen);
-        assert_eq!(qwen.label, "Qwen (OpenRouter, recommended)");
+        assert_eq!(qwen.label, "OpenRouter (recommended)");
         assert_eq!(qwen.embedding_model, "qwen/qwen3-embedding-8b");
-        assert_eq!(qwen.reranker_model, "qwen/qwen3-reranker-8b");
+        assert_eq!(qwen.reranker_model, "cohere/rerank-5-pro");
         assert!(preset_uses_single_shared_key(qwen.id));
         assert!(preset_uses_auto_generic(qwen.id));
 
