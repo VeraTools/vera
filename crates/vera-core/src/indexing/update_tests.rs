@@ -1411,7 +1411,12 @@ async fn repair_refuses_to_certify_complete_when_dirty_file_is_unreadable() {
         .set_index_meta(crate::indexing::freshness::INDEX_COMPLETE_KEY, "0")
         .unwrap();
     metadata.set_file_hash("dirty.rs", "").unwrap();
+    // The first RST file arrives in an index written by format 3.
+    metadata
+        .set_index_meta(crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY, "3")
+        .unwrap();
     drop(metadata);
+    fs::write(dir.path().join("guide.rst"), "Guide\n=====\n\ntext\n").unwrap();
 
     let dirty_path = dir.path().join("dirty.rs");
     let orig_mode = fs::metadata(&dirty_path).unwrap().permissions().mode();
@@ -1435,6 +1440,10 @@ async fn repair_refuses_to_certify_complete_when_dirty_file_is_unreadable() {
                 .as_deref(),
             Some("0"),
             "incomplete marker must stay 0 when dirty files remain unreadable"
+        );
+        assert!(
+            crate::indexing::freshness::index_format_is_current(&metadata),
+            "a later update must still be able to repair the index"
         );
     }
 

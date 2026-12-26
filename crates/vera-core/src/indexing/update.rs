@@ -787,6 +787,12 @@ where
                     store
                         .backfill_file_stamps(&backfills)
                         .context("failed to refresh unchanged file stamps")?;
+                    // New chunks are in the current format even when a file that
+                    // stays dirty keeps the snapshot below from being recorded.
+                    store.set_index_meta(
+                        crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY,
+                        crate::indexing::freshness::INDEX_FORMAT_VERSION,
+                    )?;
                     let dirty = store.dirty_file_paths()?;
                     if dirty.is_empty() {
                         super::freshness::record_index_snapshot(store, &indexing_config)
