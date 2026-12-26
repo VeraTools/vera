@@ -596,22 +596,22 @@ pub(super) fn content_defines_query_keyword(content: &str, keywords: &[String]) 
 /// and their package names and `size` or `upload-time` fields match unrelated
 /// queries, so they count as generated unless the query names the file.
 pub(super) fn content_role(features: &QueryFeatures, result: &SearchResult) -> ContentClass {
-    let name = file_name(&result.file_path);
-    if is_lockfile(name) && features.exact_filename.as_deref() != Some(&*name.to_ascii_lowercase())
-    {
+    let name = file_name(&result.file_path).to_ascii_lowercase();
+    if is_lockfile(&name) && !features.named_lockfiles.contains(&name) {
         return ContentClass::Generated;
     }
     classify_content(&result.file_path, result.language, &result.content)
 }
 
-fn is_lockfile(name: &str) -> bool {
+/// Whether a lower-case file name is a dependency lockfile.
+pub(super) fn is_lockfile(name: &str) -> bool {
     matches!(
         name,
-        "Cargo.lock"
-            | "Gemfile.lock"
-            | "Package.resolved"
-            | "Pipfile.lock"
-            | "Podfile.lock"
+        "cargo.lock"
+            | "gemfile.lock"
+            | "package.resolved"
+            | "pipfile.lock"
+            | "podfile.lock"
             | "bun.lock"
             | "composer.lock"
             | "deno.lock"

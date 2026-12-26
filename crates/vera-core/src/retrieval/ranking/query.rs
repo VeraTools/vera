@@ -8,6 +8,8 @@ use crate::retrieval::query_utils::{
 };
 use crate::types::SymbolType;
 
+use super::content::is_lockfile;
+
 /// Stopwords excluded from the raw content-word set.
 const QUERY_STOPWORDS: &[&str] = &[
     "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
@@ -20,6 +22,8 @@ pub(super) struct QueryFeatures {
     pub(super) query_word_count: usize,
     pub(super) path_fragment: Option<String>,
     pub(super) exact_filename: Option<String>,
+    /// Every dependency lockfile the query names, in lower case.
+    pub(super) named_lockfiles: Vec<String>,
     pub(super) exact_identifier_case: Option<String>,
     pub(super) exact_identifier: Option<String>,
     pub(super) keywords: Vec<String>,
@@ -65,6 +69,11 @@ impl QueryFeatures {
             .iter()
             .find(|token| looks_like_filename(token) && !looks_like_qualified_identifier(token))
             .map(|token| file_name(token).to_string());
+        let named_lockfiles = cleaned_tokens
+            .iter()
+            .map(|token| file_name(token.trim_end_matches('.')).to_ascii_lowercase())
+            .filter(|name| is_lockfile(name))
+            .collect();
         let requested_symbol_types = requested_symbol_types(&lower);
         let mentions_definition = mentions_any(
             &lower,
@@ -222,6 +231,7 @@ impl QueryFeatures {
             mentions_implementation,
             mentions_definition,
             exact_filename,
+            named_lockfiles,
             exact_identifier,
             keywords,
             embedded_symbols,

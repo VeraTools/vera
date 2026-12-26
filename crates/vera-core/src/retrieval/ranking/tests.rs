@@ -2,6 +2,7 @@ use super::path::*;
 use super::query::*;
 use super::*;
 use crate::config::VeraConfig;
+use crate::corpus::ContentClass;
 use crate::types::{Language, SymbolType};
 
 fn make_result(
@@ -1469,4 +1470,30 @@ fn lockfiles_yield_to_source_unless_named() {
     assert_eq!(top("how large can an uploaded file be"), "src/wrappers.py");
     assert_eq!(top("uv.lock"), "uv.lock");
     assert_eq!(top("package versions in uv.lock"), "uv.lock");
+}
+
+#[test]
+fn lockfiles_are_recognised_however_the_query_names_them() {
+    for (query, lockfile) in [
+        ("packages.lock.json", "packages.lock.json"),
+        ("where is serde pinned in Cargo.lock.", "Cargo.lock"),
+        (
+            "compare package.json with package-lock.json",
+            "web/package-lock.json",
+        ),
+    ] {
+        let features = QueryFeatures::from_query(query);
+        let result = make_result(lockfile, None, None, "{}");
+        assert_ne!(
+            super::content::content_role(&features, &result),
+            ContentClass::Generated,
+            "{query}"
+        );
+        let unnamed = QueryFeatures::from_query("how are uploads limited");
+        assert_eq!(
+            super::content::content_role(&unnamed, &result),
+            ContentClass::Generated,
+            "{lockfile}"
+        );
+    }
 }
