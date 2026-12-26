@@ -1159,9 +1159,7 @@ fn skill_path_for(
     }
 
     let base = match (client, scope) {
-        (AgentClient::Agents, AgentScope::Global) => {
-            home.join(".config").join("agents").join("skills")
-        }
+        (AgentClient::Agents, AgentScope::Global) => home.join(".agents").join("skills"),
         (AgentClient::Agents, AgentScope::Project) => cwd.join(".agents").join("skills"),
         (AgentClient::Amp, AgentScope::Global) => {
             home.join(".config").join("agents").join("skills")
@@ -2050,6 +2048,18 @@ mod tests {
                 .iter()
                 .any(|location| location.scope == AgentScope::Project)
         );
+    }
+
+    #[test]
+    fn universal_skill_uses_agents_dir_in_both_scopes() {
+        let cwd = Path::new("/tmp/project");
+        let home = Path::new("/tmp/home");
+        for (scope, root) in [(AgentScope::Global, home), (AgentScope::Project, cwd)] {
+            assert_eq!(
+                skill_path_for(AgentClient::Agents, scope, cwd, home).unwrap(),
+                root.join(".agents/skills/vera")
+            );
+        }
     }
 
     #[test]
