@@ -2,7 +2,7 @@
 
 Release notes from v1.0 onward, newest first. Current benchmark results are on the [benchmarks page](benchmarks.md), and every command is described in the [feature guide](features.md). Upgrading from 2.x? Read the [v3 migration guide](migration-v3.md). Upgrading from 1.x? Read the [v2 migration guide](migration-v2.md) first.
 
-## Unreleased
+## v3.1.0
 
 **Before you upgrade:** repositories that contain reStructuredText (`.rst`) files need one rebuild. Vera refuses the old index there and prints the command: `vera index <path>`. Other 3.0.x indexes keep working.
 
