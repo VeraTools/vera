@@ -20,6 +20,7 @@ pub(crate) enum ApiPresetId {
     Jina,
     Voyage,
     Qwen,
+    TrustedRouter,
     Custom,
 }
 
@@ -30,11 +31,11 @@ impl ApiPresetId {
 }
 
 pub(crate) fn preset_uses_single_shared_key(id: ApiPresetId) -> bool {
-    id.is_qwen()
+    id.is_qwen() || id == ApiPresetId::TrustedRouter
 }
 
 pub(crate) fn preset_uses_auto_generic(id: ApiPresetId) -> bool {
-    id.is_qwen()
+    id.is_qwen() || id == ApiPresetId::TrustedRouter
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +57,15 @@ pub(crate) const API_PRESETS: &[ApiPreset] = &[
         embedding_base_url: "https://openrouter.ai/api/v1",
         embedding_model: "qwen/qwen3-embedding-8b",
         reranker_base_url: "https://openrouter.ai/api/v1",
+        reranker_model: "cohere/rerank-5-pro",
+    },
+    ApiPreset {
+        id: ApiPresetId::TrustedRouter,
+        label: "TrustedRouter",
+        hint: "qwen3-embedding-8b + cohere rerank-5-pro (paid usage)",
+        embedding_base_url: "https://api.trustedrouter.com/v1",
+        embedding_model: "qwen/qwen3-embedding-8b",
+        reranker_base_url: "https://api.trustedrouter.com/v1",
         reranker_model: "cohere/rerank-5-pro",
     },
     ApiPreset {
@@ -1068,12 +1078,17 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>, A
     // and go straight to the single credential entry, reusing it for both
     // endpoints without a second prompt.
     if preset_uses_single_shared_key(preset.id) {
-        let api_key: String = cliclack::password("OpenRouter API key")
+        let router = if preset.id.is_qwen() {
+            "OpenRouter"
+        } else {
+            preset.label
+        };
+        let api_key: String = cliclack::password(format!("{router} API key"))
             .mask('▪')
             .interact()?;
         let api_key = api_key.trim().to_string();
         if api_key.is_empty() {
-            bail!("OpenRouter API key is required");
+            bail!("{router} API key is required");
         }
         let embedding = ApiSetupInput {
             base_url: preset.embedding_base_url.to_string(),
@@ -1251,7 +1266,11 @@ mod tests {
         runtime.retrieval.reranker_task_instruction = Some("old task".into());
         runtime.retrieval.reranker_task_field = Some("instruction".into());
         state::save_runtime_config(&runtime).unwrap();
-        for (preset_id, has_reranker) in [(ApiPresetId::Qwen, true), (ApiPresetId::OpenAi, false)] {
+        for (preset_id, has_reranker) in [
+            (ApiPresetId::Qwen, true),
+            (ApiPresetId::TrustedRouter, true),
+            (ApiPresetId::OpenAi, false),
+        ] {
             let preset = preset_by_id(preset_id);
             configure_backend_with_api_setup(
                 InferenceBackend::Api,
@@ -1716,6 +1735,13 @@ mod tests {
             );
             assert_eq!(id.is_qwen(), should_be_qwen, "is_qwen for {id:?}");
         }
+
+        // TrustedRouter serves the same pair of models with one key too.
+        let trusted = preset_by_id(ApiPresetId::TrustedRouter);
+        assert!(!trusted.id.is_qwen());
+        assert!(preset_uses_single_shared_key(trusted.id));
+        assert!(preset_uses_auto_generic(trusted.id));
+        assert_eq!(trusted.embedding_base_url, trusted.reranker_base_url);
 
         // Round-trip: the canonical Qwen entry still round-trips through id.
         let qwen = preset_by_id(ApiPresetId::Qwen);

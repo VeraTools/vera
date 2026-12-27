@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
+use crate::app_title::app_title_headers;
 use crate::http_errors::{describe_transport_error, sanitize_error_body_with_secrets};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -197,6 +198,7 @@ impl CompletionClient {
             .post(self.config.endpoint_url())
             .header("Authorization", format!("Bearer {}", self.config.api_key))
             .header("Content-Type", "application/json")
+            .headers(app_title_headers(&self.config.endpoint_url()))
             .json(&request)
             .send()
             .map_err(|e| {

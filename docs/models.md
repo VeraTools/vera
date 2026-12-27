@@ -97,6 +97,7 @@ vera setup --api
 | Preset | Embedding model | Reranker | Provider |
 |---|---|---|---|
 | OpenRouter (recommended) | `qwen/qwen3-embedding-8b` | `cohere/rerank-5-pro` | [OpenRouter](https://openrouter.ai/) |
+| TrustedRouter | `qwen/qwen3-embedding-8b` | `cohere/rerank-5-pro` | [TrustedRouter](https://trustedrouter.com/?utm_source=vera) |
 | OpenAI | `text-embedding-3-small` | none built in | [OpenAI](https://platform.openai.com/) |
 | Jina AI | `jina-embeddings-v3` | `jina-reranker-v2-base-multilingual` | [Jina AI](https://jina.ai/) |
 | Voyage AI | `voyage-code-3` | `rerank-2` | [Voyage AI](https://www.voyageai.com/) |
@@ -104,7 +105,7 @@ vera setup --api
 
 Check pricing, quotas, and data retention policies with your chosen provider. Because embedding and reranker endpoints are configured independently, you can also split them across providers (for instance, using OpenRouter for `qwen/qwen3-embedding-8b` and SiliconFlow or another `/rerank` host for `Qwen/Qwen3-Reranker-8B`).
 
-For a reranker, setup also asks for the wire protocol (`auto`, `generic`, or `voyage`), an optional endpoint path, and an optional task instruction. The OpenRouter preset sets the `generic` protocol for you and skips these questions. Switching to it clears endpoint and task overrides left over from another provider.
+For a reranker, setup also asks for the wire protocol (`auto`, `generic`, or `voyage`), an optional endpoint path, and an optional task instruction. The OpenRouter and TrustedRouter presets set the `generic` protocol for you and skip these questions. Switching to them clears endpoint and task overrides left over from another provider.
 
 Reranking persistence rules:
 
@@ -147,6 +148,8 @@ export RERANKER_MODEL_API_KEY=your-openrouter-key
 vera setup --api --yes
 vera config set retrieval.reranker_protocol generic
 ```
+
+The TrustedRouter preset uses the same models. Set both base URLs to `https://api.trustedrouter.com/v1` and both keys to your TrustedRouter key. Its other embedding and rerank models work too: use the ID from the [model list](https://trustedrouter.com/models?utm_source=vera).
 
 #### Other rerankers on OpenRouter
 

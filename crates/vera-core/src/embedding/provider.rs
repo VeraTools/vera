@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use super::EmbeddingStats;
+use crate::app_title::app_title_headers;
 use crate::chunk_text;
 use crate::http_errors::{describe_transport_error, sanitize_error_body_with_secrets};
 use crate::indexing::checkpoint::EmbeddingCheckpoint;
@@ -717,6 +718,7 @@ impl OpenAiProvider {
             .post(url)
             .header(reqwest::header::AUTHORIZATION, self.auth_header.clone())
             .header("Content-Type", "application/json")
+            .headers(app_title_headers(url))
             .json(body)
             .send()
             .await

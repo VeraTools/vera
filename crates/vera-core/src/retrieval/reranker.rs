@@ -17,6 +17,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::app_title::app_title_headers;
 use crate::chunk_text::{file_name, normalize_path_tokens};
 use crate::config::{RerankerProtocol, RetrievalConfig};
 use crate::http_errors::{describe_transport_error, sanitize_error_body_with_secrets};
@@ -457,6 +458,7 @@ impl ApiReranker {
             .post(url)
             .header("Authorization", format!("Bearer {}", self.config.api_key))
             .header("Content-Type", "application/json")
+            .headers(app_title_headers(url))
             .json(body)
             .send()
             .await

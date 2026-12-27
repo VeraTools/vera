@@ -12,6 +12,7 @@
 //! - [`storage`] — Persistent storage backends (SQLite, flat SIMD vectors, Tantivy).
 //! - [`embedding`] — Embedding generation via external API providers.
 
+pub(crate) mod app_title;
 mod cancellation;
 pub mod chunk_text;
 pub mod corpus;
