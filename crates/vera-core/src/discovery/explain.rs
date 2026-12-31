@@ -372,6 +372,7 @@ fn explain_override_match(
     for spec in override_specs(config) {
         let mut builder = OverrideBuilder::new(root);
         builder
+            .case_insensitive(spec.ignores_case())?
             .add(&spec.override_glob)
             .with_context(|| format!("invalid exclusion pattern: {}", spec.pattern))?;
         let matcher = builder

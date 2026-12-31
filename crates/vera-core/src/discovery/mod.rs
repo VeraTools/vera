@@ -221,7 +221,7 @@ const SECRET_FILE_PATTERNS: &[&str] = &[
     ".env",
     ".env.local",
     ".env.*.local",
-    ".env.{dev,development,prod,production,staging,test}",
+    ".env.{dev,development,prod,production,staging,test,testing}",
     "*.pem",
     "*.key",
     "*.p8",
@@ -857,6 +857,14 @@ pub(super) struct OverrideSpec {
     pub details: &'static str,
 }
 
+impl OverrideSpec {
+    /// `server.PEM` holds the same key as `server.pem`. Other patterns name
+    /// real directories or come from the user, so they match exactly.
+    pub(super) fn ignores_case(&self) -> bool {
+        self.reason == PathReason::SecretFile
+    }
+}
+
 /// Single source of truth for discovery override patterns shared by
 /// `build_overrides` and `explain_path`.
 pub(super) fn override_specs(config: &IndexingConfig) -> Vec<OverrideSpec> {
@@ -956,6 +964,7 @@ fn build_overrides(root: &Path, config: &IndexingConfig) -> Result<Override> {
     let mut overrides = OverrideBuilder::new(root);
     for spec in override_specs(config) {
         overrides
+            .case_insensitive(spec.ignores_case())?
             .add(&spec.override_glob)
             .with_context(|| format!("invalid exclusion pattern: {}", spec.pattern))?;
     }
@@ -1782,11 +1791,13 @@ mod tests {
             ".env.local",
             ".env.production",
             ".env.staging.local",
+            ".env.testing",
             "deploy/.netrc",
             "deploy/credentials.json",
             "deploy/id_ed25519",
             "deploy/server.key",
             "deploy/server.pem",
+            "deploy/upper.PEM",
             "infra/main.tfstate",
         ];
         let searchable = [
