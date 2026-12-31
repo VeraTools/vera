@@ -16,6 +16,7 @@ pub(crate) enum RankingStage {
 
 mod content;
 mod diversification;
+mod members;
 mod path;
 pub(crate) mod query;
 pub(crate) mod score;
@@ -28,6 +29,7 @@ pub(crate) use query::is_path_weighted_query;
 
 use content::apply_content_symbol_boost;
 use diversification::{apply_coherence_boost, diversify_by_file};
+use members::{accepts_members, retrieval_positions, surface_members};
 use path::apply_keyword_path_boost;
 use query::QueryFeatures;
 use score::score_prior_with_config;
@@ -98,6 +100,33 @@ pub(crate) fn apply_query_ranking_multi_query_with_config(
         }
     }
     finish_ranking(results, scores, wants_diversity)
+}
+
+/// Rank search candidates for one or more queries, then let a matching member
+/// replace the class-like chunk that contains it.
+///
+/// Regex search ranks its line matches directly and skips the member step.
+pub(crate) fn rank_search_candidates(
+    queries: &[String],
+    pool: Vec<SearchResult>,
+    stage: RankingStage,
+    filters: &SearchFilters,
+    config: &VeraConfig,
+) -> Vec<SearchResult> {
+    let surfaces_members = !queries.is_empty()
+        && queries
+            .iter()
+            .all(|query| accepts_members(&QueryFeatures::from_query(query)));
+    let positions = surfaces_members.then(|| retrieval_positions(&pool));
+    let mut ranked = match queries {
+        [query] => apply_query_ranking_with_filters_and_config(query, pool, stage, filters, config),
+        _ => apply_query_ranking_multi_query_with_config(queries, pool, stage, filters, config),
+    };
+    if let Some(positions) = positions {
+        surface_members(&mut ranked, &positions);
+        ranked = stamp_rank_scores(ranked);
+    }
+    ranked
 }
 
 /// Combine retrieval position and additive priors, then apply pool-relative

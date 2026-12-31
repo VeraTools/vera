@@ -1497,3 +1497,117 @@ fn lockfiles_are_recognised_however_the_query_names_them() {
         );
     }
 }
+
+fn spanning(
+    symbol_name: &str,
+    symbol_type: SymbolType,
+    lines: std::ops::RangeInclusive<u32>,
+) -> SearchResult {
+    SearchResult {
+        line_start: *lines.start(),
+        line_end: *lines.end(),
+        ..make_result(
+            "src/cache.py",
+            Some(symbol_name),
+            Some(symbol_type),
+            "evict stale entries when the budget runs out",
+        )
+    }
+}
+
+fn method_then_class() -> Vec<SearchResult> {
+    vec![
+        spanning("trim", SymbolType::Method, 40..=46),
+        make_result("src/other.py", None, None, "unrelated"),
+        spanning("Store", SymbolType::Class, 1..=100),
+    ]
+}
+
+fn ranked_names(queries: &[&str], pool: Vec<SearchResult>) -> Vec<Option<String>> {
+    let queries: Vec<String> = queries.iter().map(ToString::to_string).collect();
+    rank_search_candidates(
+        &queries,
+        pool,
+        RankingStage::Initial,
+        &SearchFilters::default(),
+        &VeraConfig::default(),
+    )
+    .into_iter()
+    .map(|result| result.symbol_name)
+    .collect()
+}
+
+const MEMBER_QUERY: &str = "evict stale entries when the budget runs out";
+
+#[test]
+fn member_retrieved_ahead_of_its_class_takes_the_class_position() {
+    let plain = apply_query_ranking(MEMBER_QUERY, method_then_class(), RankingStage::Initial);
+    assert_eq!(plain[0].symbol_name.as_deref(), Some("Store"));
+
+    let ranked = rank_search_candidates(
+        &[MEMBER_QUERY.to_string()],
+        method_then_class(),
+        RankingStage::Initial,
+        &SearchFilters::default(),
+        &VeraConfig::default(),
+    );
+    assert_eq!(ranked[0].symbol_name.as_deref(), Some("trim"));
+
+    let files = |results: &[SearchResult]| -> Vec<String> {
+        results.iter().map(|r| r.file_path.clone()).collect()
+    };
+    assert_eq!(files(&ranked), files(&plain), "file order must not change");
+    assert!(ranked.windows(2).all(|pair| pair[0].score > pair[1].score));
+}
+
+#[test]
+fn class_retrieved_ahead_of_its_member_keeps_its_position() {
+    let mut pool = method_then_class();
+    pool.reverse();
+    assert_eq!(
+        ranked_names(&[MEMBER_QUERY], pool)[0].as_deref(),
+        Some("Store")
+    );
+}
+
+#[test]
+fn class_keeps_its_position_when_the_query_asks_for_one() {
+    for query in [
+        "class that evicts stale entries when the budget runs out",
+        "where is stale entry eviction declared for the budget",
+    ] {
+        assert_eq!(
+            ranked_names(&[query], method_then_class())[0].as_deref(),
+            Some("Store"),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn function_outside_the_class_does_not_replace_it() {
+    let mut pool = method_then_class();
+    pool[0].line_start = 140;
+    pool[0].line_end = 146;
+    assert_eq!(
+        ranked_names(&[MEMBER_QUERY], pool)[0].as_deref(),
+        Some("Store")
+    );
+}
+
+#[test]
+fn multi_query_surfaces_members_only_when_every_query_allows_it() {
+    let other = "drop old records once memory is full";
+    assert_eq!(
+        ranked_names(&[MEMBER_QUERY, other], method_then_class())[0].as_deref(),
+        Some("trim")
+    );
+    assert_eq!(
+        ranked_names(
+            &[MEMBER_QUERY, "class that drops old records"],
+            method_then_class()
+        )[0]
+        .as_deref(),
+        Some("Store")
+    );
+}

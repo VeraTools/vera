@@ -20,10 +20,7 @@ use crate::retrieval::query_utils::{
 };
 #[cfg(test)]
 use crate::retrieval::ranking::apply_query_ranking_with_filters;
-use crate::retrieval::ranking::{
-    RankingStage, apply_query_ranking_multi_query_with_config,
-    apply_query_ranking_with_filters_and_config, is_path_weighted_query,
-};
+use crate::retrieval::ranking::{RankingStage, is_path_weighted_query, rank_search_candidates};
 use crate::retrieval::search_service::SearchContext;
 use crate::storage::metadata::MetadataStore;
 use crate::types::{Chunk, Language, SearchFilters, SearchResult, SymbolType};
@@ -86,14 +83,22 @@ pub(crate) fn augment_exact_match_candidates_with_store_and_config(
         Vec::new()
     };
     if supplemental.is_empty() && concept.is_empty() {
-        return Ok(apply_query_ranking_with_filters_and_config(
-            query, results, stage, filters, config,
+        return Ok(rank_search_candidates(
+            &[query.to_owned()],
+            results,
+            stage,
+            filters,
+            config,
         ));
     }
     let mut merged = merge_exact_matches(supplemental, results);
     append_new_candidates(&mut merged, concept);
-    Ok(apply_query_ranking_with_filters_and_config(
-        query, merged, stage, filters, config,
+    Ok(rank_search_candidates(
+        &[query.to_owned()],
+        merged,
+        stage,
+        filters,
+        config,
     ))
 }
 
@@ -222,13 +227,7 @@ fn augment_multi_query_exact_matches_with_store_and_config(
     // exact match cannot crowd out another's (issue #121).
     let mut merged = merge_exact_matches(supplemental, results);
     append_new_candidates(&mut merged, concept_candidates);
-    let ranked = apply_query_ranking_multi_query_with_config(
-        queries,
-        merged,
-        RankingStage::Initial,
-        filters,
-        config,
-    );
+    let ranked = rank_search_candidates(queries, merged, RankingStage::Initial, filters, config);
     Ok(apply_filters(ranked, filters, result_limit))
 }
 

@@ -10,6 +10,46 @@ A few terms used below:
 
 Unless a section says otherwise, scores use Vera's graded scoring described in [benchmark methodology](benchmarks.md#provenance), and "full suite" means the 1,251-task Semble v0.5.5 task set across 63 repositories.
 
+## Methods inside classes (2026-12-31)
+
+The full suite mostly names whole files as answers (1,457 of 1,491 locations), so it cannot tell a method from the class around it. This check can. A query is the first sentence of an author's doc comment, the answer is the code it documents, and the comment is blanked in a copy of the corpus. Only a hit on that exact symbol counts. It covers 840 queries from 40 of the 63 repositories, with the default local model and no reranker.
+
+The change: when a class and one of its methods are both candidates and retrieval ranked the method higher, the two swap places.
+
+| Answer | Queries | MRR@10 without → with | 95% interval | In top 10 | Text in top 5 |
+|---|---:|---:|---:|---:|---:|
+| Method inside a class | 443 | 0.0820 → 0.1540 | +0.0495 to +0.0957 | 15.6% → 26.0% | 14.6 → 11.6 KB |
+| Class | 217 | 0.3638 → 0.3233 | -0.0649 to -0.0197 | 58.1% → 53.0% | 14.9 → 13.7 KB |
+| Function outside a class | 180 | 0.2141 → 0.2141 | none | 34.4% → 34.4% | 11.2 → 10.1 KB |
+
+On the full suite every one of the 1,251 task scores is unchanged, although the results of 261 tasks differ. The change therefore cannot meet the +0.5% bar, and it has a cost: queries that describe a class without saying so find it less often. Intervals resample repositories. Doc sentences are not typical search queries, and a few of them may still be repeated near their code.
+
+Smaller samples gave the same picture on other search paths:
+
+| Path | Method MRR@10 | Class MRR@10 | Right file, method queries | Right file, class queries |
+|---|---:|---:|---:|---:|
+| Two phrasings (90 method, 60 class queries) | 0.0744 → 0.1220 | 0.3769 → 0.3414 | 0.6369 → 0.6360 | 0.5669 → 0.5512 |
+| `--deep` without a completion endpoint (90, 60) | 0.0861 → 0.1237 | 0.3379 → 0.3046 | 0.5358 → 0.5310 | 0.5327 → 0.5088 |
+| Local reranker (40, 20) | 0.1196 → 0.1971 | 0.2925 → 0.2375 | not measured | not measured |
+
+The first two merge several ranked lists after the swap, so there the order of files can change, and it got slightly worse. API rerankers and `--deep` with a completion endpoint were not measured.
+
+Three alternatives were measured on an earlier sample or on the full suite and dropped:
+
+- Always swapping, whatever retrieval ranked first, found more methods but cut the class score from 0.3640 to 0.2089.
+- Removing the ranking bonus for class-like chunks moved the full suite by +0.27%, with an interval that includes zero, and also lowered the class score.
+- Adding the enclosing class or parent headings to the indexed text (-0.05%), and adding callers and callees as candidates (-0.05% to -0.09%), did not help the full suite.
+
+To reproduce, index the Semble corpus with the harness, then:
+
+```bash
+python3 eval/scripts/function_level.py build --out .bench/function-level
+cargo run --locked --release --bin vera-eval -- run --tool vera-blink \
+  --tasks-dir .bench/function-level/tasks --corpus .bench/function-level/corpus.toml \
+  --output with.json
+python3 eval/scripts/function_level.py score --out .bench/function-level without.json with.json
+```
+
 ## Inline tests and lockfiles (2026-12-26)
 
 Two ranking changes were measured on the full 1,251-task suite with the default local model (Blink Code, no reranker). Both reuse one set of indexes, built from commit `f829efb`. The score checks line ranges, so it is not comparable with the file-level figures on the benchmarks page.
