@@ -541,20 +541,18 @@ void* Clock::operator new [](size_t n) { return p; }
 }
 
 #[test]
-fn ruby_names_scoped_classes_setters_and_operators() {
+fn ruby_names_setters_and_operators() {
     let source = r#"
-class Active::Blob < Base
+class Blob < Base
   def name=(value)
   end
   def ==(other)
   end
 end
-module Outer::Util
-end
 "#;
     assert_eq!(
         symbol_names(source, Language::Ruby),
-        ["Blob", "name=", "==", "Util"]
+        ["Blob", "name=", "=="]
     );
 }
 

@@ -143,16 +143,12 @@ pub(super) fn apply_content_symbol_boost(
         for (name, unit) in &targets {
             // Backstop only: chunks whose symbol metadata already matches the
             // identifier are handled by the metadata symbol boost. The content
-            // scan covers extraction gaps (SQL DDL, multi-symbol chunks). That
-            // boost compares the whole identifier, so a chunk named by only the
-            // last segment of a qualified query still needs this one.
+            // scan covers extraction gaps (SQL DDL, multi-symbol chunks).
             if identifier_query
-                && result.symbol_name.as_deref().is_some_and(|s| {
-                    features
-                        .exact_identifier_case
-                        .as_deref()
-                        .is_some_and(|full| s.eq_ignore_ascii_case(full))
-                })
+                && result
+                    .symbol_name
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
             {
                 continue;
             }

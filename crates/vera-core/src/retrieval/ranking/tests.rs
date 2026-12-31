@@ -1497,23 +1497,3 @@ fn lockfiles_are_recognised_however_the_query_names_them() {
         );
     }
 }
-
-#[test]
-fn qualified_query_finds_a_definition_named_by_its_last_segment() {
-    let results = vec![
-        make_result(
-            "lib/rails/app_generator.rb",
-            Some("AppGenerator"),
-            Some(SymbolType::Class),
-            "class AppGenerator\n  # skips Rails::InfoController\nend",
-        ),
-        make_result(
-            "lib/rails/info_controller.rb",
-            Some("InfoController"),
-            Some(SymbolType::Class),
-            "class Rails::InfoController < Rails::ApplicationController\nend",
-        ),
-    ];
-    let ranked = apply_query_ranking("Rails::InfoController", results, RankingStage::Initial);
-    assert_eq!(ranked[0].file_path, "lib/rails/info_controller.rb");
-}

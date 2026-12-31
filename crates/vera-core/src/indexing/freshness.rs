@@ -60,12 +60,12 @@ pub(crate) fn ensure_index_complete_with_store(
 ///
 /// - Format 4 cites the real file and line in reStructuredText. Format 3 stored
 ///   included text under the page that included it.
-/// - Format 5 names C++, Lua, Luau, and Ruby definitions made outside their
+/// - Format 5 names C++, Lua, and Luau definitions made outside their
 ///   class or table, and records Lua calls through a table. An update of a
 ///   format 4 index would name changed files only, and then report functions as
 ///   unused because their callers in the other files were never recorded.
 pub fn index_format_is_current(metadata_store: &MetadataStore) -> bool {
-    const SINCE_5: [Language; 4] = [Language::Cpp, Language::Lua, Language::Luau, Language::Ruby];
+    const SINCE_5: [Language; 3] = [Language::Cpp, Language::Lua, Language::Luau];
     let lacks = |languages: &[Language]| {
         matches!(metadata_store.has_chunks_in_languages(languages), Ok(false))
     };

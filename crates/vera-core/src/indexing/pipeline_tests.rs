@@ -104,7 +104,7 @@ async fn rst_includes_are_cited_at_their_real_file_and_line() {
 }
 
 /// Format 3 stored included text under the wrong file and line, and format 4
-/// left C++, Lua, and Ruby definitions unnamed. Such an index is refused with the
+/// left C++ and Lua definitions unnamed. Such an index is refused with the
 /// command to run, while one without those languages stays usable and is upgraded
 /// by the next update.
 #[tokio::test]
@@ -122,7 +122,7 @@ async fn older_index_is_refused_only_when_it_holds_a_changed_language() {
         ("4", "guide.rst", "Guide\n=====\n\nwalrus\n", true),
         ("4", "pool.cc", "int Pool::walrus() { return 1; }\n", false),
         ("4", "pool.lua", "function M.walrus() end\n", false),
-        ("4", "pool.rb", "class Sea::Walrus\nend\n", false),
+        ("4", "pool.rb", "class Walrus\nend\n", true),
     ] {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join(file), content).unwrap();

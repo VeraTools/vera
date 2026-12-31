@@ -182,8 +182,8 @@ fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String>
             return Some(current.utf8_text(source).ok()?.to_string());
         }
         let last_segment = match kind {
-            // C++ `Clock::Advance`, `Take<int>`; Ruby `Active::Blob`.
-            "qualified_identifier" | "template_function" | "scope_resolution" => Some("name"),
+            // C++ `Clock::Advance`, `Take<int>`.
+            "qualified_identifier" | "template_function" => Some("name"),
             // Lua `M.setup` and `M:setup`.
             "dot_index_expression" => Some("field"),
             "method_index_expression" => Some("method"),
