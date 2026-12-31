@@ -221,7 +221,7 @@ const SECRET_FILE_PATTERNS: &[&str] = &[
     ".env",
     ".env.local",
     ".env.*.local",
-    ".env.{dev,development,prod,production,staging,test,testing}",
+    ".env.{dev,development,prod,production,staging,stage,test,testing,qa,uat,preview}",
     "*.pem",
     "*.key",
     "*.p8",
@@ -230,12 +230,16 @@ const SECRET_FILE_PATTERNS: &[&str] = &[
     "id_{rsa,dsa,ecdsa,ed25519}",
     "{.,_}netrc",
     ".pypirc",
+    ".pgpass",
+    ".dockercfg",
+    "**/.aws/credentials",
     ".git-credentials",
     ".htpasswd",
     "credentials.json",
     "secrets.json",
     "*.tfstate",
     "*.tfstate.backup",
+    "*.tfstate.*.backup",
 ];
 
 /// Read a source file as UTF-8, replacing invalid sequences lossily.
@@ -1799,10 +1803,14 @@ mod tests {
             "deploy/server.pem",
             "deploy/upper.PEM",
             "infra/main.tfstate",
+            "infra/main.tfstate.1700000000.backup",
+            "home/.aws/credentials",
+            ".env.qa",
         ];
         let searchable = [
             ".env.example",
             "docs/credentials.json.md",
+            "src/credentials",
             "src/env.rs",
             "src/id_rsa.rs",
             "src/key.rs",
