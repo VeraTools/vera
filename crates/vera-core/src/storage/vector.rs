@@ -3138,7 +3138,8 @@ mod tests {
         assert!(store.search(&[1.0; 4], 10).unwrap().is_empty());
     }
 
-    #[cfg(unix)]
+    // APFS rejects file names that are not valid UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn coverage_accepts_non_utf8_database_paths() {
         use std::os::unix::ffi::OsStringExt;
