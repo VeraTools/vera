@@ -516,6 +516,8 @@ const char* Clock::zone() { return z; }
 int outer::inner::Deep::Run() { return 1; }
 template <class T> T Box<T>::Take() { return v; }
 bool operator /* eq */ ==(const Clock& a, const Clock& b) { return true; }
+bool operator // ne
+  !=(const Clock& a, const Clock& b) { return true; }
 Clock& Clock::operator =(const Clock& other) { return *this; }
 void* Clock::operator new(size_t n) { return p; }
 void* Clock::operator new [](size_t n) { return p; }
@@ -530,6 +532,7 @@ void* Clock::operator new [](size_t n) { return p; }
             "Run",
             "Take",
             "operator==",
+            "operator!=",
             "operator=",
             "operator new",
             "operator new[]"

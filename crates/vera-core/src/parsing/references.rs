@@ -303,6 +303,8 @@ fn extract_callee_from_target(target: tree_sitter::Node<'_>, source: &[u8]) -> O
         "template_function" | "template_method" => {
             extract_callee_from_target(target.child_by_field_name("name")?, source)
         }
+        // C++ `box.template Take<int>()` wraps the name after the keyword.
+        "dependent_name" => extract_callee_from_target(target.named_child(0)?, source),
         "scoped_identifier" | "qualified_identifier" => {
             if let Some(name) = target.child_by_field_name("name") {
                 return extract_callee_from_target(name, source);
@@ -702,10 +704,11 @@ export function App() {
 
     #[test]
     fn cpp_records_calls_with_explicit_template_arguments() {
-        let source = "int main() {\n  Take<int>();\n  box.Take<int>();\n}\n";
+        let source = "int main() {\n  Take<int>();\n  box.Take<int>();\n  box.template Take<int>();\n  \
+                      box->template Take<int>();\n  T::template Take<int>();\n}\n";
         let refs = parse_and_extract(source, Language::Cpp);
         let callees: Vec<_> = refs.iter().map(|r| r.callee.as_str()).collect();
-        assert_eq!(callees, ["Take", "Take"]);
+        assert_eq!(callees, ["Take"; 5]);
     }
 
     #[test]
