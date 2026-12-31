@@ -98,6 +98,7 @@ fn qualifier_from_target(target: tree_sitter::Node<'_>, source: &[u8]) -> Option
             .or_else(|| target.child_by_field_name("value"))
             .or_else(|| target.child_by_field_name("operand"))
             .or_else(|| target.child(0)),
+        "dot_index_expression" | "method_index_expression" => target.child_by_field_name("table"),
         "scoped_identifier" | "qualified_identifier" => target
             .child_by_field_name("path")
             .or_else(|| target.child_by_field_name("scope"))
@@ -290,6 +291,13 @@ fn extract_callee_from_target(target: tree_sitter::Node<'_>, source: &[u8]) -> O
                 }
             }
             last_ident
+        }
+        // Lua `M.setup()` and `M:setup()`.
+        "dot_index_expression" => {
+            extract_callee_from_target(target.child_by_field_name("field")?, source)
+        }
+        "method_index_expression" => {
+            extract_callee_from_target(target.child_by_field_name("method")?, source)
         }
         "scoped_identifier" | "qualified_identifier" => {
             if let Some(name) = target.child_by_field_name("name") {
@@ -686,6 +694,33 @@ export function App() {
             !refs.iter().any(|r| r.callee == "user"),
             "receiver must not be recorded as callee: {refs:?}"
         );
+    }
+
+    #[test]
+    fn lua_records_dotted_and_method_calls() {
+        let source = "function M.cyan(text)\n  return M.color(text)\nend\n\
+                      function M:draw()\n  self:clear()\nend\n";
+        for lang in [Language::Lua, Language::Luau] {
+            let refs = parse_and_extract(source, lang);
+            let found: Vec<_> = refs
+                .iter()
+                .map(|r| {
+                    (
+                        r.callee.as_str(),
+                        r.caller.as_deref(),
+                        r.qualifier.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    ("color", Some("cyan"), Some("M")),
+                    ("clear", Some("draw"), Some("self")),
+                ],
+                "{lang}"
+            );
+        }
     }
 
     #[test]

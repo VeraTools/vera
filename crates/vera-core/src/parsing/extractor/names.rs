@@ -148,14 +148,37 @@ fn extract_impl_name(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<Stri
 /// Maximum declarator nesting depth walked iteratively before giving up.
 const MAX_DECLARATOR_DEPTH: usize = 64;
 
-/// Extract a name string from a node, handling nested pointer/reference declarators
-/// iteratively without unbounded stack recursion.
+/// Extract a name string from a node, handling qualified names and nested
+/// pointer/reference declarators iteratively without unbounded stack recursion.
+///
+/// A qualified name yields its last segment (`Clock::Advance` is `Advance`,
+/// `M.setup` is `setup`), the form call sites are recorded under.
 fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
     let mut current = *node;
     for _ in 0..MAX_DECLARATOR_DEPTH {
         let kind = current.kind();
         if NAME_KINDS.contains(&kind) {
             return Some(current.utf8_text(source).ok()?.to_string());
+        }
+        let last_segment = match kind {
+            // C++ `Clock::Advance`, `Take<int>`; Ruby `Active::Blob`.
+            "qualified_identifier" | "template_function" | "scope_resolution" => Some("name"),
+            // Lua `M.setup` and `M:setup`.
+            "dot_index_expression" => Some("field"),
+            "method_index_expression" => Some("method"),
+            _ => None,
+        };
+        if let Some(field) = last_segment {
+            current = current.child_by_field_name(field)?;
+            continue;
+        }
+        // C++ `~Clock`, `operator==`; Ruby `name=`, `==`.
+        if matches!(
+            kind,
+            "destructor_name" | "operator_name" | "setter" | "operator"
+        ) {
+            let text = current.utf8_text(source).ok()?;
+            return Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
         }
         if !kind.contains("declarator") {
             return None;
@@ -165,12 +188,12 @@ fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String>
             continue;
         }
         let mut cursor = current.walk();
-        for child in current.children(&mut cursor) {
-            if child.kind() == "identifier" || child.kind() == "field_identifier" {
-                return Some(child.utf8_text(source).ok()?.to_string());
-            }
-        }
-        return None;
+        // C++ `reference_declarator` holds its declarator without a field name.
+        let inner = current.children(&mut cursor).find(|child| {
+            matches!(child.kind(), "identifier" | "field_identifier")
+                || (kind == "reference_declarator" && child.is_named())
+        });
+        current = inner?;
     }
     None
 }

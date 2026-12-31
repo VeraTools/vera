@@ -499,6 +499,66 @@ namespace geometry {
     assert!(ns.is_some(), "should find a namespace");
 }
 
+fn symbol_names(source: &str, lang: Language) -> Vec<String> {
+    parse_and_extract(source, lang)
+        .into_iter()
+        .map(|symbol| symbol.name.unwrap_or_else(|| "<unnamed>".to_string()))
+        .collect()
+}
+
+#[test]
+fn cpp_names_definitions_outside_their_class() {
+    let source = r#"
+int Clock::Advance(int d) { return d; }
+Clock::~Clock() {}
+int& Clock::slot() { return s; }
+const char* Clock::zone() { return z; }
+int outer::inner::Deep::Run() { return 1; }
+template <class T> T Box<T>::Take() { return v; }
+bool operator==(const Clock& a, const Clock& b) { return true; }
+Clock& Clock::operator=(const Clock& other) { return *this; }
+"#;
+    assert_eq!(
+        symbol_names(source, Language::Cpp),
+        [
+            "Advance",
+            "~Clock",
+            "slot",
+            "zone",
+            "Run",
+            "Take",
+            "operator==",
+            "operator="
+        ]
+    );
+}
+
+#[test]
+fn ruby_names_scoped_classes_setters_and_operators() {
+    let source = r#"
+class Active::Blob < Base
+  def name=(value)
+  end
+  def ==(other)
+  end
+end
+module Outer::Util
+end
+"#;
+    assert_eq!(
+        symbol_names(source, Language::Ruby),
+        ["Blob", "name=", "==", "Util"]
+    );
+}
+
+#[test]
+fn lua_names_functions_declared_on_a_table() {
+    let source = "function M.cyan(text) end\nfunction M:draw() end\nfunction a.b.c() end\n";
+    for lang in [Language::Lua, Language::Luau] {
+        assert_eq!(symbol_names(source, lang), ["cyan", "draw", "c"], "{lang}");
+    }
+}
+
 #[test]
 fn ruby_extracts_functions_and_classes() {
     let source = r#"
