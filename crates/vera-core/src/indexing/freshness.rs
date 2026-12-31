@@ -23,7 +23,7 @@ pub const INDEX_FORMAT_VERSION_KEY: &str = "index_format_version";
 /// Increment this when the on-disk chunk or index format changes incompatibly.
 /// Eval harness `reuse_index` gates on this value; a missing or mismatched
 /// version forces a full re-index so stale chunk identity is never reused.
-pub const INDEX_FORMAT_VERSION: &str = "4";
+pub const INDEX_FORMAT_VERSION: &str = "5";
 /// Written last during index publication; its absence means the index was not
 /// fully written (interrupted build). `reuse_index` refuses to reuse an index
 /// lacking this marker.
@@ -55,19 +55,24 @@ pub(crate) fn ensure_index_complete_with_store(
 
 /// Whether this binary can use the index without a rebuild.
 ///
-/// Format 4 changed only how reStructuredText is chunked: format 3 stored
-/// included text under the page that included it, with line numbers past the end
-/// of the file. A format 3 index without any RST chunks is identical to a
-/// format 4 one, and the next update marks it as such.
+/// Each format since 3 changed only some languages, so an older index without
+/// them is as good as a new one, and the next update marks it as such:
+///
+/// - Format 4 cites the real file and line in reStructuredText. Format 3 stored
+///   included text under the page that included it.
+/// - Format 5 names C++, Lua, Luau, and Ruby definitions made outside their
+///   class or table, and records Lua calls through a table. An update of a
+///   format 4 index would name changed files only, and then report functions as
+///   unused because their callers in the other files were never recorded.
 pub fn index_format_is_current(metadata_store: &MetadataStore) -> bool {
+    const SINCE_5: [Language; 4] = [Language::Cpp, Language::Lua, Language::Luau, Language::Ruby];
+    let lacks = |languages: &[Language]| {
+        matches!(metadata_store.has_chunks_in_languages(languages), Ok(false))
+    };
     match metadata_store.get_index_meta(INDEX_FORMAT_VERSION_KEY) {
         Ok(Some(stored)) if stored == INDEX_FORMAT_VERSION => true,
-        Ok(Some(stored)) if stored == "3" => {
-            matches!(
-                metadata_store.has_chunks_by_language(Language::Rst),
-                Ok(false)
-            )
-        }
+        Ok(Some(stored)) if stored == "4" => lacks(&SINCE_5),
+        Ok(Some(stored)) if stored == "3" => lacks(&SINCE_5) && lacks(&[Language::Rst]),
         _ => false,
     }
 }

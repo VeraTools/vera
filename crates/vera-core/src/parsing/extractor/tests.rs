@@ -499,6 +499,84 @@ namespace geometry {
     assert!(ns.is_some(), "should find a namespace");
 }
 
+fn symbol_names(source: &str, lang: Language) -> Vec<String> {
+    parse_and_extract(source, lang)
+        .into_iter()
+        .map(|symbol| symbol.name.unwrap_or_else(|| "<unnamed>".to_string()))
+        .collect()
+}
+
+#[test]
+fn cpp_names_definitions_outside_their_class() {
+    let source = r#"
+int Clock::Advance(int d) { return d; }
+Clock::~Clock() {}
+int& /* live */ Clock::slot() { return s; }
+const char* Clock::zone() { return z; }
+int outer::inner::Deep::Run() { return 1; }
+template <class T> T Box<T>::Take() { return v; }
+bool operator /* eq */ ==(const Clock& a, const Clock& b) { return true; }
+bool operator // ne
+  !=(const Clock& a, const Clock& b) { return true; }
+Clock& Clock::operator =(const Clock& other) { return *this; }
+void* Clock::operator new(size_t n) { return p; }
+void* Clock::operator new [](size_t n) { return p; }
+"#;
+    assert_eq!(
+        symbol_names(source, Language::Cpp),
+        [
+            "Advance",
+            "~Clock",
+            "slot",
+            "zone",
+            "Run",
+            "Take",
+            "operator==",
+            "operator!=",
+            "operator=",
+            "operator new",
+            "operator new[]"
+        ]
+    );
+}
+
+#[test]
+fn ruby_names_scoped_classes_setters_and_operators() {
+    let source = r#"
+class Active::Blob < Base
+  def name=(value)
+  end
+  def ==(other)
+  end
+end
+module Outer::Util
+end
+"#;
+    assert_eq!(
+        symbol_names(source, Language::Ruby),
+        ["Blob", "name=", "==", "Util"]
+    );
+}
+
+/// An extension adds to a type without defining it. Under the type's name, a
+/// lookup returns every extension beside the definition.
+#[test]
+fn swift_extensions_do_not_take_the_name_of_their_type() {
+    let source = "struct Response {}\nextension Response {\n    func tryMap() {}\n}\n";
+    assert_eq!(
+        symbol_names(source, Language::Swift),
+        ["Response", "<unnamed>", "tryMap"]
+    );
+}
+
+#[test]
+fn lua_names_functions_declared_on_a_table() {
+    let source = "function M.cyan(text) end\nfunction M:draw() end\nfunction a.b.c() end\n";
+    for lang in [Language::Lua, Language::Luau] {
+        assert_eq!(symbol_names(source, lang), ["cyan", "draw", "c"], "{lang}");
+    }
+}
+
 #[test]
 fn ruby_extracts_functions_and_classes() {
     let source = r#"

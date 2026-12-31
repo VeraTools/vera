@@ -337,6 +337,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dead_code_omits_functions_that_run_without_a_named_call() {
+        let dir = index_repo(&[
+            (
+                "clock.cc",
+                "class Clock {};\nClock::Clock(int x) {}\nClock::~Clock() {}\nbool operator==(const Clock& a, const Clock& b) { return true; }\n\
+                 void* Clock::operator new(size_t n) { return p; }\nint Clock::Unused() { return 1; }\n",
+            ),
+            (
+                "util.clj",
+                "(defn version= [a b] true)\n",
+            ),
+            // The class is in a header outside the index.
+            ("timer.cc", "Timer::Timer(int x) {}\n"),
+            // Not a constructor, although a C++ class has the same name.
+            ("clock.py", "def Clock():\n    return 1\n"),
+            (
+                "blob.rb",
+                "class Blob\n  def name=(v)\n  end\n  def <=>(other)\n  end\n  def _\n  end\n  def idle\n  end\nend\n",
+            ),
+        ])
+        .await;
+        let index_dir = crate::indexing::index_dir(dir.path());
+        let store =
+            crate::storage::metadata::MetadataStore::open(&index_dir.join("metadata.db")).unwrap();
+        let dead: Vec<_> = store
+            .find_dead_symbols()
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.symbol_name)
+            .collect();
+        assert_eq!(dead, ["_", "idle", "Unused", "Clock", "version="]);
+    }
+
+    #[tokio::test]
     async fn dead_code_omits_used_split_symbol_and_reports_unused_once() {
         let mixer = mixer_content();
         // Add UnusedPanel split and used.
