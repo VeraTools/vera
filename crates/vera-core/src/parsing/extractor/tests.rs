@@ -558,13 +558,14 @@ end
     );
 }
 
+/// An extension adds to a type without defining it. Under the type's name, a
+/// lookup returns every extension beside the definition.
 #[test]
-fn swift_names_extensions_after_the_type_they_extend() {
-    let source = "extension Response {\n    func tryMap() {}\n}\n\
-                  extension AFError.Reason: Sendable {}\nextension Array<Int> {}\n";
+fn swift_extensions_do_not_take_the_name_of_their_type() {
+    let source = "struct Response {}\nextension Response {\n    func tryMap() {}\n}\n";
     assert_eq!(
         symbol_names(source, Language::Swift),
-        ["Response", "tryMap", "Reason", "Array"]
+        ["Response", "<unnamed>", "tryMap"]
     );
 }
 

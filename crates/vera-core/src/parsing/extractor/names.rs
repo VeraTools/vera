@@ -181,13 +181,6 @@ fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String>
         if NAME_KINDS.contains(&kind) {
             return Some(current.utf8_text(source).ok()?.to_string());
         }
-        // Swift `extension Outer.Inner` names its type as a path of segments.
-        if kind == "user_type" {
-            let mut cursor = current.walk();
-            let segments = current.children(&mut cursor);
-            current = segments.filter(|c| c.kind() == "type_identifier").last()?;
-            continue;
-        }
         let last_segment = match kind {
             // C++ `Clock::Advance`, `Take<int>`; Ruby `Active::Blob`.
             "qualified_identifier" | "template_function" | "scope_resolution" => Some("name"),

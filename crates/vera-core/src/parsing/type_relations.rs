@@ -641,18 +641,10 @@ fn colon_relations(
     if targets.is_empty() {
         return generic_relations(line_start, header, owner);
     }
-    let is_extension = declaration[..idx]
-        .split_whitespace()
-        .any(|word| word == "extension");
 
     let mut relations = Vec::new();
     for (index, target) in targets.into_iter().enumerate() {
-        // A Swift extension adds conformances; it cannot add a superclass.
-        let kind = if is_extension {
-            TypeRelationKind::Conforms
-        } else {
-            colon_relation_kind(symbol_type, index)
-        };
+        let kind = colon_relation_kind(symbol_type, index);
         if let Some(target) = simple_name(&target) {
             relations.push(RawTypeRelation {
                 owner: owner.to_string(),
@@ -1183,21 +1175,21 @@ mod tests {
         let relations = colon_relations(
             Some(SymbolType::Class),
             1,
-            "extension Array where Element: Equatable",
-            "Array",
+            "class Cache<Key> where Key: Hashable",
+            "Cache",
         );
         assert!(relations.is_empty(), "{relations:?}");
         let relations = colon_relations(
             Some(SymbolType::Class),
             1,
-            "extension Reason: Sendable where T: Codable",
-            "Reason",
+            "class Cache<Key>: Store where Key: Hashable",
+            "Cache",
         );
         let found: Vec<_> = relations
             .iter()
             .map(|r| (r.target.as_str(), r.kind))
             .collect();
-        assert_eq!(found, [("Sendable", TypeRelationKind::Conforms)]);
+        assert_eq!(found, [("Store", TypeRelationKind::Extends)]);
     }
 
     #[test]
