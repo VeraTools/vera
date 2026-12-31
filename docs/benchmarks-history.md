@@ -17,11 +17,11 @@ Full 1,251-task suite, default local model (Blink Code), no reranker. Intervals 
 | Change | nDCG@10 | Against v3.1.0 | Tasks up / down | Decision |
 |---|---:|---|---:|---|
 | v3.1.0 | 0.8452 | | | |
-| Name C++, Lua and Ruby functions declared outside their class or table (#349) | 0.8450 | -0.03% | | Shipped as a parser fix |
-| The same, plus: show a matching method in place of its class (#347) | | 0 against the row above | 0 / 0 | Not shipped |
-| The same, plus: show the method just above its class | | -0.32% against the row above (-0.0039 to -0.0017) | 0 / 52 | Not shipped |
+| Name C++ and Lua functions declared outside their class or table (#349) | 0.8437 | -0.18% (-0.0050 to +0.0006) | 8 / 11 | Shipped as a parser fix |
+| The same, plus: show a matching method in place of its class (#347) | 0.8437 | 0 against the row above | 0 / 0 | Not shipped |
+| The same, plus: show the method just above its class | 0.8410 | -0.32% against the row above (-0.0039 to -0.0017) | 0 / 52 | Not shipped |
 
-The parser fix is judged on correctness, with the suite as a check against harm. Looking up a Lua function by its bare name puts it first for 95% of 40 sampled names, against 30% before; for C++ it is 33% against 20%. One repository lost: `lazy.nvim` went from 0.796 to 0.704 on its 20 tasks. The parser row includes a fix that keeps qualified names such as `Rails::InfoController` first. The last two rows were measured without that fix.
+The parser fix is judged on correctness, with the suite as a check against harm. Looking up a Lua function by its bare name puts it first for 95% of 40 sampled names, against 30% before; for C++ it is 33% against 20%. The cost is in Lua questions: `lazy.nvim` went from 0.796 to 0.704 on its 20 tasks. The new names there are correct, but ranking rewards a name that shares a word with the question, and those functions had no name to reward before. The last two rows were measured on a slightly earlier parser that also named Ruby classes such as `Rails::InfoController` by their last part. That was dropped because it hid them from qualified lookups.
 
 On 862 queries made from doc comments, showing the method in place of its class raised method MRR@10 from 0.066 to 0.133 and lowered class MRR@10 from 0.373 to 0.336; 10 of 219 classes left the top 10.
 
