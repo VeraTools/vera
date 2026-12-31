@@ -156,28 +156,33 @@ const SQL_FIND_TYPE_RELATIONS: &str = "SELECT file_path, line, owner, target, ki
 /// Whether uses of a function show up as calls to its name. C++ operators
 /// (`a == b`, `new T`) and destructors, and Ruby operators and setters
 /// (`x.name = 1`), run without one, so a missing call says nothing about them.
-fn is_called_by_name(symbol: &DeadSymbol) -> bool {
-    let name = symbol.symbol_name.as_str();
-    let path = symbol.file_path.to_ascii_lowercase();
-    let extension = path.rsplit('.').next().unwrap_or_default();
+fn is_called_by_name(name: &str, language: &str) -> bool {
     let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-    let is_cpp_special = CPP_EXTENSIONS.contains(&extension)
-        && (name.starts_with('~')
-            || name
-                .strip_prefix("operator")
-                .is_some_and(|rest| rest.starts_with(|ch: char| !is_word(ch))));
-    let is_ruby_special = extension == "rb" && (name.ends_with('=') || !name.contains(is_word));
-    !is_cpp_special && !is_ruby_special
+    match language {
+        "cpp" => {
+            !name.starts_with('~')
+                && !name
+                    .strip_prefix("operator")
+                    .is_some_and(|rest| rest.starts_with(|ch: char| !is_word(ch)))
+        }
+        "ruby" => !name.ends_with('=') && name.contains(is_word),
+        _ => true,
+    }
 }
 
-const CPP_EXTENSIONS: &[&str] = &["cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "inl"];
+/// C++ constructors, by file and name. `new Clock(1)` and `Clock c(2)` are not
+/// recorded as calls, so `Clock::Clock` cannot be shown to be unused. The
+/// definition itself is enough evidence, because the class may sit in a header
+/// that is not indexed or that parsed as C.
+const SQL_CPP_CONSTRUCTORS: &str = "SELECT DISTINCT c.file_path, c.symbol_name FROM chunks c
+                 WHERE c.language = 'cpp' AND c.symbol_type IN ('function', 'method')
+                   AND (instr(c.content, c.symbol_name || '::' || c.symbol_name || '(') > 0
+                        OR c.symbol_name IN (
+                            SELECT t.symbol_name FROM chunks t
+                            WHERE t.language = 'cpp' AND t.symbol_name IS NOT NULL
+                              AND t.symbol_type IN ('class', 'struct', 'union')))";
 
-/// Types whose constructors share their name. `new Clock(1)` and `Clock c(2)`
-/// are not recorded as calls, so `Clock::Clock` cannot be shown to be unused.
-const SQL_TYPE_NAMES: &str = "SELECT DISTINCT symbol_name FROM chunks
-                 WHERE symbol_name IS NOT NULL AND symbol_type IN ('class', 'struct', 'union')";
-
-const SQL_FIND_DEAD_SYMBOLS: &str = "SELECT MIN(c.symbol_name), c.file_path, MIN(c.line_start), MIN(c.symbol_type)
+const SQL_FIND_DEAD_SYMBOLS: &str = "SELECT MIN(c.symbol_name), c.file_path, MIN(c.line_start), MIN(c.symbol_type), MIN(c.language)
                  FROM chunks c
                  WHERE c.symbol_name IS NOT NULL
                    AND c.symbol_type IN ('function', 'method')
@@ -1614,25 +1619,33 @@ impl MetadataStore {
             .context("failed to prepare dead symbols query")?;
         let rows = stmt
             .query_map([], |row| {
-                Ok(DeadSymbol {
+                let symbol = DeadSymbol {
                     symbol_name: row.get(0)?,
                     file_path: row.get(1)?,
                     line: row.get(2)?,
                     symbol_type: row.get(3)?,
-                })
+                };
+                Ok((symbol, row.get::<_, String>(4)?))
             })
             .context("failed to query dead symbols")?;
-        let mut symbols = collect_rows(rows)?;
+        let symbols = collect_rows(rows)?;
         let mut stmt = self
             .conn
-            .prepare(SQL_TYPE_NAMES)
-            .context("failed to prepare type names query")?;
+            .prepare(SQL_CPP_CONSTRUCTORS)
+            .context("failed to prepare constructors query")?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .context("failed to query type names")?;
-        let types: std::collections::HashSet<String> = collect_rows(rows)?.into_iter().collect();
-        symbols.retain(|symbol| is_called_by_name(symbol) && !types.contains(&symbol.symbol_name));
-        Ok(symbols)
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("failed to query constructors")?;
+        let constructors: std::collections::HashSet<(String, String)> =
+            collect_rows(rows)?.into_iter().collect();
+        Ok(symbols
+            .into_iter()
+            .filter(|(symbol, language)| is_called_by_name(&symbol.symbol_name, language))
+            .map(|(symbol, _)| symbol)
+            .filter(|symbol| {
+                !constructors.contains(&(symbol.file_path.clone(), symbol.symbol_name.clone()))
+            })
+            .collect())
     }
 
     /// Get distinct file paths in the index.

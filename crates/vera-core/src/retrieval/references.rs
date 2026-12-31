@@ -348,6 +348,10 @@ mod tests {
                 "util.clj",
                 "(defn version= [a b] true)\n",
             ),
+            // The class is in a header outside the index.
+            ("timer.cc", "Timer::Timer(int x) {}\n"),
+            // Not a constructor, although a C++ class has the same name.
+            ("clock.py", "def Clock():\n    return 1\n"),
             (
                 "blob.rb",
                 "class Blob\n  def name=(v)\n  end\n  def <=>(other)\n  end\n  def _\n  end\n  def idle\n  end\nend\n",
@@ -363,7 +367,7 @@ mod tests {
             .into_iter()
             .map(|symbol| symbol.symbol_name)
             .collect();
-        assert_eq!(dead, ["_", "idle", "Unused", "version="]);
+        assert_eq!(dead, ["_", "idle", "Unused", "Clock", "version="]);
     }
 
     #[tokio::test]
