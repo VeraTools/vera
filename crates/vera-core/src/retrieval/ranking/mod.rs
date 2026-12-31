@@ -105,25 +105,34 @@ pub(crate) fn apply_query_ranking_multi_query_with_config(
 /// Rank search candidates for one or more queries, then let a matching member
 /// replace the class-like chunk that contains it.
 ///
-/// Regex search ranks its line matches directly and skips the member step.
+/// `request` holds every phrasing the user submitted. Each one must allow the
+/// member step, because fusing the lists later cannot undo a swap made for one
+/// phrasing. Regex search ranks its line matches directly and skips the step.
 pub(crate) fn rank_search_candidates(
     queries: &[String],
+    request: &[String],
     pool: Vec<SearchResult>,
     stage: RankingStage,
     filters: &SearchFilters,
     config: &VeraConfig,
 ) -> Vec<SearchResult> {
-    let surfaces_members = !queries.is_empty()
-        && queries
-            .iter()
-            .all(|query| accepts_members(&QueryFeatures::from_query(query)));
+    let features: Vec<QueryFeatures> = queries
+        .iter()
+        .chain(request)
+        .map(|query| QueryFeatures::from_query(query))
+        .collect();
+    let surfaces_members = !features.is_empty() && features.iter().all(accepts_members);
     let positions = surfaces_members.then(|| retrieval_positions(&pool));
     let mut ranked = match queries {
         [query] => apply_query_ranking_with_filters_and_config(query, pool, stage, filters, config),
         _ => apply_query_ranking_multi_query_with_config(queries, pool, stage, filters, config),
     };
     if let Some(positions) = positions {
-        surface_members(&mut ranked, &positions);
+        let named_symbols: Vec<String> = features
+            .into_iter()
+            .flat_map(|features| features.embedded_symbols)
+            .collect();
+        surface_members(&mut ranked, &positions, &named_symbols);
         ranked = stamp_rank_scores(ranked);
     }
     ranked

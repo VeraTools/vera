@@ -1527,6 +1527,7 @@ fn ranked_names(queries: &[&str], pool: Vec<SearchResult>) -> Vec<Option<String>
     let queries: Vec<String> = queries.iter().map(ToString::to_string).collect();
     rank_search_candidates(
         &queries,
+        &[],
         pool,
         RankingStage::Initial,
         &SearchFilters::default(),
@@ -1546,6 +1547,7 @@ fn member_retrieved_ahead_of_its_class_takes_the_class_position() {
 
     let ranked = rank_search_candidates(
         &[MEMBER_QUERY.to_string()],
+        &[],
         method_then_class(),
         RankingStage::Initial,
         &SearchFilters::default(),
@@ -1610,4 +1612,40 @@ fn multi_query_surfaces_members_only_when_every_query_allows_it() {
         .as_deref(),
         Some("Store")
     );
+}
+
+#[test]
+fn class_named_by_the_query_keeps_its_position() {
+    let pool = || {
+        let mut pool = method_then_class();
+        pool[2].symbol_name = Some("StaleStore".to_string());
+        pool
+    };
+    for (query, first) in [
+        (
+            "how does StaleStore evict entries over budget",
+            "StaleStore",
+        ),
+        ("how does OtherStore evict entries over budget", "trim"),
+    ] {
+        assert_eq!(ranked_names(&[query], pool())[0].as_deref(), Some(first));
+    }
+}
+
+#[test]
+fn one_phrasing_does_not_surface_a_member_the_request_rules_out() {
+    for (other, first) in [
+        ("drop old records once memory is full", "trim"),
+        ("class that drops old records", "Store"),
+    ] {
+        let ranked = rank_search_candidates(
+            &[MEMBER_QUERY.to_string()],
+            &[MEMBER_QUERY.to_string(), other.to_string()],
+            method_then_class(),
+            RankingStage::Initial,
+            &SearchFilters::default(),
+            &VeraConfig::default(),
+        );
+        assert_eq!(ranked[0].symbol_name.as_deref(), Some(first), "{other}");
+    }
 }

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import random
 import re
@@ -33,7 +34,8 @@ LANGUAGES = {
 }  # fmt: skip
 FUNCTIONS = {"function", "method"}
 CLASSES = {"class", "struct", "interface", "trait"}
-CONTAINERS = CLASSES | {"module", "enum", "block"}
+CLASS_LIKE = CLASSES | {"enum", "block"}  # "block" is a Rust impl
+CONTAINERS = CLASS_LIKE | {"module"}
 PER_REPO = {"method": 14, "class": 8, "function": 6}
 MIN_CODE_LINES = {"method": 4, "class": 9, "function": 4}
 NON_SOURCE = re.compile(
@@ -44,6 +46,7 @@ NON_SOURCE = re.compile(
 COMMENT = re.compile(
     r"^\s*(///?!?|//!|/\*\*?|\*/|\*|#(?!\[|!|include|define|if|else|end|pragma))"
 )
+CODE_AFTER_COMMENT = re.compile(r"\*/\s*[^\s*/]")
 MARKER = re.compile(r"^\s*(///?!?|//!|/\*\*?|\*/|\*|#)+\s?|\s*\*/\s*$")
 NOISE = re.compile(
     r"inherit|see also|TODO|deprecated|copyright|auto-?generated|noinspection|eslint|pylint|rubocop",
@@ -101,6 +104,8 @@ def leading_comment(lines: list[str], start: int, end: int) -> tuple[int, int, s
     block = lines[start - 1 : last]
     if "/*" in block[0] and "*/" not in block[-1]:
         return None
+    if block[0].lstrip().startswith("/*") and CODE_AFTER_COMMENT.search(block[-1]):
+        return None  # blanking the comment would also remove code
     paragraph: list[str] = []
     for line in block:
         text = MARKER.sub("", line).strip()
@@ -111,8 +116,8 @@ def leading_comment(lines: list[str], start: int, end: int) -> tuple[int, int, s
     return start, last, " ".join(paragraph)
 
 
-def containers(rows: list[tuple]) -> list[tuple[int, int]]:
-    """Line spans of class-like symbols, with split parts joined."""
+def containers(rows: list[tuple]) -> list[tuple[int, int, str]]:
+    """Line spans of symbols that hold others, with split parts joined."""
     spans: list[list] = []
     for start, end, _, kind, name, part in rows:
         if kind not in CONTAINERS:
@@ -120,8 +125,8 @@ def containers(rows: list[tuple]) -> list[tuple[int, int]]:
         if part and part > 1 and spans and spans[-1][2] == name:
             spans[-1][1] = max(spans[-1][1], end)
         else:
-            spans.append([start, end, name])
-    return [(start, end) for start, end, _ in spans]
+            spans.append([start, end, name, kind])
+    return [(start, end, kind) for start, end, _, kind in spans]
 
 
 def file_candidates(path: str, rows: list[tuple], lines: list[str]) -> list[dict]:
@@ -134,7 +139,10 @@ def file_candidates(path: str, rows: list[tuple], lines: list[str]) -> list[dict
         if part:
             continue
         if symbol_type in FUNCTIONS:
-            nested = any(s <= start and e >= end and e - s > end - start for s, e in spans)
+            nested = any(
+                s <= start and e >= end and e - s > end - start and holder in CLASS_LIKE
+                for s, e, holder in spans
+            )
             kind = "method" if nested else "function"
         elif symbol_type in CLASSES and any(s >= start and e <= end for s, e in functions):
             kind = "class"
@@ -144,11 +152,15 @@ def file_candidates(path: str, rows: list[tuple], lines: list[str]) -> list[dict
         if doc is None:
             continue
         code_start = start if is_python else doc[1] + 1
+        others = {(s, e) for s, e, _ in spans} | set(functions)
         query = first_sentence(doc[2], name)
         if query and end - code_start + 1 >= MIN_CODE_LINES[kind]:
             found.append(
                 {"path": path, "kind": kind, "query": query, "name": name,
-                 "start": code_start, "end": end, "doc": doc[:2]}
+                 "start": code_start, "end": end, "doc": doc[:2],
+                 "rivals": sorted(
+                     (s, e) for s, e in others - {(start, end)} if s <= end and e >= start
+                 )}
             )  # fmt: skip
     return found
 
@@ -190,6 +202,12 @@ def sample(found: list[dict], rng: random.Random) -> list[dict]:
     return picked
 
 
+def task_id(repo: str, item: dict) -> str:
+    """Name the exact question and answer, so a report for other tasks is refused."""
+    key = json.dumps([item[field] for field in ("path", "start", "end", "query")])
+    return f"{repo}|{hashlib.sha256(key.encode()).hexdigest()[:12]}|{item['kind']}"
+
+
 def build(args: argparse.Namespace) -> None:
     corpus = tomllib.loads(args.corpus.read_text())
     source = Path(corpus["corpus"]["clone_root"])
@@ -221,17 +239,18 @@ def build(args: argparse.Namespace) -> None:
                 handle.write("\n".join(lines))
         tasks = [
             {
-                "id": f"{name}|{index:02}|{item['kind']}",
+                "id": task_id(name, item),
                 "query": item["query"],
                 "category": "intent",
                 "repo": name,
                 "description": item["name"],
+                "rivals": item["rivals"],
                 "ground_truth": [
                     {"file_path": item["path"], "line_start": item["start"],
                      "line_end": item["end"], "relevance": 2}
                 ],
             }
-            for index, item in enumerate(picked)
+            for item in picked
         ]  # fmt: skip
         (tasks_dir / f"{name}.json").write_text(json.dumps(tasks, indent=2) + "\n")
         manifest.append(
@@ -242,19 +261,27 @@ def build(args: argparse.Namespace) -> None:
     print(dict(totals), "tasks in", len(manifest) - 1, "repositories")
 
 
-def reciprocal_rank(result: dict, answer: dict) -> float:
-    """Score the exact symbol only: a class around the method does not count."""
-    length = answer["line_end"] - answer["line_start"] + 1
-    for rank, hit in enumerate(result["results"][:10], 1):
-        overlap = (
-            min(hit["line_end"], answer["line_end"])
-            - max(hit["line_start"], answer["line_start"])
-            + 1
-        )
+def overlap(a: tuple[int, int], b: tuple[int, int]) -> int:
+    return max(0, min(a[1], b[1]) - max(a[0], b[0]) + 1)
+
+
+def similarity(a: tuple[int, int], b: tuple[int, int]) -> float:
+    shared = overlap(a, b)
+    return shared / (a[1] - a[0] + b[1] - b[0] + 2 - shared)
+
+
+def reciprocal_rank(result: dict, task: dict) -> float:
+    """Score the exact symbol only: a hit closer to a symbol around or inside it is wrong."""
+    truth = task["ground_truth"][0]
+    answer = (truth["line_start"], truth["line_end"])
+    length = answer[1] - answer[0] + 1
+    for rank, hit in enumerate(result.get("results", [])[:10], 1):
+        span = (hit["line_start"], hit["line_end"])
         if (
-            hit["file_path"] == answer["file_path"]
-            and overlap >= 0.8 * length
-            and hit["line_end"] - hit["line_start"] + 1 <= length + 15
+            hit["file_path"] == truth["file_path"]
+            and overlap(span, answer) >= 0.8 * length
+            and span[1] - span[0] + 1 <= length + 15
+            and all(similarity(span, answer) > similarity(span, r) for r in task["rivals"])
         ):
             return 1 / rank
     return 0.0
@@ -272,8 +299,8 @@ def interval(by_repo: dict[str, list[float]]) -> tuple[float, float]:
 
 
 def score(args: argparse.Namespace) -> None:
-    answers = {
-        task["id"]: task["ground_truth"][0]
+    tasks = {
+        task["id"]: task
         for path in sorted((args.out / "tasks").glob("*.json"))
         for task in json.loads(path.read_text())
     }
@@ -282,21 +309,23 @@ def score(args: argparse.Namespace) -> None:
         report = json.loads(path.read_text())
         report = report[0] if isinstance(report, list) else report
         results = {task["task_id"]: task for task in report["per_task"]}
-        if results.keys() != answers.keys():
+        if results.keys() != tasks.keys():
             raise SystemExit(f"{path} does not cover the same tasks as {args.out}")
         runs.append((path.stem, results))
     for kind in PER_REPO:
-        ids = [task_id for task_id in answers if task_id.endswith("|" + kind)]
+        ids = [i for i in tasks if i.endswith("|" + kind)]
         print(f"\n{kind} (n={len(ids)})")
-        baseline = {i: reciprocal_rank(runs[0][1][i], answers[i]) for i in ids}
+        if not ids:
+            continue
+        baseline = {i: reciprocal_rank(runs[0][1][i], tasks[i]) for i in ids}
         for label, results in runs:
-            ranks = {i: reciprocal_rank(results[i], answers[i]) for i in ids}
+            ranks = {i: reciprocal_rank(results[i], tasks[i]) for i in ids}
             deltas = defaultdict(list)
             for i in ids:
                 deltas[i.split("|")[0]].append(ranks[i] - baseline[i])
             low, high = interval(deltas)
             text = sum(
-                hit.get("content_chars") or 0 for i in ids for hit in results[i]["results"][:5]
+                hit.get("content_chars") or 0 for i in ids for hit in results[i].get("results", [])[:5]
             )
             print(
                 f"{label:20} MRR@10 {sum(ranks.values()) / len(ids):.4f}"

@@ -34,7 +34,7 @@ Data flow: file, then grammar lookup, then tree-sitter parse (with diagnostics),
 2. BM25 (`bm25.rs`) and vector search (`vector.rs`) run in parallel.
 3. Results are fused with RRF in `hybrid.rs`. k defaults to 60 and is set by `retrieval.rrf_k`. `fuse_rrf_multi_weighted` generalizes fusion to N ranked lists.
 4. If reranking is enabled, a cross-encoder reorders the top candidates (`reranker.rs` for API endpoints, `local_reranker.rs` for local models).
-5. Query-aware ranking applies deterministic priors (`ranking/`, `search_service.rs`). `ranking/score.rs` runs the stages; `path.rs` and `content.rs` hold path and content signals, `query.rs` classifies queries, `diversification.rs` keeps one file from crowding out the rest, and `members.rs` swaps a class with its own method when retrieval ranked the method higher.
+5. Query-aware ranking applies deterministic priors (`ranking/`, `search_service.rs`). `ranking/score.rs` runs the stages; `path.rs` and `content.rs` hold path and content signals, `query.rs` classifies queries, `diversification.rs` keeps one file from crowding out the rest, and `members.rs` lets a method take the place of its class ([when it applies](how-it-works.md#code-aware-ranking)).
 6. The final `Vec<SearchResult>` is returned.
 
 Deep search (`--deep`): `rag_fusion.rs` runs a quick BM25 search to collect symbol names and file paths, then passes them as hints to the LLM (`completion_client.rs`), which splits the query into targeted sub-queries (2 by default). Sub-queries reuse the active `SearchContext`, and the results merge with weighted RRF, with the original query weighted 2x. Without a completion endpoint, deep search follows symbols iteratively instead (`iterative_search.rs`).

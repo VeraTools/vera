@@ -12,7 +12,7 @@ use crate::config::VeraConfig;
 use crate::types::{SearchFilters, SearchResult};
 
 use super::hybrid::fuse_rrf_multi_weighted;
-use super::search_service::{SearchContext, SearchTimings};
+use super::search_service::{SearchContext, SearchQuery, SearchTimings};
 
 /// Run an iterative (multi-hop) search.
 ///
@@ -22,12 +22,12 @@ use super::search_service::{SearchContext, SearchTimings};
 /// 3. Fuse initial (weight `2.0`) and hop results (weight `1.0`) via weighted RRF.
 #[allow(
     clippy::too_many_arguments,
-    reason = "Preserve the public search inputs with independent result and hop limits."
+    reason = "Preserve the search inputs with independent result and hop limits."
 )]
-pub async fn execute_iterative_search_with_context(
+pub(super) async fn execute_iterative_search_with_context(
     context: &SearchContext,
     index_dir: &Path,
-    query: &str,
+    query: SearchQuery<'_>,
     intent: Option<&str>,
     config: &VeraConfig,
     filters: &SearchFilters,
@@ -40,7 +40,7 @@ pub async fn execute_iterative_search_with_context(
     let fetch_per_hop = result_limit;
 
     let (initial_results, mut timings) = context
-        .search(index_dir, query, intent, config, filters, fetch_per_hop)
+        .search_within_request(index_dir, query, intent, config, filters, fetch_per_hop)
         .await?;
 
     if hops == 0 || initial_results.is_empty() {
@@ -59,11 +59,14 @@ pub async fn execute_iterative_search_with_context(
             break;
         }
 
-        let outcomes =
-            futures::future::join_all(follow_up_symbols.iter().map(|symbol| {
-                context.search(index_dir, symbol, intent, config, filters, hop_limit)
-            }))
-            .await;
+        let outcomes = futures::future::join_all(follow_up_symbols.iter().map(|symbol| {
+            let query = SearchQuery {
+                text: symbol,
+                request: query.request,
+            };
+            context.search_within_request(index_dir, query, intent, config, filters, hop_limit)
+        }))
+        .await;
 
         let mut next_frontier = Vec::new();
         for (symbol, outcome) in follow_up_symbols.iter().zip(outcomes) {

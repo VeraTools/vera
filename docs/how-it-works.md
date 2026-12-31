@@ -39,7 +39,7 @@ After fusion, and after reranking when it is on, a deterministic ranking stage a
 - Files whose names or paths match query terms get a boost.
 - Chunks that cover more of the query's terms rank higher.
 - Results from the same file reinforce each other, but one file cannot crowd out everything else.
-- When a class and one of its methods both match a plain-language query, and keyword and vector search ranked the method higher, the method takes the class's place and the class moves to the method's. Queries that name a symbol or ask for a class, a definition, or another symbol type skip this step.
+- When a class, module, or other enclosing chunk and a function inside it both match a plain-language query, and the function was ahead before this stage, the two swap places. A class the query names keeps its place. The step is skipped when any phrasing in the request contains an identifier such as `parse_config` or asks for a class, a definition, or another symbol type.
 - Source code ranks above docs and tests unless you narrow the search with `--scope`. Generated files are left out unless you pass `--include-generated`.
 - For broad questions, Vera keeps a deeper candidate pool so that the right class or `impl` block is not pushed out by a small helper function.
 

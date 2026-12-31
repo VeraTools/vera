@@ -9,7 +9,7 @@ use crate::config::VeraConfig;
 use crate::types::{SearchFilters, SearchResult};
 
 use super::rag_fusion::{execute_prepared_deep_search, prepare_deep_search_with_filters};
-use super::search_service::{SearchContext, SearchTimings};
+use super::search_service::{SearchContext, SearchQuery, SearchTimings};
 
 pub const MAX_SEARCH_INDEXES: usize = 8;
 
@@ -171,9 +171,10 @@ pub async fn search_indexes(
     let mut plans = Vec::new();
     if deep {
         for query in queries {
-            plans.push(
-                prepare_deep_search_with_filters(primary.index_dir, query, primary.filters).await?,
-            );
+            let mut plan =
+                prepare_deep_search_with_filters(primary.index_dir, query, primary.filters).await?;
+            plan.request = queries.to_vec();
+            plans.push(plan);
         }
     }
     Ok(futures::future::join_all(indexes.iter().map(|index| async {
@@ -200,9 +201,12 @@ pub async fn search_indexes(
             } else {
                 index
                     .context
-                    .search(
+                    .search_within_request(
                         index.index_dir,
-                        query,
+                        SearchQuery {
+                            text: query,
+                            request: queries,
+                        },
                         intent,
                         config,
                         index.filters,

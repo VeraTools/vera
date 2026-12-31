@@ -22,7 +22,7 @@ use crate::types::{SearchFilters, SearchResult};
 
 use super::completion_client::CompletionClient;
 use super::hybrid::fuse_rrf_multi_weighted;
-use super::search_service::{SearchContext, SearchTimings};
+use super::search_service::{SearchContext, SearchQuery, SearchTimings};
 use super::{multi_query_candidate_limit, normalize_queries};
 
 /// Execute deep search: RAG-fusion if a completion endpoint is configured,
@@ -57,6 +57,8 @@ pub async fn execute_deep_search_with_context(
 pub struct DeepSearchPlan {
     query: String,
     expanded: Option<Vec<String>>,
+    /// Every phrasing the user submitted alongside `query`.
+    pub(super) request: Vec<String>,
 }
 
 /// Collect hints from the primary index and make at most one completion call.
@@ -101,6 +103,7 @@ pub async fn prepare_deep_search_with_filters(
         return Ok(DeepSearchPlan {
             query: query.to_string(),
             expanded: None,
+            request: vec![query.to_string()],
         });
     };
 
@@ -144,6 +147,7 @@ pub async fn prepare_deep_search_with_filters(
                 return Ok(DeepSearchPlan {
                     query: query.to_string(),
                     expanded: None,
+                    request: vec![query.to_string()],
                 });
             }
             Err(e) => {
@@ -154,6 +158,7 @@ pub async fn prepare_deep_search_with_filters(
                 return Ok(DeepSearchPlan {
                     query: query.to_string(),
                     expanded: None,
+                    request: vec![query.to_string()],
                 });
             }
         }
@@ -165,12 +170,14 @@ pub async fn prepare_deep_search_with_filters(
         return Ok(DeepSearchPlan {
             query: query.to_string(),
             expanded: None,
+            request: vec![query.to_string()],
         });
     }
 
     Ok(DeepSearchPlan {
         query: query.to_string(),
         expanded: Some(queries),
+        request: vec![query.to_string()],
     })
 }
 
@@ -189,7 +196,10 @@ pub async fn execute_prepared_deep_search(
         return super::iterative_search::execute_iterative_search_with_context(
             context,
             index_dir,
-            &plan.query,
+            SearchQuery {
+                text: &plan.query,
+                request: &plan.request,
+            },
             intent,
             config,
             filters,
@@ -210,11 +220,14 @@ pub async fn execute_prepared_deep_search(
 
     // Run the candidate searches concurrently: latency then tracks the
     // slowest rewrite instead of the sum. Results keep their per-query slots.
-    let outcomes =
-        futures::future::join_all(queries.iter().map(|query| {
-            context.search(index_dir, query, intent, config, filters, per_query_limit)
-        }))
-        .await;
+    let outcomes = futures::future::join_all(queries.iter().map(|query| {
+        let query = SearchQuery {
+            text: query,
+            request: &plan.request,
+        };
+        context.search_within_request(index_dir, query, intent, config, filters, per_query_limit)
+    }))
+    .await;
 
     for (idx, result) in outcomes.into_iter().enumerate() {
         match result {
@@ -368,6 +381,7 @@ mod tests {
                 "shared_marker",
                 vec!["marker".into()],
             )),
+            request: Vec::new(),
         };
         let context = SearchContext::bm25_only();
         let dirs: Vec<_> = repos
@@ -387,6 +401,7 @@ mod tests {
         let empty = DeepSearchPlan {
             query: "absent_token".into(),
             expanded: Some(vec!["absent_token".into(), "missing_token".into()]),
+            request: Vec::new(),
         };
         let (results, _) =
             execute_prepared_deep_search(&context, &dirs[0], &empty, None, &config, &filters, 5)
@@ -394,6 +409,78 @@ mod tests {
                 .unwrap();
         assert!(results.is_empty());
         assert_eq!(plan.expanded.unwrap(), ["shared_marker", "marker"]);
+    }
+
+    #[tokio::test]
+    async fn every_search_of_a_request_respects_what_the_request_rules_out() {
+        let scratch =
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = tempfile::tempdir_in(&scratch).unwrap();
+        let padding: String = (0..12)
+            .map(|i| {
+                format!("    def step_{i}(self):\n        value = {i}\n        return value\n\n")
+            })
+            .collect();
+        std::fs::write(
+            repo.path().join("store.py"),
+            format!(
+                "class Store:\n{padding}    def trim(self):\n        \"\"\"Evict stale entries when the budget runs out.\"\"\"\n        stale = self.entries\n        budget = self.budget\n        return stale, budget\n"
+            ),
+        )
+        .unwrap();
+        let config = VeraConfig::default();
+        crate::indexing::pipeline::index_repository_with_progress_and_cancellation(
+            repo.path(),
+            None::<&crate::embedding::DynamicProvider>,
+            &config,
+            "",
+            |_| {},
+            &crate::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let dir = crate::indexing::index_dir(repo.path());
+        let context = SearchContext::bm25_only();
+        let filters = SearchFilters::default();
+        let plain = "evict stale entries when the budget runs out".to_string();
+        let asks_for_class = "class that evicts stale entries".to_string();
+        let trim_leads = |results: &[SearchResult]| {
+            let at = |name: &str| {
+                results
+                    .iter()
+                    .position(|r| r.symbol_name.as_deref() == Some(name))
+                    .unwrap()
+            };
+            at("trim") < at("Store")
+        };
+
+        for (request, surfaces) in [
+            (vec![plain.clone()], true),
+            (vec![plain.clone(), asks_for_class.clone()], false),
+        ] {
+            let query = SearchQuery {
+                text: &plain,
+                request: &request,
+            };
+            let (results, _) = context
+                .search_within_request(&dir, query, None, &config, &filters, 10)
+                .await
+                .unwrap();
+            assert_eq!(trim_leads(&results), surfaces, "search {request:?}");
+        }
+        for (original, surfaces) in [(&plain, true), (&asks_for_class, false)] {
+            let plan = DeepSearchPlan {
+                query: original.clone(),
+                expanded: Some(vec![plain.clone()]),
+                request: vec![original.clone()],
+            };
+            let (results, _) =
+                execute_prepared_deep_search(&context, &dir, &plan, None, &config, &filters, 10)
+                    .await
+                    .unwrap();
+            assert_eq!(trim_leads(&results), surfaces, "deep {original}");
+        }
     }
 
     #[test]

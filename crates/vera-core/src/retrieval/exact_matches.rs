@@ -21,7 +21,7 @@ use crate::retrieval::query_utils::{
 #[cfg(test)]
 use crate::retrieval::ranking::apply_query_ranking_with_filters;
 use crate::retrieval::ranking::{RankingStage, is_path_weighted_query, rank_search_candidates};
-use crate::retrieval::search_service::SearchContext;
+use crate::retrieval::search_service::{SearchContext, SearchQuery};
 use crate::storage::metadata::MetadataStore;
 use crate::types::{Chunk, Language, SearchFilters, SearchResult, SymbolType};
 
@@ -50,7 +50,10 @@ pub(crate) fn augment_exact_match_candidates(
     augment_exact_match_candidates_with_store_and_config(
         &store,
         &files,
-        query,
+        SearchQuery {
+            text: query,
+            request: &[],
+        },
         results,
         stage,
         filters,
@@ -64,12 +67,16 @@ const CONCEPT_CHUNKS_PER_FILE: usize = 4;
 pub(crate) fn augment_exact_match_candidates_with_store_and_config(
     store: &MetadataStore,
     indexed_files: &[String],
-    query: &str,
+    query: SearchQuery<'_>,
     results: Vec<SearchResult>,
     stage: RankingStage,
     filters: &SearchFilters,
     config: &VeraConfig,
 ) -> Result<Vec<SearchResult>> {
+    let SearchQuery {
+        text: query,
+        request,
+    } = query;
     let supplemental = collect_exact_match_candidates(store, indexed_files, query, 0, filters)?;
 
     // Concept matches only fire when no exact filename or identifier matched.
@@ -85,6 +92,7 @@ pub(crate) fn augment_exact_match_candidates_with_store_and_config(
     if supplemental.is_empty() && concept.is_empty() {
         return Ok(rank_search_candidates(
             &[query.to_owned()],
+            request,
             results,
             stage,
             filters,
@@ -95,6 +103,7 @@ pub(crate) fn augment_exact_match_candidates_with_store_and_config(
     append_new_candidates(&mut merged, concept);
     Ok(rank_search_candidates(
         &[query.to_owned()],
+        request,
         merged,
         stage,
         filters,
@@ -227,7 +236,8 @@ fn augment_multi_query_exact_matches_with_store_and_config(
     // exact match cannot crowd out another's (issue #121).
     let mut merged = merge_exact_matches(supplemental, results);
     append_new_candidates(&mut merged, concept_candidates);
-    let ranked = rank_search_candidates(queries, merged, RankingStage::Initial, filters, config);
+    let ranked =
+        rank_search_candidates(queries, &[], merged, RankingStage::Initial, filters, config);
     Ok(apply_filters(ranked, filters, result_limit))
 }
 

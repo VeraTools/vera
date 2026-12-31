@@ -4,6 +4,7 @@
 //! and per-file saturation favour it over them. A question about one method then
 //! returns the whole class. When retrieval itself ranked the method higher, the
 //! two trade places, which leaves the order of files in that ranking unchanged.
+//! Any enclosing chunk repeats its functions this way, so modules count too.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,10 +32,12 @@ pub(super) fn retrieval_positions(pool: &[SearchResult]) -> HashMap<String, usiz
 }
 
 /// Swap each container with the member retrieval ranked highest, if that member
-/// was retrieved ahead of the container.
+/// was retrieved ahead of the container. A container whose name is in
+/// `named_symbols` was asked for and keeps its place.
 pub(super) fn surface_members(
     ranked: &mut [SearchResult],
     retrieval_positions: &HashMap<String, usize>,
+    named_symbols: &[String],
 ) {
     let positions: HashMap<String, usize> = ranked
         .iter()
@@ -51,7 +54,11 @@ pub(super) fn surface_members(
     let mut handled = HashSet::new();
     for index in 0..ranked.len() {
         let container = &ranked[index];
-        if is_member(container) || !handled.insert(result_key(container)) {
+        let is_named = container
+            .symbol_name
+            .as_ref()
+            .is_some_and(|name| named_symbols.contains(name));
+        if is_member(container) || is_named || !handled.insert(result_key(container)) {
             continue;
         }
         let Some(container_position) = position(container) else {

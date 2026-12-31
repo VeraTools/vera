@@ -100,6 +100,15 @@ const SEARCH_STORES_LRU_CAPACITY: usize = super::cross_index::MAX_SEARCH_INDEXES
 
 type SearchStoresCache = Arc<Mutex<Vec<(PathBuf, Arc<SearchStores>)>>>;
 
+/// One query string and the phrasings of the request it belongs to.
+///
+/// `request` is empty when the query is the whole request.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchQuery<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) request: &'a [String],
+}
+
 pub struct SearchContext {
     provider: Option<CachedEmbeddingProvider<DynamicProvider>>,
     model_name: Option<String>,
@@ -281,6 +290,28 @@ impl SearchContext {
         filters: &SearchFilters,
         result_limit: usize,
     ) -> Result<(Vec<SearchResult>, SearchTimings)> {
+        let query = SearchQuery {
+            text: query,
+            request: &[],
+        };
+        self.search_within_request(index_dir, query, intent, config, filters, result_limit)
+            .await
+    }
+
+    /// Run one of the searches that together answer a request.
+    pub(crate) async fn search_within_request(
+        &self,
+        index_dir: &Path,
+        query: SearchQuery<'_>,
+        intent: Option<&str>,
+        config: &VeraConfig,
+        filters: &SearchFilters,
+        result_limit: usize,
+    ) -> Result<(Vec<SearchResult>, SearchTimings)> {
+        let SearchQuery {
+            text: query,
+            request,
+        } = query;
         let total_start = Instant::now();
         // `query` (raw) drives BM25, classification, expansion and exact-match
         // augmentation. The intent prefix only enriches the semantic side
@@ -298,6 +329,7 @@ impl SearchContext {
         let bm25_only = |fallback: Option<String>| {
             let stores = Arc::clone(&stores);
             let query = query.to_owned();
+            let request = request.to_vec();
             let filters = filters.clone();
             let config = config.clone();
             async move {
@@ -306,7 +338,10 @@ impl SearchContext {
                 }
                 let (results, mut timings) = tokio::task::spawn_blocking(move || {
                     run_bm25_only(
-                        &query,
+                        SearchQuery {
+                            text: &query,
+                            request: &request,
+                        },
                         &filters,
                         fetch_limit,
                         result_limit,
@@ -464,6 +499,7 @@ impl SearchContext {
         let results = {
             let stores_for_aug = Arc::clone(&stores);
             let query_owned = query.to_owned();
+            let request_owned = request.to_vec();
             let filters_owned = filters.clone();
             let config_owned = config.clone();
             tokio::task::spawn_blocking(move || {
@@ -475,7 +511,10 @@ impl SearchContext {
                 augment_exact_match_candidates_with_store_and_config(
                     &metadata_store,
                     &indexed_files,
-                    &query_owned,
+                    SearchQuery {
+                        text: &query_owned,
+                        request: &request_owned,
+                    },
                     results,
                     ranking_stage,
                     &filters_owned,
@@ -676,7 +715,7 @@ fn should_skip_reranking(query: &str, filters: &SearchFilters) -> bool {
 }
 
 fn run_bm25_only(
-    query: &str,
+    query: SearchQuery<'_>,
     filters: &SearchFilters,
     fetch_limit: usize,
     result_limit: usize,
@@ -692,7 +731,7 @@ fn run_bm25_only(
     let results = search_bm25_with_stores_and_filters(
         &stores.bm25,
         &metadata_store,
-        query,
+        query.text,
         filters,
         fetch_limit,
     )?;
