@@ -153,19 +153,23 @@ const SQL_FIND_TYPE_RELATIONS: &str = "SELECT file_path, line, owner, target, ki
                  WHERE lower(target) = lower(?1)
                  ORDER BY file_path, line, owner";
 
-/// Whether uses of a function show up as calls to its name. Operators (`a == b`),
-/// setters (`x.name = 1`) and destructors run without one, so a missing call
-/// says nothing about them.
-fn is_called_by_name(name: &str) -> bool {
+/// Whether uses of a function show up as calls to its name. C++ operators
+/// (`a == b`, `new T`) and destructors, and Ruby operators and setters
+/// (`x.name = 1`), run without one, so a missing call says nothing about them.
+fn is_called_by_name(symbol: &DeadSymbol) -> bool {
+    let name = symbol.symbol_name.as_str();
     let is_cpp_operator = name
         .strip_prefix("operator")
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|ch| !ch.is_alphanumeric() && ch != '_');
-    name.contains(char::is_alphanumeric)
-        && !is_cpp_operator
-        && !name.starts_with('~')
-        && !name.ends_with('=')
+        .is_some_and(|rest| rest.starts_with(|ch: char| !ch.is_alphanumeric() && ch != '_'));
+    let is_ruby_special = symbol.file_path.ends_with(".rb")
+        && (name.ends_with('=') || !name.contains(char::is_alphanumeric));
+    !is_cpp_operator && !name.starts_with('~') && !is_ruby_special
 }
+
+/// Types whose constructors share their name. `new Clock(1)` and `Clock c(2)`
+/// are not recorded as calls, so `Clock::Clock` cannot be shown to be unused.
+const SQL_TYPE_NAMES: &str = "SELECT DISTINCT symbol_name FROM chunks
+                 WHERE symbol_name IS NOT NULL AND symbol_type IN ('class', 'struct')";
 
 const SQL_FIND_DEAD_SYMBOLS: &str = "SELECT MIN(c.symbol_name), c.file_path, MIN(c.line_start), MIN(c.symbol_type)
                  FROM chunks c
@@ -1613,7 +1617,15 @@ impl MetadataStore {
             })
             .context("failed to query dead symbols")?;
         let mut symbols = collect_rows(rows)?;
-        symbols.retain(|symbol| is_called_by_name(&symbol.symbol_name));
+        let mut stmt = self
+            .conn
+            .prepare(SQL_TYPE_NAMES)
+            .context("failed to prepare type names query")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .context("failed to query type names")?;
+        let types: std::collections::HashSet<String> = collect_rows(rows)?.into_iter().collect();
+        symbols.retain(|symbol| is_called_by_name(symbol) && !types.contains(&symbol.symbol_name));
         Ok(symbols)
     }
 

@@ -185,11 +185,17 @@ fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String>
             "destructor_name" | "operator_name" | "setter" | "operator"
         ) {
             let text = current.utf8_text(source).ok()?;
-            let words: Vec<_> = text.split_whitespace().collect();
             // `operator ==` and `operator==` are one name; `operator new` needs its space.
-            let is_word = |word: &&str| word.starts_with(|ch: char| ch.is_ascii_alphabetic());
-            let separator = if words.iter().all(is_word) { " " } else { "" };
-            return Some(words.join(separator));
+            let mut name = String::new();
+            for word in text.split_whitespace() {
+                let joins_words = name.ends_with(|ch: char| ch.is_ascii_alphanumeric())
+                    && word.starts_with(|ch: char| ch.is_ascii_alphanumeric());
+                if joins_words {
+                    name.push(' ');
+                }
+                name.push_str(word);
+            }
+            return Some(name);
         }
         if !kind.contains("declarator") {
             return None;

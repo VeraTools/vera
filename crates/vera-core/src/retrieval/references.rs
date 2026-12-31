@@ -341,8 +341,12 @@ mod tests {
         let dir = index_repo(&[
             (
                 "clock.cc",
-                "Clock::~Clock() {}\nbool operator==(const Clock& a, const Clock& b) { return true; }\n\
+                "class Clock {};\nClock::Clock(int x) {}\nClock::~Clock() {}\nbool operator==(const Clock& a, const Clock& b) { return true; }\n\
                  void* Clock::operator new(size_t n) { return p; }\nint Clock::Unused() { return 1; }\n",
+            ),
+            (
+                "util.clj",
+                "(defn version= [a b] true)\n",
             ),
             (
                 "blob.rb",
@@ -359,7 +363,7 @@ mod tests {
             .into_iter()
             .map(|symbol| symbol.symbol_name)
             .collect();
-        assert_eq!(dead, ["idle", "Unused"]);
+        assert_eq!(dead, ["idle", "Unused", "version="]);
     }
 
     #[tokio::test]

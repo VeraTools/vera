@@ -518,6 +518,7 @@ template <class T> T Box<T>::Take() { return v; }
 bool operator==(const Clock& a, const Clock& b) { return true; }
 Clock& Clock::operator =(const Clock& other) { return *this; }
 void* Clock::operator new(size_t n) { return p; }
+void* Clock::operator new [](size_t n) { return p; }
 "#;
     assert_eq!(
         symbol_names(source, Language::Cpp),
@@ -530,7 +531,8 @@ void* Clock::operator new(size_t n) { return p; }
             "Take",
             "operator==",
             "operator=",
-            "operator new"
+            "operator new",
+            "operator new[]"
         ]
     );
 }
