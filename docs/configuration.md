@@ -121,7 +121,7 @@ The backend adjusts some embedding settings at runtime, so the effective values 
 | `indexing.default_excludes` | built-in list | Adds default exclusions to `.gitignore` rules. |
 | `indexing.extra_excludes` | `[]` | Exclusion globs; `--exclude` adds to them. |
 | `indexing.no_ignore` | `false` | Disables `.gitignore` and `.veraignore` parsing. |
-| `indexing.no_default_excludes` | `false` | Disables smart default exclusions. |
+| `indexing.no_default_excludes` | `false` | Disables smart default exclusions, including the one for files that normally hold secrets. |
 | `indexing.max_chunk_bytes` | 24576 | Splits oversized embedding chunks at line boundaries; `0` disables this cap. |
 
 ### Environment variables

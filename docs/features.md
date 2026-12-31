@@ -202,7 +202,9 @@ vera search "retry backoff" --also ~/.cargo/registry/src
 
 ### Choosing what gets indexed
 
-Vera skips anything in `.gitignore`, plus common build and dependency directories (`node_modules`, `target`, `dist`, `.venv`, and others). For more control, add a `.veraignore` file in gitignore syntax; put `#include .gitignore` on its first line to keep the gitignore rules and add your own on top. One-off options: `--exclude <glob>`, `--no-ignore`, and `--no-default-excludes`.
+Vera skips anything in `.gitignore`, plus common build and dependency directories (`node_modules`, `target`, `dist`, `.venv`, and others). It also skips files that normally hold secrets, such as `.env`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`, and `*.tfstate`, even when they are committed; templates like `.env.example` stay searchable. This goes by file name only, so a password inside a source file is still indexed. For more control, add a `.veraignore` file in gitignore syntax; put `#include .gitignore` on its first line to keep the gitignore rules and add your own on top. One-off options: `--exclude <glob>`, `--no-ignore`, and `--no-default-excludes`, which also turns off the secret-file rule.
+
+An index built by an older version may still contain such files. Run `vera index . --replace` to rebuild it without them.
 
 If a file you expect is missing, ask Vera why:
 
