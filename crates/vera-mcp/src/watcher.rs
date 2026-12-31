@@ -9,7 +9,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use notify::Watcher;
+use notify::event::{AccessKind, AccessMode, EventKind};
+use notify_debouncer_mini::{DebouncedEventKind, new_debouncer_opt};
 use tracing::{debug, error, info, warn};
 
 use vera_core::CancellationToken;
@@ -31,8 +33,43 @@ struct WorkerState {
 }
 
 type WorkerSignal = Arc<(Mutex<WorkerState>, Condvar)>;
-type DebouncerSlot =
-    Arc<Mutex<Option<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>>>>;
+type Debouncer = notify_debouncer_mini::Debouncer<ChangeWatcher>;
+type DebouncerSlot = Arc<Mutex<Option<Debouncer>>>;
+
+/// The platform watcher without read events. inotify reports every file open,
+/// and the debouncer drops the event kind, so each update would see its own
+/// reads as changes and schedule another one.
+struct ChangeWatcher(notify::RecommendedWatcher);
+
+impl Watcher for ChangeWatcher {
+    fn new<F: notify::EventHandler>(
+        mut handler: F,
+        config: notify::Config,
+    ) -> notify::Result<Self> {
+        let forward_changes = move |event: notify::Result<notify::Event>| {
+            let is_read = event.as_ref().is_ok_and(|event| {
+                matches!(event.kind, EventKind::Access(kind)
+                    if kind != AccessKind::Close(AccessMode::Write))
+            });
+            if !is_read {
+                handler.handle_event(event);
+            }
+        };
+        notify::RecommendedWatcher::new(forward_changes, config).map(Self)
+    }
+
+    fn watch(&mut self, path: &Path, mode: notify::RecursiveMode) -> notify::Result<()> {
+        self.0.watch(path, mode)
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        self.0.unwatch(path)
+    }
+
+    fn kind() -> notify::WatcherKind {
+        notify::RecommendedWatcher::kind()
+    }
+}
 
 /// Runs one incremental update. Built once per watcher and reused across cycles,
 /// so the embedding model is paid for once rather than per debounce window.
@@ -309,8 +346,8 @@ fn start_watching_with_runtime(
     });
     let resolve_callback = Arc::clone(&resolve);
 
-    let mut debouncer = new_debouncer(
-        debounce,
+    let mut debouncer: Debouncer = new_debouncer_opt(
+        notify_debouncer_mini::Config::default().with_timeout(debounce),
         move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
             let events = match events {
                 Ok(e) => e,
@@ -447,7 +484,7 @@ fn start_watching_with_runtime(
 /// and watch each non-recursively. On macOS (`FSEvents`) and Windows
 /// (`ReadDirectoryChangesW`), a single recursive watch uses one OS handle.
 fn register_watches(
-    debouncer: &mut notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>,
+    debouncer: &mut Debouncer,
     repo_path: &Path,
     idx_dir: &Path,
     exclusions: &ExclusionMatcher,
@@ -1469,6 +1506,27 @@ mod tests {
             baseline,
             "build output under target/ must not trigger an update cycle"
         );
+    }
+
+    #[test]
+    fn reading_files_does_not_trigger_updates() {
+        let repo = repo_fixture();
+        let updates = Arc::new(AtomicUsize::new(0));
+        let _handle = start_watching_with(
+            repo.path(),
+            false,
+            TEST_DEBOUNCE,
+            &IndexingConfig::default(),
+            counting_builder(Arc::default(), Arc::clone(&updates)),
+        )
+        .expect("watcher starts");
+        let source = repo.path().join("src/real.rs");
+        let baseline = write_and_settle(&source, &updates);
+
+        std::fs::read(&source).expect("read");
+        std::thread::sleep(TEST_DEBOUNCE * 4);
+
+        assert_eq!(updates.load(Ordering::SeqCst), baseline);
     }
 
     #[test]
