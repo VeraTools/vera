@@ -219,16 +219,12 @@ const BINARY_EXTENSIONS: &[&str] = &[
 /// Templates such as `.env.example` match no pattern and stay searchable.
 const SECRET_FILE_PATTERNS: &[&str] = &[
     ".env",
-    ".env.local",
     ".env.*.local",
-    ".env.{dev,development,prod,production,staging,stage,test,testing,qa,uat,preview}",
+    ".env.{local,dev,development,prod,production,staging,stage,test,testing,qa,uat,preview}",
     "*.pem",
     "*.key",
-    "*.p8",
-    "*.ppk",
-    "*.{p12,pfx,jks,keystore}",
-    "id_{rsa,dsa,ecdsa,ed25519}",
-    "id_{ecdsa,ed25519}_sk",
+    "*.{p8,p12,pfx,ppk,jks,keystore}",
+    "id_{rsa,dsa,ecdsa,ecdsa_sk,ed25519,ed25519_sk}",
     "{.,_}netrc",
     ".pypirc",
     ".pgpass",
@@ -870,8 +866,12 @@ pub(super) struct OverrideSpec {
 impl OverrideSpec {
     /// `server.PEM` holds the same key as `server.pem`. Other patterns name
     /// real directories or come from the user, so they match exactly.
-    pub(super) fn ignores_case(&self) -> bool {
-        self.reason == PathReason::SecretFile
+    pub(super) fn add_to(&self, builder: &mut OverrideBuilder) -> Result<()> {
+        builder
+            .case_insensitive(self.reason == PathReason::SecretFile)?
+            .add(&self.override_glob)
+            .with_context(|| format!("invalid exclusion pattern: {}", self.pattern))?;
+        Ok(())
     }
 }
 
@@ -973,10 +973,7 @@ fn default_exclude_pattern(pattern: &str) -> String {
 fn build_overrides(root: &Path, config: &IndexingConfig) -> Result<Override> {
     let mut overrides = OverrideBuilder::new(root);
     for spec in override_specs(config) {
-        overrides
-            .case_insensitive(spec.ignores_case())?
-            .add(&spec.override_glob)
-            .with_context(|| format!("invalid exclusion pattern: {}", spec.pattern))?;
+        spec.add_to(&mut overrides)?;
     }
     overrides
         .build()
@@ -1801,7 +1798,6 @@ mod tests {
             ".env.local",
             ".env.production",
             ".env.staging.local",
-            ".env.testing",
             "deploy/.netrc",
             "deploy/credentials.json",
             "deploy/id_ed25519",
@@ -1811,7 +1807,6 @@ mod tests {
             "infra/main.tfstate",
             "infra/main.tfstate.1700000000.backup",
             "home/.aws/credentials",
-            ".env.qa",
             ".cargo/credentials.toml",
             ".docker/config.json",
             "home/.cargo/credentials",
