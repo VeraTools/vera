@@ -160,6 +160,13 @@ fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String>
         if NAME_KINDS.contains(&kind) {
             return Some(current.utf8_text(source).ok()?.to_string());
         }
+        // Swift `extension Outer.Inner` names its type as a path of segments.
+        if kind == "user_type" {
+            let mut cursor = current.walk();
+            let segments = current.children(&mut cursor);
+            current = segments.filter(|c| c.kind() == "type_identifier").last()?;
+            continue;
+        }
         let last_segment = match kind {
             // C++ `Clock::Advance`, `Take<int>`; Ruby `Active::Blob`.
             "qualified_identifier" | "template_function" | "scope_resolution" => Some("name"),
@@ -178,7 +185,11 @@ fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String>
             "destructor_name" | "operator_name" | "setter" | "operator"
         ) {
             let text = current.utf8_text(source).ok()?;
-            return Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+            let words: Vec<_> = text.split_whitespace().collect();
+            // `operator ==` and `operator==` are one name; `operator new` needs its space.
+            let is_word = |word: &&str| word.starts_with(|ch: char| ch.is_ascii_alphabetic());
+            let separator = if words.iter().all(is_word) { " " } else { "" };
+            return Some(words.join(separator));
         }
         if !kind.contains("declarator") {
             return None;
@@ -191,7 +202,7 @@ fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String>
         // C++ `reference_declarator` holds its declarator without a field name.
         let inner = current.children(&mut cursor).find(|child| {
             matches!(child.kind(), "identifier" | "field_identifier")
-                || (kind == "reference_declarator" && child.is_named())
+                || (kind == "reference_declarator" && child.is_named() && !child.is_extra())
         });
         current = inner?;
     }

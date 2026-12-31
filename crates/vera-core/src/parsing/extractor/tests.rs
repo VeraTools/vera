@@ -511,12 +511,13 @@ fn cpp_names_definitions_outside_their_class() {
     let source = r#"
 int Clock::Advance(int d) { return d; }
 Clock::~Clock() {}
-int& Clock::slot() { return s; }
+int& /* live */ Clock::slot() { return s; }
 const char* Clock::zone() { return z; }
 int outer::inner::Deep::Run() { return 1; }
 template <class T> T Box<T>::Take() { return v; }
 bool operator==(const Clock& a, const Clock& b) { return true; }
-Clock& Clock::operator=(const Clock& other) { return *this; }
+Clock& Clock::operator =(const Clock& other) { return *this; }
+void* Clock::operator new(size_t n) { return p; }
 "#;
     assert_eq!(
         symbol_names(source, Language::Cpp),
@@ -528,7 +529,8 @@ Clock& Clock::operator=(const Clock& other) { return *this; }
             "Run",
             "Take",
             "operator==",
-            "operator="
+            "operator=",
+            "operator new"
         ]
     );
 }
@@ -548,6 +550,16 @@ end
     assert_eq!(
         symbol_names(source, Language::Ruby),
         ["Blob", "name=", "==", "Util"]
+    );
+}
+
+#[test]
+fn swift_names_extensions_after_the_type_they_extend() {
+    let source = "extension Response {\n    func tryMap() {}\n}\n\
+                  extension AFError.Reason: Sendable {}\nextension Array<Int> {}\n";
+    assert_eq!(
+        symbol_names(source, Language::Swift),
+        ["Response", "tryMap", "Reason", "Array"]
     );
 }
 

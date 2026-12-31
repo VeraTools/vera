@@ -337,6 +337,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dead_code_omits_functions_that_run_without_a_named_call() {
+        let dir = index_repo(&[
+            (
+                "clock.cc",
+                "Clock::~Clock() {}\nbool operator==(const Clock& a, const Clock& b) { return true; }\n\
+                 void* Clock::operator new(size_t n) { return p; }\nint Clock::Unused() { return 1; }\n",
+            ),
+            (
+                "blob.rb",
+                "class Blob\n  def name=(v)\n  end\n  def <=>(other)\n  end\n  def idle\n  end\nend\n",
+            ),
+        ])
+        .await;
+        let index_dir = crate::indexing::index_dir(dir.path());
+        let store =
+            crate::storage::metadata::MetadataStore::open(&index_dir.join("metadata.db")).unwrap();
+        let dead: Vec<_> = store
+            .find_dead_symbols()
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.symbol_name)
+            .collect();
+        assert_eq!(dead, ["idle", "Unused"]);
+    }
+
+    #[tokio::test]
     async fn dead_code_omits_used_split_symbol_and_reports_unused_once() {
         let mixer = mixer_content();
         // Add UnusedPanel split and used.

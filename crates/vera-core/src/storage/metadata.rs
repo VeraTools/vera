@@ -153,6 +153,20 @@ const SQL_FIND_TYPE_RELATIONS: &str = "SELECT file_path, line, owner, target, ki
                  WHERE lower(target) = lower(?1)
                  ORDER BY file_path, line, owner";
 
+/// Whether uses of a function show up as calls to its name. Operators (`a == b`),
+/// setters (`x.name = 1`) and destructors run without one, so a missing call
+/// says nothing about them.
+fn is_called_by_name(name: &str) -> bool {
+    let is_cpp_operator = name
+        .strip_prefix("operator")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|ch| !ch.is_alphanumeric() && ch != '_');
+    name.contains(char::is_alphanumeric)
+        && !is_cpp_operator
+        && !name.starts_with('~')
+        && !name.ends_with('=')
+}
+
 const SQL_FIND_DEAD_SYMBOLS: &str = "SELECT MIN(c.symbol_name), c.file_path, MIN(c.line_start), MIN(c.symbol_type)
                  FROM chunks c
                  WHERE c.symbol_name IS NOT NULL
@@ -1598,7 +1612,9 @@ impl MetadataStore {
                 })
             })
             .context("failed to query dead symbols")?;
-        collect_rows(rows)
+        let mut symbols = collect_rows(rows)?;
+        symbols.retain(|symbol| is_called_by_name(&symbol.symbol_name));
+        Ok(symbols)
     }
 
     /// Get distinct file paths in the index.
