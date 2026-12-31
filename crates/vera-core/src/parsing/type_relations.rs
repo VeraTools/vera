@@ -641,10 +641,18 @@ fn colon_relations(
     if targets.is_empty() {
         return generic_relations(line_start, header, owner);
     }
+    let is_extension = declaration[..idx]
+        .split_whitespace()
+        .any(|word| word == "extension");
 
     let mut relations = Vec::new();
     for (index, target) in targets.into_iter().enumerate() {
-        let kind = colon_relation_kind(symbol_type, index);
+        // A Swift extension adds conformances; it cannot add a superclass.
+        let kind = if is_extension {
+            TypeRelationKind::Conforms
+        } else {
+            colon_relation_kind(symbol_type, index)
+        };
         if let Some(target) = simple_name(&target) {
             relations.push(RawTypeRelation {
                 owner: owner.to_string(),
@@ -1185,8 +1193,11 @@ mod tests {
             "extension Reason: Sendable where T: Codable",
             "Reason",
         );
-        let targets: Vec<_> = relations.iter().map(|r| r.target.as_str()).collect();
-        assert_eq!(targets, ["Sendable"]);
+        let found: Vec<_> = relations
+            .iter()
+            .map(|r| (r.target.as_str(), r.kind))
+            .collect();
+        assert_eq!(found, [("Sendable", TypeRelationKind::Conforms)]);
     }
 
     #[test]

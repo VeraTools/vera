@@ -161,7 +161,7 @@ fn is_called_by_name(symbol: &DeadSymbol) -> bool {
     let is_cpp_operator = name
         .strip_prefix("operator")
         .is_some_and(|rest| rest.starts_with(|ch: char| !ch.is_alphanumeric() && ch != '_'));
-    let is_ruby_special = symbol.file_path.ends_with(".rb")
+    let is_ruby_special = symbol.file_path.to_ascii_lowercase().ends_with(".rb")
         && (name.ends_with('=') || !name.contains(char::is_alphanumeric));
     !is_cpp_operator && !name.starts_with('~') && !is_ruby_special
 }
@@ -169,7 +169,7 @@ fn is_called_by_name(symbol: &DeadSymbol) -> bool {
 /// Types whose constructors share their name. `new Clock(1)` and `Clock c(2)`
 /// are not recorded as calls, so `Clock::Clock` cannot be shown to be unused.
 const SQL_TYPE_NAMES: &str = "SELECT DISTINCT symbol_name FROM chunks
-                 WHERE symbol_name IS NOT NULL AND symbol_type IN ('class', 'struct')";
+                 WHERE symbol_name IS NOT NULL AND symbol_type IN ('class', 'struct', 'union')";
 
 const SQL_FIND_DEAD_SYMBOLS: &str = "SELECT MIN(c.symbol_name), c.file_path, MIN(c.line_start), MIN(c.symbol_type)
                  FROM chunks c
