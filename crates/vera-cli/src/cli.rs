@@ -346,7 +346,7 @@ pub enum Commands {
         /// Disable .gitignore and .veraignore parsing.
         #[arg(long)]
         no_ignore: bool,
-        /// Disable smart default exclusions.
+        /// Disable smart default exclusions, including the one for files that normally hold secrets.
         #[arg(long)]
         no_default_excludes: bool,
         /// Disable the interactive indexing progress display.
@@ -493,7 +493,7 @@ pub enum Commands {
         /// Disable .gitignore and .veraignore parsing.
         #[arg(long)]
         no_ignore: bool,
-        /// Disable smart default exclusions.
+        /// Disable smart default exclusions, including the one for files that normally hold secrets.
         #[arg(long)]
         no_default_excludes: bool,
         /// Disable the interactive update progress display.
@@ -540,7 +540,7 @@ pub enum Commands {
         /// Disable .gitignore and .veraignore parsing.
         #[arg(long)]
         no_ignore: bool,
-        /// Disable smart default exclusions.
+        /// Disable smart default exclusions, including the one for files that normally hold secrets.
         #[arg(long)]
         no_default_excludes: bool,
     },
