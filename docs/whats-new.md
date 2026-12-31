@@ -2,6 +2,16 @@
 
 Release notes from v1.0 onward, newest first. Current benchmark results are on the [benchmarks page](benchmarks.md), and every command is described in the [feature guide](features.md). Upgrading from 2.x? Read the [v3 migration guide](migration-v3.md). Upgrading from 1.x? Read the [v2 migration guide](migration-v2.md) first.
 
+## v3.2.0
+
+**Before you upgrade:** repositories that contain C++, Lua or Luau files need one rebuild. Vera refuses the old index there and prints the command: `vera index <path>`. Other 3.1.x indexes keep working. If an older index may hold keys or credentials, rebuild it with `vera index . --replace`, which also removes their old text from the index files.
+
+- Files with the usual names for keys and credentials are skipped: `.env` files, private keys, keystores, and the credential files of tools such as AWS, Cargo, Docker, kubectl and Vault. With an embedding API, their contents were sent to the provider. Templates such as `.env.example` stay searchable. `vera explain-path <file>` names the rule, and `--no-default-excludes` turns it off. See [configuration](configuration.md).
+- C++ methods defined outside their class, and Lua and Luau functions such as `M.setup` and `Path:exists` now have names, so exact lookups, `vera references` and `vera dead-code` find them. (Index format 5.)
+- `vera watch` and the MCP server's watcher no longer start another update because the last one read files. After a single edit, an idle watcher kept updating every few seconds.
+- Swift and C# type constraints such as `where Key: Hashable` are no longer listed as inherited types. Rebuild an existing index to correct files that have not changed.
+- An absolute `--path` filter works when it goes through a symlink, as temporary directories on macOS do. Before, it matched nothing.
+
 ## v3.1.0
 
 **Before you upgrade:** repositories that contain reStructuredText (`.rst`) files need one rebuild. Vera refuses the old index there and prints the command: `vera index <path>`. Other 3.0.x indexes keep working.

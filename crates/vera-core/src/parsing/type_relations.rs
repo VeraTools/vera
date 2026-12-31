@@ -625,15 +625,14 @@ fn colon_relations(
     header: &str,
     owner: &str,
 ) -> Vec<RawTypeRelation> {
-    let Some(idx) = top_level_single_colon_index(header) else {
+    // A colon inside `where Element: Equatable` constrains a parameter; it
+    // does not say what the owner conforms to.
+    let declaration = top_level_keyword_index(header, " where ").map_or(header, |i| &header[..i]);
+    let Some(idx) = top_level_single_colon_index(declaration) else {
         return generic_relations(line_start, header, owner);
     };
 
-    let clause = header[idx + 1..]
-        .split(" where ")
-        .next()
-        .unwrap_or("")
-        .trim();
+    let clause = declaration[idx + 1..].trim();
     if clause.is_empty() {
         return generic_relations(line_start, header, owner);
     }
@@ -1172,6 +1171,28 @@ mod tests {
     }
 
     #[test]
+    fn swift_where_clause_is_not_a_conformance() {
+        let relations = colon_relations(
+            Some(SymbolType::Class),
+            1,
+            "class Cache<Key> where Key: Hashable",
+            "Cache",
+        );
+        assert!(relations.is_empty(), "{relations:?}");
+        let relations = colon_relations(
+            Some(SymbolType::Class),
+            1,
+            "class Cache<Key>: Store where Key: Hashable",
+            "Cache",
+        );
+        let found: Vec<_> = relations
+            .iter()
+            .map(|r| (r.target.as_str(), r.kind))
+            .collect();
+        assert_eq!(found, [("Store", TypeRelationKind::Extends)]);
+    }
+
+    #[test]
     fn csharp_colon_relations() {
         let chunk = class_chunk(
             Language::CSharp,
@@ -1278,6 +1299,13 @@ mod tests {
         };
 
         assert!(extract_type_relations(&[chunk]).is_empty());
+    }
+
+    #[test]
+    fn where_in_a_default_value_does_not_hide_the_superclass() {
+        let text = "class Query(val sql: String = \"a where b\") : Base() {\n}\n";
+        let relations = extract_type_relations(&[class_chunk(Language::Kotlin, "Query", text)]);
+        assert!(relations.iter().any(|r| r.target == "Base"));
     }
 
     #[test]

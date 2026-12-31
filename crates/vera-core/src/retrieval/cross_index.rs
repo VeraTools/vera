@@ -78,13 +78,40 @@ pub fn rewrite_absolute_path_filters(repo_root: &Path, patterns: &mut Vec<String
     let mut rewritten = Vec::with_capacity(patterns.len());
     for pattern in patterns.drain(..) {
         match absolute_path_filter_rewrite_inner(&pattern, &roots, cfg!(windows)) {
-            PathFilterRewrite::Keep => rewritten.push(pattern),
+            PathFilterRewrite::Keep => {
+                match roots
+                    .last()
+                    .and_then(|root| rewrite_symlinked_filter(&pattern, root))
+                {
+                    Some(rel) if rel.is_empty() => return,
+                    Some(rel) => rewritten.push(rel),
+                    None => rewritten.push(pattern),
+                }
+            }
             // Patterns are ORed, so the index root admits every file.
             PathFilterRewrite::Drop => return,
             PathFilterRewrite::Rewrite(rel) => rewritten.push(rel),
         }
     }
     *patterns = rewritten;
+}
+
+/// Rewrite an absolute filter that reaches the repository through a symlink,
+/// as macOS temp paths do (`/var` is a link to `/private/var`).
+fn rewrite_symlinked_filter(pattern: &str, canonical_root: &Path) -> Option<String> {
+    let path = Path::new(pattern);
+    if !path.is_absolute() {
+        return None;
+    }
+    // Outermost first, so links inside the repository keep their indexed name.
+    let ancestors: Vec<&Path> = path.ancestors().collect();
+    ancestors.into_iter().rev().find_map(|ancestor| {
+        let resolved = ancestor.canonicalize().ok()?;
+        let inside = resolved.strip_prefix(canonical_root).ok()?;
+        let rest = path.strip_prefix(ancestor).ok()?;
+        let relative = inside.join(rest).to_string_lossy().replace('\\', "/");
+        Some(relative.trim_end_matches('/').to_string())
+    })
 }
 
 enum PathFilterRewrite {
@@ -280,6 +307,31 @@ mod tests {
         assert_eq!(filters, ["/primary/src"]);
         rewrite_absolute_path_filters(Path::new("/primary"), &mut filters);
         assert_eq!(filters, ["src"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_path_filters_resolve_symlinks_to_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir(base.join("other")).unwrap();
+        std::os::unix::fs::symlink(&repo, base.join("link")).unwrap();
+        std::os::unix::fs::symlink(repo.join("src"), base.join("src-link")).unwrap();
+        std::os::unix::fs::symlink(repo.join("src"), repo.join("alias")).unwrap();
+        let rewrite = |pattern: &str| {
+            let mut filters = vec![base.join(pattern).to_string_lossy().into_owned()];
+            rewrite_absolute_path_filters(&repo, &mut filters);
+            filters
+        };
+        assert_eq!(rewrite("link/src"), ["src"]);
+        assert_eq!(rewrite("link/src/**/*.rs"), ["src/**/*.rs"]);
+        assert_eq!(rewrite("link/alias/a.rs"), ["alias/a.rs"]);
+        assert_eq!(rewrite("src-link/a.rs"), ["src/a.rs"]);
+        assert!(rewrite("link").is_empty());
+        let outside = base.join("other/a.rs").to_string_lossy().into_owned();
+        assert_eq!(rewrite("other/a.rs"), [outside]);
     }
 
     fn list(names: &[&str]) -> Vec<SearchResult> {

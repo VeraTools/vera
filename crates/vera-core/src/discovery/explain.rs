@@ -371,9 +371,7 @@ fn explain_override_match(
 ) -> Result<Option<IgnoreMatchExplanation>> {
     for spec in override_specs(config) {
         let mut builder = OverrideBuilder::new(root);
-        builder
-            .add(&spec.override_glob)
-            .with_context(|| format!("invalid exclusion pattern: {}", spec.pattern))?;
+        spec.add_to(&mut builder)?;
         let matcher = builder
             .build()
             .context("failed to build override matcher")?;

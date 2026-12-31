@@ -115,6 +115,7 @@ pub enum PathReason {
     NonRegularFile,
     OutsideRoot,
     DefaultExclude,
+    SecretFile,
     CliExclude,
     Veraignore,
     DotIgnore,
@@ -136,6 +137,7 @@ impl std::fmt::Display for PathReason {
             Self::NonRegularFile => "non_regular_file",
             Self::OutsideRoot => "outside_root",
             Self::DefaultExclude => "default_exclude",
+            Self::SecretFile => "secret_file",
             Self::CliExclude => "cli_exclude",
             Self::Veraignore => "veraignore",
             Self::DotIgnore => "dot_ignore",
@@ -207,6 +209,39 @@ const BINARY_EXTENSIONS: &[&str] = &[
     "pyc", "pyo",
     "wasm",
     "bin", "dat", "pak",
+];
+
+/// Files that normally hold private keys, passwords or tokens (gitignore syntax).
+///
+/// Indexed text is returned to coding agents and, in API mode, sent to the
+/// embedding provider. A saved `indexing.default_excludes` list replaces the
+/// built-in one, so these are kept apart from it to reach existing installs.
+/// Templates such as `.env.example` match no pattern and stay searchable.
+const SECRET_FILE_PATTERNS: &[&str] = &[
+    ".env",
+    ".env.*.local",
+    ".env.{local,dev,development,prod,production,staging,stage,test,testing,qa,uat,preview}",
+    "*.pem",
+    "*.key",
+    "*.{p8,p12,pfx,ppk,jks,keystore}",
+    "id_{rsa,dsa,ecdsa,ecdsa_sk,ed25519,ed25519_sk}",
+    "{.,_}netrc",
+    ".pypirc",
+    ".pgpass",
+    ".dockercfg",
+    "**/.aws/credentials",
+    "**/.cargo/credentials",
+    "**/.cargo/credentials.toml",
+    "**/.docker/config.json",
+    "**/.kube/config",
+    ".vault-token",
+    ".git-credentials",
+    ".htpasswd",
+    "credentials.json",
+    "secrets.json",
+    "*.tfstate",
+    "*.tfstate.backup",
+    "*.tfstate.*.backup",
 ];
 
 /// Read a source file as UTF-8, replacing invalid sequences lossily.
@@ -828,6 +863,18 @@ pub(super) struct OverrideSpec {
     pub details: &'static str,
 }
 
+impl OverrideSpec {
+    /// `server.PEM` holds the same key as `server.pem`. Other patterns name
+    /// real directories or come from the user, so they match exactly.
+    pub(super) fn add_to(&self, builder: &mut OverrideBuilder) -> Result<()> {
+        builder
+            .case_insensitive(self.reason == PathReason::SecretFile)?
+            .add(&self.override_glob)
+            .with_context(|| format!("invalid exclusion pattern: {}", self.pattern))?;
+        Ok(())
+    }
+}
+
 /// Single source of truth for discovery override patterns shared by
 /// `build_overrides` and `explain_path`.
 pub(super) fn override_specs(config: &IndexingConfig) -> Vec<OverrideSpec> {
@@ -849,6 +896,15 @@ pub(super) fn override_specs(config: &IndexingConfig) -> Vec<OverrideSpec> {
             override_glob: "!.veraignore".to_string(),
             details: "the .veraignore file itself is never indexed",
         });
+        for pattern in SECRET_FILE_PATTERNS {
+            specs.push(OverrideSpec {
+                reason: PathReason::SecretFile,
+                source: "default excludes",
+                pattern: (*pattern).to_string(),
+                override_glob: format!("!{pattern}"),
+                details: "files that normally hold keys or credentials are not indexed",
+            });
+        }
     }
 
     // Index build staging dirs are internal artifacts, not configuration:
@@ -917,9 +973,7 @@ fn default_exclude_pattern(pattern: &str) -> String {
 fn build_overrides(root: &Path, config: &IndexingConfig) -> Result<Override> {
     let mut overrides = OverrideBuilder::new(root);
     for spec in override_specs(config) {
-        overrides
-            .add(&spec.override_glob)
-            .with_context(|| format!("invalid exclusion pattern: {}", spec.pattern))?;
+        spec.add_to(&mut overrides)?;
     }
     overrides
         .build()
@@ -1734,6 +1788,80 @@ mod tests {
         assert!(
             names.iter().any(|n| n.starts_with("node_modules")),
             "no_default_excludes should allow node_modules"
+        );
+    }
+
+    #[test]
+    fn secret_files_are_skipped_unless_default_excludes_are_off() {
+        let skipped = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.staging.local",
+            "deploy/.netrc",
+            "deploy/credentials.json",
+            "deploy/id_ed25519",
+            "deploy/server.key",
+            "deploy/server.pem",
+            "deploy/upper.PEM",
+            "infra/main.tfstate",
+            "infra/main.tfstate.1700000000.backup",
+            "home/.aws/credentials",
+            ".cargo/credentials.toml",
+            ".docker/config.json",
+            "home/.cargo/credentials",
+            "home/.kube/config",
+            "home/id_ed25519_sk",
+        ];
+        let searchable = [
+            ".cargo/config.toml",
+            ".env.example",
+            "docs/credentials.json.md",
+            "src/credentials",
+            "src/env.rs",
+            "src/id_rsa.rs",
+            "src/key.rs",
+            "src/pem.py",
+        ];
+        let dir = TempDir::new().unwrap();
+        for name in skipped.iter().chain(&searchable) {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "text").unwrap();
+        }
+        let discovered = |config: &IndexingConfig| -> Vec<String> {
+            let files = discover_files(dir.path(), config).unwrap().files;
+            let paths = files.iter().map(|file| &file.relative_path);
+            paths.map(|path| path.replace('\\', "/")).collect()
+        };
+
+        // Ignore files are off, so a global gitignore cannot affect the result.
+        let built_in = IndexingConfig {
+            no_ignore: true,
+            ..default_config()
+        };
+        // A saved list replaces the built-in directories, not this rule.
+        let saved_list = IndexingConfig {
+            default_excludes: vec!["node_modules".to_string()],
+            ..built_in.clone()
+        };
+        let everything = IndexingConfig {
+            no_default_excludes: true,
+            ..built_in.clone()
+        };
+        for config in [built_in, saved_list] {
+            assert_eq!(discovered(&config), searchable);
+            let matcher = ExclusionMatcher::new(dir.path(), &config).unwrap();
+            for name in skipped {
+                let explanation = explain_path(dir.path(), Path::new(name), &config).unwrap();
+                assert_eq!(explanation.reason, PathReason::SecretFile, "{name}");
+                assert!(matcher.is_excluded(&dir.path().join(name)), "{name}");
+            }
+        }
+
+        assert_eq!(
+            discovered(&everything).len(),
+            skipped.len() + searchable.len()
         );
     }
 

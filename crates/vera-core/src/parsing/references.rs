@@ -98,6 +98,7 @@ fn qualifier_from_target(target: tree_sitter::Node<'_>, source: &[u8]) -> Option
             .or_else(|| target.child_by_field_name("value"))
             .or_else(|| target.child_by_field_name("operand"))
             .or_else(|| target.child(0)),
+        "dot_index_expression" | "method_index_expression" => target.child_by_field_name("table"),
         "scoped_identifier" | "qualified_identifier" => target
             .child_by_field_name("path")
             .or_else(|| target.child_by_field_name("scope"))
@@ -291,6 +292,19 @@ fn extract_callee_from_target(target: tree_sitter::Node<'_>, source: &[u8]) -> O
             }
             last_ident
         }
+        // Lua `M.setup()` and `M:setup()`.
+        "dot_index_expression" => {
+            extract_callee_from_target(target.child_by_field_name("field")?, source)
+        }
+        "method_index_expression" => {
+            extract_callee_from_target(target.child_by_field_name("method")?, source)
+        }
+        // C++ `Take<int>()` and `box.Take<int>()`.
+        "template_function" | "template_method" => {
+            extract_callee_from_target(target.child_by_field_name("name")?, source)
+        }
+        // C++ `box.template Take<int>()` wraps the name after the keyword.
+        "dependent_name" => extract_callee_from_target(target.named_child(0)?, source),
         "scoped_identifier" | "qualified_identifier" => {
             if let Some(name) = target.child_by_field_name("name") {
                 return extract_callee_from_target(name, source);
@@ -686,6 +700,42 @@ export function App() {
             !refs.iter().any(|r| r.callee == "user"),
             "receiver must not be recorded as callee: {refs:?}"
         );
+    }
+
+    #[test]
+    fn cpp_records_calls_with_explicit_template_arguments() {
+        let source = "int main() {\n  Take<int>();\n  box.Take<int>();\n  box.template Take<int>();\n  \
+                      box->template Take<int>();\n  T::template Take<int>();\n}\n";
+        let refs = parse_and_extract(source, Language::Cpp);
+        let callees: Vec<_> = refs.iter().map(|r| r.callee.as_str()).collect();
+        assert_eq!(callees, ["Take"; 5]);
+    }
+
+    #[test]
+    fn lua_records_dotted_and_method_calls() {
+        let source = "function M.cyan(text)\n  return M.color(text)\nend\n\
+                      function M:draw()\n  self:clear()\nend\n";
+        for lang in [Language::Lua, Language::Luau] {
+            let refs = parse_and_extract(source, lang);
+            let found: Vec<_> = refs
+                .iter()
+                .map(|r| {
+                    (
+                        r.callee.as_str(),
+                        r.caller.as_deref(),
+                        r.qualifier.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    ("color", Some("cyan"), Some("M")),
+                    ("clear", Some("draw"), Some("self")),
+                ],
+                "{lang}"
+            );
+        }
     }
 
     #[test]

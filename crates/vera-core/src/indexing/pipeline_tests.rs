@@ -103,19 +103,26 @@ async fn rst_includes_are_cited_at_their_real_file_and_line() {
     assert_eq!(cited("after the include"), ("docs/changes.rst".into(), 13));
 }
 
-/// Format 3 stored included text under the wrong file and line. Such an index is
-/// refused with the command to run, while one without RST stays usable and is
-/// upgraded by the next update.
+/// Format 3 stored included text under the wrong file and line, and format 4
+/// left C++ and Lua definitions unnamed. Such an index is refused with the
+/// command to run, while one without those languages stays usable and is upgraded
+/// by the next update.
 #[tokio::test]
-async fn format_3_index_is_refused_only_when_it_holds_rst() {
+async fn older_index_is_refused_only_when_it_holds_a_changed_language() {
     use super::super::freshness::{INDEX_FORMAT_VERSION, INDEX_FORMAT_VERSION_KEY};
     let config = default_config();
     let provider = MockProvider::new(8);
     let filters = crate::types::SearchFilters::default();
     let search = crate::retrieval::search_service::SearchContext::bm25_only();
-    for (file, content, usable) in [
-        ("lib.rs", "fn walrus() {}\n", true),
-        ("guide.rst", "Guide\n=====\n\nwalrus\n", false),
+    for (format, file, content, usable) in [
+        ("3", "lib.rs", "fn walrus() {}\n", true),
+        ("3", "guide.rst", "Guide\n=====\n\nwalrus\n", false),
+        ("3", "pool.cc", "int Pool::walrus() { return 1; }\n", false),
+        ("4", "lib.rs", "fn walrus() {}\n", true),
+        ("4", "guide.rst", "Guide\n=====\n\nwalrus\n", true),
+        ("4", "pool.cc", "int Pool::walrus() { return 1; }\n", false),
+        ("4", "pool.lua", "function M.walrus() end\n", false),
+        ("4", "pool.rb", "class Walrus\nend\n", true),
     ] {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join(file), content).unwrap();
@@ -124,7 +131,9 @@ async fn format_3_index_is_refused_only_when_it_holds_rst() {
             .unwrap();
         let idx = index_dir(root.path());
         let store = MetadataStore::open(&idx.join("metadata.db")).unwrap();
-        store.set_index_meta(INDEX_FORMAT_VERSION_KEY, "3").unwrap();
+        store
+            .set_index_meta(INDEX_FORMAT_VERSION_KEY, format)
+            .unwrap();
         let health = super::super::check_index_health(root.path());
         assert_eq!(health.is_ok(), usable, "{health:?}");
 

@@ -80,6 +80,7 @@ Follow the checklist in [docs/architecture.md](docs/architecture.md#adding-a-new
 - Tests: `#[cfg(test)]` modules at the bottom of source files, with `tempfile` for filesystem tests.
 - Commits: `type(scope): description`, for example `feat(lang): add HTML support` or `fix(retrieval): handle empty query`.
 - Ranking changes must improve the full 1,251-task suite by at least 0.5% to ship; see [docs/benchmarks.md](docs/benchmarks.md#what-the-numbers-do-and-do-not-show).
+- Parser fixes are judged on correctness: show wrong and right output for real code. The suite only checks that they do no harm, since most of its answers are whole files.
 
 ## Run the benchmark
 
