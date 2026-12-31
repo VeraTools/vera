@@ -145,6 +145,20 @@ fn extract_impl_name(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<Stri
     (!header.is_empty()).then_some(header.to_string())
 }
 
+/// Drop `/* ... */` comments, which may sit inside `operator /* eq */ ==`.
+fn without_block_comments(text: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("/*") {
+        kept.push_str(&rest[..start]);
+        kept.push(' ');
+        rest = rest[start..]
+            .find("*/")
+            .map_or("", |end| &rest[start + end + 2..]);
+    }
+    kept + rest
+}
+
 /// Maximum declarator nesting depth walked iteratively before giving up.
 const MAX_DECLARATOR_DEPTH: usize = 64;
 
@@ -187,7 +201,7 @@ fn name_from_node(node: &tree_sitter::Node<'_>, source: &[u8]) -> Option<String>
             let text = current.utf8_text(source).ok()?;
             // `operator ==` and `operator==` are one name; `operator new` needs its space.
             let mut name = String::new();
-            for word in text.split_whitespace() {
+            for word in without_block_comments(text).split_whitespace() {
                 let joins_words = name.ends_with(|ch: char| ch.is_ascii_alphanumeric())
                     && word.starts_with(|ch: char| ch.is_ascii_alphanumeric());
                 if joins_words {

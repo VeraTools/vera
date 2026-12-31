@@ -158,13 +158,19 @@ const SQL_FIND_TYPE_RELATIONS: &str = "SELECT file_path, line, owner, target, ki
 /// (`x.name = 1`), run without one, so a missing call says nothing about them.
 fn is_called_by_name(symbol: &DeadSymbol) -> bool {
     let name = symbol.symbol_name.as_str();
-    let is_cpp_operator = name
-        .strip_prefix("operator")
-        .is_some_and(|rest| rest.starts_with(|ch: char| !ch.is_alphanumeric() && ch != '_'));
-    let is_ruby_special = symbol.file_path.to_ascii_lowercase().ends_with(".rb")
-        && (name.ends_with('=') || !name.contains(char::is_alphanumeric));
-    !is_cpp_operator && !name.starts_with('~') && !is_ruby_special
+    let path = symbol.file_path.to_ascii_lowercase();
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let is_cpp_special = CPP_EXTENSIONS.contains(&extension)
+        && (name.starts_with('~')
+            || name
+                .strip_prefix("operator")
+                .is_some_and(|rest| rest.starts_with(|ch: char| !is_word(ch))));
+    let is_ruby_special = extension == "rb" && (name.ends_with('=') || !name.contains(is_word));
+    !is_cpp_special && !is_ruby_special
 }
+
+const CPP_EXTENSIONS: &[&str] = &["cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "inl"];
 
 /// Types whose constructors share their name. `new Clock(1)` and `Clock c(2)`
 /// are not recorded as calls, so `Clock::Clock` cannot be shown to be unused.

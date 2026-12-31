@@ -350,7 +350,7 @@ mod tests {
             ),
             (
                 "blob.rb",
-                "class Blob\n  def name=(v)\n  end\n  def <=>(other)\n  end\n  def idle\n  end\nend\n",
+                "class Blob\n  def name=(v)\n  end\n  def <=>(other)\n  end\n  def _\n  end\n  def idle\n  end\nend\n",
             ),
         ])
         .await;
@@ -363,7 +363,7 @@ mod tests {
             .into_iter()
             .map(|symbol| symbol.symbol_name)
             .collect();
-        assert_eq!(dead, ["idle", "Unused", "version="]);
+        assert_eq!(dead, ["_", "idle", "Unused", "version="]);
     }
 
     #[tokio::test]
