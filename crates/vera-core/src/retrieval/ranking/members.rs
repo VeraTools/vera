@@ -9,10 +9,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::retrieval::query_classifier::QueryType;
-use crate::retrieval::query_utils::result_key;
+use crate::retrieval::query_utils::{result_key, trim_query_token};
 use crate::types::{SearchResult, SymbolType};
 
 use super::query::QueryFeatures;
+
+/// Words that ask for a module, which has no requested symbol type of its own.
+const MODULE_WORDS: &[&str] = &["module", "modules", "namespace", "namespaces"];
 
 /// Whether the query leaves open which kind of symbol it wants.
 pub(super) fn accepts_members(features: &QueryFeatures) -> bool {
@@ -20,6 +23,22 @@ pub(super) fn accepts_members(features: &QueryFeatures) -> bool {
         && features.exact_identifier.is_none()
         && features.requested_symbol_types.is_empty()
         && !features.mentions_definition
+        && !features
+            .raw_keywords
+            .iter()
+            .any(|word| MODULE_WORDS.contains(&word.as_str()))
+}
+
+/// Capitalized words of the request, any of which may name a container.
+/// Unlike `QueryFeatures::embedded_symbols`, this keeps one-word names such as
+/// `Store`, which are too ambiguous to boost but reason enough not to demote.
+pub(super) fn possible_names<'a>(phrasings: impl Iterator<Item = &'a String>) -> HashSet<&'a str> {
+    phrasings
+        .flat_map(|phrasing| phrasing.split_whitespace())
+        .map(|token| trim_query_token(token).trim_end_matches('.'))
+        .map(|token| token.strip_suffix("'s").unwrap_or(token))
+        .filter(|token| token.contains(|ch: char| ch.is_ascii_uppercase()))
+        .collect()
 }
 
 /// Record each result's position before ranking priors reorder the pool.
@@ -33,12 +52,12 @@ pub(super) fn retrieval_positions(pool: &[SearchResult]) -> HashMap<String, usiz
 
 /// Swap each container with the member retrieval ranked highest, if that member
 /// was retrieved ahead of the container. A container whose name is in
-/// `named_symbols` was asked for and keeps its place.
+/// `names` was asked for and keeps its place. Returns whether anything moved.
 pub(super) fn surface_members(
     ranked: &mut [SearchResult],
     retrieval_positions: &HashMap<String, usize>,
-    named_symbols: &[String],
-) {
+    names: &HashSet<&str>,
+) -> bool {
     let positions: HashMap<String, usize> = ranked
         .iter()
         .map(result_key)
@@ -52,12 +71,13 @@ pub(super) fn surface_members(
 
     // A swapped container moves down the list, where the loop meets it again.
     let mut handled = HashSet::new();
+    let mut moved = false;
     for index in 0..ranked.len() {
         let container = &ranked[index];
         let is_named = container
             .symbol_name
-            .as_ref()
-            .is_some_and(|name| named_symbols.contains(name));
+            .as_deref()
+            .is_some_and(|name| names.contains(name));
         if is_member(container) || is_named || !handled.insert(result_key(container)) {
             continue;
         }
@@ -73,8 +93,10 @@ pub(super) fn surface_members(
             .min();
         if let Some((_, member)) = member {
             ranked.swap(index, member);
+            moved = true;
         }
     }
+    moved
 }
 
 fn is_member(result: &SearchResult) -> bool {

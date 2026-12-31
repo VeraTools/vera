@@ -47,6 +47,7 @@ COMMENT = re.compile(
     r"^\s*(///?!?|//!|/\*\*?|\*/|\*|#(?!\[|!|include|define|if|else|end|pragma))"
 )
 CODE_AFTER_COMMENT = re.compile(r"\*/\s*[^\s*/]")
+LINE_COMMENT = re.compile(r"^\s*(//|#)")
 MARKER = re.compile(r"^\s*(///?!?|//!|/\*\*?|\*/|\*|#)+\s?|\s*\*/\s*$")
 NOISE = re.compile(
     r"inherit|see also|TODO|deprecated|copyright|auto-?generated|noinspection|eslint|pylint|rubocop",
@@ -104,7 +105,7 @@ def leading_comment(lines: list[str], start: int, end: int) -> tuple[int, int, s
     block = lines[start - 1 : last]
     if "/*" in block[0] and "*/" not in block[-1]:
         return None
-    if block[0].lstrip().startswith("/*") and CODE_AFTER_COMMENT.search(block[-1]):
+    if any(CODE_AFTER_COMMENT.search(line) for line in block if not LINE_COMMENT.match(line)):
         return None  # blanking the comment would also remove code
     paragraph: list[str] = []
     for line in block:
@@ -119,14 +120,20 @@ def leading_comment(lines: list[str], start: int, end: int) -> tuple[int, int, s
 def containers(rows: list[tuple]) -> list[tuple[int, int, str]]:
     """Line spans of symbols that hold others, with split parts joined."""
     spans: list[list] = []
+    latest: dict[tuple[str, str], list] = {}
     for start, end, _, kind, name, part in rows:
         if kind not in CONTAINERS:
             continue
-        if part and part > 1 and spans and spans[-1][2] == name:
-            spans[-1][1] = max(spans[-1][1], end)
+        # Nested symbols can sit between two parts of the same container.
+        if part and part > 1 and (name, kind) in latest:
+            span = latest[name, kind]
+            span[1] = max(span[1], end)
         else:
-            spans.append([start, end, name, kind])
-    return [(start, end, kind) for start, end, _, kind in spans]
+            span = [start, end, kind]
+            spans.append(span)
+            if part:
+                latest[name, kind] = span
+    return [(start, end, kind) for start, end, kind in spans]
 
 
 def file_candidates(path: str, rows: list[tuple], lines: list[str]) -> list[dict]:
@@ -166,7 +173,9 @@ def file_candidates(path: str, rows: list[tuple], lines: list[str]) -> list[dict
 
 
 def repo_candidates(repo_dir: Path, root: str) -> list[dict]:
-    database = sqlite3.connect(f"file:{repo_dir}/.vera/metadata.db?mode=ro", uri=True)
+    database = sqlite3.connect(
+        (repo_dir / ".vera/metadata.db").resolve().as_uri() + "?mode=ro", uri=True
+    )
     by_file = defaultdict(list)
     for path, *row in database.execute(
         "SELECT file_path, line_start, line_end, language, symbol_type, symbol_name, part_index"
@@ -177,7 +186,9 @@ def repo_candidates(repo_dir: Path, root: str) -> list[dict]:
     found = []
     for path, rows in by_file.items():
         outside = root and not path.startswith(root.rstrip("/") + "/")
-        if rows[0][2] not in LANGUAGES or NON_SOURCE.search(path) or outside:
+        # Blanking a comment through a link could edit the original corpus.
+        linked = (repo_dir / path).resolve() != repo_dir.resolve() / path
+        if rows[0][2] not in LANGUAGES or NON_SOURCE.search(path) or outside or linked:
             continue
         try:
             found += file_candidates(path, rows, read_lines(repo_dir / path))
@@ -200,6 +211,17 @@ def sample(found: list[dict], rng: random.Random) -> list[dict]:
                 chosen.append(item)
         picked += chosen
     return picked
+
+
+def strip_rivals(items: list[dict]) -> None:
+    """Move rival starts past the comments that are blanked in the same file.
+
+    A chunk no longer includes its comment once that is blank. Python docstrings
+    sit inside the body, so blanking one never moves the start of a symbol.
+    """
+    moved = {item["doc"][0]: item["doc"][1] + 1 for item in items}
+    for item in items:
+        item["rivals"] = sorted({(moved.get(start, start), end) for start, end in item["rivals"]})
 
 
 def task_id(repo: str, item: dict) -> str:
@@ -231,6 +253,7 @@ def build(args: argparse.Namespace) -> None:
         for item in picked:
             by_path[item["path"]].append(item)
         for path, items in by_path.items():
+            strip_rivals(items)
             lines = read_lines(source / name / path)
             for item in items:
                 for index in range(item["doc"][0] - 1, item["doc"][1]):
@@ -257,6 +280,8 @@ def build(args: argparse.Namespace) -> None:
             "[[repos]]\n" + "".join(f"{key} = {json.dumps(value)}\n" for key, value in repo.items())
         )
         totals.update(item["kind"] for item in picked)
+    if not totals:
+        raise SystemExit(f"no tasks found; are the repositories in {source} indexed?")
     (args.out / "corpus.toml").write_text("\n".join(manifest))
     print(dict(totals), "tasks in", len(manifest) - 1, "repositories")
 
@@ -307,7 +332,10 @@ def score(args: argparse.Namespace) -> None:
     runs = []
     for path in args.reports:
         report = json.loads(path.read_text())
-        report = report[0] if isinstance(report, list) else report
+        if isinstance(report, list):
+            if len(report) != 1:
+                raise SystemExit(f"{path} holds {len(report)} lanes; score one lane per report")
+            report = report[0]
         results = {task["task_id"]: task for task in report["per_task"]}
         if results.keys() != tasks.keys():
             raise SystemExit(f"{path} does not cover the same tasks as {args.out}")

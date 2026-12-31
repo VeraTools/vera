@@ -29,7 +29,7 @@ pub(crate) use query::is_path_weighted_query;
 
 use content::apply_content_symbol_boost;
 use diversification::{apply_coherence_boost, diversify_by_file};
-use members::{accepts_members, retrieval_positions, surface_members};
+use members::{accepts_members, possible_names, retrieval_positions, surface_members};
 use path::apply_keyword_path_boost;
 use query::QueryFeatures;
 use score::score_prior_with_config;
@@ -116,23 +116,19 @@ pub(crate) fn rank_search_candidates(
     filters: &SearchFilters,
     config: &VeraConfig,
 ) -> Vec<SearchResult> {
-    let features: Vec<QueryFeatures> = queries
-        .iter()
-        .chain(request)
-        .map(|query| QueryFeatures::from_query(query))
-        .collect();
-    let surfaces_members = !features.is_empty() && features.iter().all(accepts_members);
+    let mut phrasings = queries.iter().chain(request).peekable();
+    let surfaces_members = phrasings.peek().is_some()
+        && phrasings
+            .clone()
+            .all(|phrasing| accepts_members(&QueryFeatures::from_query(phrasing)));
     let positions = surfaces_members.then(|| retrieval_positions(&pool));
     let mut ranked = match queries {
         [query] => apply_query_ranking_with_filters_and_config(query, pool, stage, filters, config),
         _ => apply_query_ranking_multi_query_with_config(queries, pool, stage, filters, config),
     };
-    if let Some(positions) = positions {
-        let named_symbols: Vec<String> = features
-            .into_iter()
-            .flat_map(|features| features.embedded_symbols)
-            .collect();
-        surface_members(&mut ranked, &positions, &named_symbols);
+    if let Some(positions) = positions
+        && surface_members(&mut ranked, &positions, &possible_names(phrasings))
+    {
         ranked = stamp_rank_scores(ranked);
     }
     ranked

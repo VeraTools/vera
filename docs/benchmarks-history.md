@@ -12,27 +12,27 @@ Unless a section says otherwise, scores use Vera's graded scoring described in [
 
 ## Methods inside classes (2026-12-31)
 
-The full suite mostly names whole files as answers (1,457 of 1,491 locations), so it cannot tell a method from the class around it. This check can. A query is the first sentence of an author's doc comment, the answer is the code it documents, and the comment is blanked in a copy of the corpus. Only a hit on that exact symbol counts: a hit that fits a surrounding or contained symbol better is wrong. It covers 867 queries from 41 of the 63 repositories, with the default local model and no reranker.
+The full suite mostly names whole files as answers (1,457 of 1,491 locations), so it cannot tell a method from the class around it. This check can. A query is the first sentence of an author's doc comment, the answer is the code it documents, and the comment is blanked in a copy of the corpus. Only a hit on that exact symbol counts: a hit that fits a surrounding or contained symbol better is wrong. It covers 862 queries from 41 of the 63 repositories, with the default local model and no reranker.
 
 It was built to measure [letting a method take the place of its class](how-it-works.md#code-aware-ranking).
 
 | Answer | Queries | MRR@10 without → with | 95% interval | In top 10 | Text in top 5 |
 |---|---:|---:|---:|---:|---:|
-| Method inside a class | 443 | 0.0686 → 0.1345 | +0.0458 to +0.0893 | 14.2% → 23.9% | 14.5 → 11.3 KB |
-| Class | 219 | 0.3536 → 0.3219 | -0.0525 to -0.0140 | 57.5% → 53.0% | 14.9 → 13.6 KB |
-| Function outside a class | 205 | 0.1994 → 0.2006 | +0.0000 to +0.0040 | 35.6% → 36.1% | 11.8 → 10.2 KB |
+| Method inside a class | 443 | 0.0673 → 0.1352 | +0.0454 to +0.0921 | 12.6% → 21.9% | 14.4 → 11.4 KB |
+| Class | 219 | 0.3524 → 0.3253 | -0.0476 to -0.0099 | 57.5% → 53.9% | 14.8 → 13.6 KB |
+| Function outside a class | 200 | 0.2131 → 0.2131 | +0.0000 to +0.0000 | 35.5% → 35.5% | 11.5 → 10.4 KB |
 
 "Class" covers structs, interfaces, and traits. Enums and Rust `impl` blocks also count as classes around a method; modules do not.
 
-On the full suite every one of the 1,251 task scores is unchanged, although the results of 260 tasks differ. The change therefore cannot meet the +0.5% bar, and it has a cost: queries that describe a class without saying so find it less often. Intervals resample repositories. Doc sentences are not typical search queries. The build blanks each sampled comment but not copies of its text elsewhere in the corpus.
+On the full suite every one of the 1,251 task scores is unchanged, although the results of 254 tasks differ. The change therefore cannot meet the +0.5% bar, and it has a cost: queries that describe a class without saying so find it less often. Intervals resample repositories. Doc sentences are not typical search queries. The build blanks each sampled comment but not copies of its text elsewhere in the corpus.
 
 Smaller samples gave the same picture on other search paths:
 
 | Path | Method MRR@10 | Class MRR@10 | Right file, method queries | Right file, class queries |
 |---|---:|---:|---:|---:|
-| Two phrasings (90 method, 60 class queries) | 0.0425 → 0.0758 | 0.3800 → 0.3278 | 0.5600 → 0.5680 | 0.6077 → 0.6003 |
-| `--deep` without a completion endpoint (90, 60) | 0.0611 → 0.1033 | 0.3225 → 0.2858 | 0.4863 → 0.5062 | 0.5323 → 0.5304 |
-| Local reranker (40, 20) | 0.0906 → 0.1844 | 0.2383 → 0.1958 | not measured | not measured |
+| Two phrasings (90 method, 60 class queries) | 0.0481 → 0.0933 | 0.3747 → 0.3574 | 0.5968 → 0.5919 | 0.5967 → 0.5992 |
+| `--deep` without a completion endpoint (90, 60) | 0.0650 → 0.1099 | 0.3092 → 0.2897 | 0.5428 → 0.5392 | 0.5134 → 0.5022 |
+| Local reranker (40, 20) | 0.0456 → 0.1269 | 0.2758 → 0.2708 | not measured | not measured |
 
 The first two merge several ranked lists after the swap, so there the order of files can change. API rerankers and `--deep` with a completion endpoint were not measured.
 

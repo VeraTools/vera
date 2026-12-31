@@ -1577,6 +1577,7 @@ fn class_keeps_its_position_when_the_query_asks_for_one() {
     for query in [
         "class that evicts stale entries when the budget runs out",
         "where is stale entry eviction declared for the budget",
+        "module that evicts stale entries when the budget runs out",
     ] {
         assert_eq!(
             ranked_names(&[query], method_then_class())[0].as_deref(),
@@ -1616,20 +1617,59 @@ fn multi_query_surfaces_members_only_when_every_query_allows_it() {
 
 #[test]
 fn class_named_by_the_query_keeps_its_position() {
-    let pool = || {
-        let mut pool = method_then_class();
-        pool[2].symbol_name = Some("StaleStore".to_string());
-        pool
-    };
-    for (query, first) in [
+    for (class, query, first) in [
         (
+            "StaleStore",
             "how does StaleStore evict entries over budget",
             "StaleStore",
         ),
-        ("how does OtherStore evict entries over budget", "trim"),
+        (
+            "StaleStore",
+            "how does OtherStore evict entries over budget",
+            "trim",
+        ),
+        ("Store", "how does Store evict entries over budget", "Store"),
+        (
+            "Store",
+            "how are entries over budget evicted from Store?",
+            "Store",
+        ),
+        (
+            "Store",
+            "what happens in Store's eviction of entries over budget",
+            "Store",
+        ),
+        ("App", "how does App evict entries over budget", "App"),
+        (
+            "Store",
+            "how does the store evict entries over budget",
+            "trim",
+        ),
     ] {
-        assert_eq!(ranked_names(&[query], pool())[0].as_deref(), Some(first));
+        let mut pool = method_then_class();
+        pool[2].symbol_name = Some(class.to_string());
+        assert_eq!(
+            ranked_names(&[query], pool)[0].as_deref(),
+            Some(first),
+            "{query}"
+        );
     }
+}
+
+#[test]
+fn scores_are_kept_when_no_member_moves() {
+    let mut pool = method_then_class();
+    pool.truncate(1);
+    pool[0].score = 0.25;
+    let ranked = rank_search_candidates(
+        &[MEMBER_QUERY.to_string()],
+        &[],
+        pool,
+        RankingStage::Initial,
+        &SearchFilters::default(),
+        &VeraConfig::default(),
+    );
+    assert_eq!(ranked[0].score, 0.25);
 }
 
 #[test]
