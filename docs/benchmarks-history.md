@@ -10,6 +10,21 @@ A few terms used below:
 
 Unless a section says otherwise, scores use Vera's graded scoring described in [benchmark methodology](benchmarks.md#provenance), and "full suite" means the 1,251-task Semble v0.5.5 task set across 63 repositories.
 
+## Names for functions declared outside their class, and methods ahead of classes (2026-12-31)
+
+Full 1,251-task suite, default local model (Blink Code), no reranker. Intervals are paired 95% intervals that resample repositories.
+
+| Change | nDCG@10 | Against v3.1.0 | Tasks up / down | Decision |
+|---|---:|---|---:|---|
+| v3.1.0 | 0.8452 | | | |
+| Name C++, Lua and Ruby functions declared outside their class or table (#349) | 0.8450 | -0.03% | | Shipped as a parser fix |
+| The same, plus: show a matching method in place of its class (#347) | | 0 against the row above | 0 / 0 | Not shipped |
+| The same, plus: show the method just above its class | | -0.32% against the row above (-0.0039 to -0.0017) | 0 / 52 | Not shipped |
+
+The parser fix is judged on correctness, with the suite as a check against harm. Looking up a Lua function by its bare name puts it first for 95% of 40 sampled names, against 30% before; for C++ it is 33% against 20%. One repository lost: `lazy.nvim` went from 0.796 to 0.704 on its 20 tasks. The parser row includes a fix that keeps qualified names such as `Rails::InfoController` first. The last two rows were measured without that fix.
+
+On 862 queries made from doc comments, showing the method in place of its class raised method MRR@10 from 0.066 to 0.133 and lowered class MRR@10 from 0.373 to 0.336; 10 of 219 classes left the top 10.
+
 ## Inline tests and lockfiles (2026-12-26)
 
 Two ranking changes were measured on the full 1,251-task suite with the default local model (Blink Code, no reranker). Both reuse one set of indexes, built from commit `f829efb`. The score checks line ranges, so it is not comparable with the file-level figures on the benchmarks page.
