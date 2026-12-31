@@ -26,7 +26,7 @@ pub(super) fn accepts_members(features: &QueryFeatures) -> bool {
         && !features
             .raw_keywords
             .iter()
-            .any(|word| MODULE_WORDS.contains(&word.as_str()))
+            .any(|word| MODULE_WORDS.contains(&word.trim_end_matches('.')))
 }
 
 /// Capitalized words of the request, any of which may name a container.

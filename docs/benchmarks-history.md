@@ -18,7 +18,7 @@ It was built to measure [letting a method take the place of its class](how-it-wo
 
 | Answer | Queries | MRR@10 without → with | 95% interval | In top 10 | Text in top 5 |
 |---|---:|---:|---:|---:|---:|
-| Method inside a class | 443 | 0.0673 → 0.1352 | +0.0454 to +0.0921 | 12.6% → 21.9% | 14.4 → 11.4 KB |
+| Method inside a class | 443 | 0.0650 → 0.1330 | +0.0454 to +0.0921 | 12.4% → 21.7% | 14.4 → 11.4 KB |
 | Class | 219 | 0.3524 → 0.3253 | -0.0476 to -0.0099 | 57.5% → 53.9% | 14.8 → 13.6 KB |
 | Function outside a class | 200 | 0.2131 → 0.2131 | +0.0000 to +0.0000 | 35.5% → 35.5% | 11.5 → 10.4 KB |
 

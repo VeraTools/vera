@@ -140,6 +140,7 @@ def file_candidates(path: str, rows: list[tuple], lines: list[str]) -> list[dict
     is_python = rows[0][2] == "python"
     docstrings = python_docstrings(lines) if is_python else {}
     spans = containers(rows)
+    parts = {(row[0], row[1]) for row in rows if row[3] in CONTAINERS}
     functions = [(row[0], row[1]) for row in rows if row[3] in FUNCTIONS]
     found = []
     for start, end, _, symbol_type, name, part in rows:
@@ -159,7 +160,8 @@ def file_candidates(path: str, rows: list[tuple], lines: list[str]) -> list[dict
         if doc is None:
             continue
         code_start = start if is_python else doc[1] + 1
-        others = {(s, e) for s, e, _ in spans} | set(functions)
+        # Search returns the parts of a split container, so each is a rival too.
+        others = {(s, e) for s, e, _ in spans} | parts | set(functions)
         query = first_sentence(doc[2], name)
         if query and end - code_start + 1 >= MIN_CODE_LINES[kind]:
             found.append(

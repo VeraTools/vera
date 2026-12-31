@@ -1578,6 +1578,7 @@ fn class_keeps_its_position_when_the_query_asks_for_one() {
         "class that evicts stale entries when the budget runs out",
         "where is stale entry eviction declared for the budget",
         "module that evicts stale entries when the budget runs out",
+        "evict stale entries when the budget runs out in this module.",
     ] {
         assert_eq!(
             ranked_names(&[query], method_then_class())[0].as_deref(),

@@ -481,6 +481,17 @@ mod tests {
                     .unwrap();
             assert_eq!(trim_leads(&results), surfaces, "deep {original}");
         }
+        // A phrasing given beside the searched one rules the swap out too.
+        let plan = DeepSearchPlan {
+            query: plain.clone(),
+            expanded: Some(vec![plain.clone()]),
+            request: vec![plain.clone(), asks_for_class.clone()],
+        };
+        let (results, _) =
+            execute_prepared_deep_search(&context, &dir, &plan, None, &config, &filters, 10)
+                .await
+                .unwrap();
+        assert!(!trim_leads(&results), "deep with a second phrasing");
     }
 
     #[test]

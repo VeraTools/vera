@@ -43,6 +43,20 @@ class FunctionLevelTests(unittest.TestCase):
         ]
         self.assertEqual(function_level.containers(rows), [(1, 300, 'class'), (3, 7, 'class')])
 
+    def test_part_of_a_split_class_is_not_a_hit_for_its_method(self):
+        rows = [
+            row(1, 200, 'class', 'Outer', 1),
+            row(201, 212, 'class', 'Outer', 2),
+            row(203, 211, 'method', 'evict'),
+        ]
+        lines = ['x'] * 212
+        lines[202] = '/** Drops the oldest entries over the limit. */'
+        [task] = function_level.file_candidates('a.java', rows, lines)
+        answer = (task['start'], task['end'])
+        self.assertEqual((task['kind'], answer), ('method', (204, 211)))
+        self.assertEqual(hit_score((201, 212), answer, task['rivals']), 0.0)
+        self.assertEqual(hit_score((203, 211), answer, task['rivals']), 1.0)
+
     def test_comment_sharing_a_line_with_code_is_skipped(self):
         for lines in (
             ['/** Keeps entries. */ class Cache {', '}'],
