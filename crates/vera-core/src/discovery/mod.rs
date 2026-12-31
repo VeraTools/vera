@@ -1793,7 +1793,7 @@ mod tests {
 
     #[test]
     fn secret_files_are_skipped_unless_default_excludes_are_off() {
-        let secret = [
+        let skipped = [
             ".env",
             ".env.local",
             ".env.production",
@@ -1824,7 +1824,7 @@ mod tests {
             "src/pem.py",
         ];
         let dir = TempDir::new().unwrap();
-        for name in secret.iter().chain(&searchable) {
+        for name in skipped.iter().chain(&searchable) {
             let path = dir.path().join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "text").unwrap();
@@ -1852,7 +1852,7 @@ mod tests {
         for config in [built_in, saved_list] {
             assert_eq!(discovered(&config), searchable);
             let matcher = ExclusionMatcher::new(dir.path(), &config).unwrap();
-            for name in secret {
+            for name in skipped {
                 let explanation = explain_path(dir.path(), Path::new(name), &config).unwrap();
                 assert_eq!(explanation.reason, PathReason::SecretFile, "{name}");
                 assert!(matcher.is_excluded(&dir.path().join(name)), "{name}");
@@ -1861,7 +1861,7 @@ mod tests {
 
         assert_eq!(
             discovered(&everything).len(),
-            secret.len() + searchable.len()
+            skipped.len() + searchable.len()
         );
     }
 
