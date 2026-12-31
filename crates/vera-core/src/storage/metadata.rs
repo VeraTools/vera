@@ -604,11 +604,14 @@ impl MetadataStore {
     }
 
     /// Whether any chunk of `language` is indexed.
-    pub(crate) fn has_chunks_by_language(&self, language: Language) -> Result<bool> {
+    pub(crate) fn has_chunks_in_languages(&self, languages: &[Language]) -> Result<bool> {
         self.conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM chunks WHERE language = ?1)",
-                [language.to_string()],
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM chunks WHERE language IN ({}))",
+                    sql_placeholders(languages.len())
+                ),
+                rusqlite::params_from_iter(languages.iter().map(ToString::to_string)),
                 |row| row.get(0),
             )
             .context("failed to check indexed languages")

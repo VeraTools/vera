@@ -74,7 +74,12 @@ vera index . --replace   # add --full-text-only for a keyword-only index
 Index format version mismatch. Run `vera index <path>` to rebuild the index.
 ```
 
-The index was built by an older Vera release. Rebuild it with `vera index <path>`; you do not need `--replace`. Coming from 3.0.x, you only see this in repositories with reStructuredText (`.rst`) files, where the old index could cite wrong lines. Other 3.0.x indexes keep working.
+The index was built by an older Vera release. Rebuild it with `vera index <path>`; you do not need `--replace`. Coming from 3.x, you only see this in repositories with:
+
+- C++, Lua, Luau, or Ruby files (indexes from 3.1.x and earlier), where functions declared outside their class or table had no name.
+- reStructuredText (`.rst`) files (indexes from 3.0.x), where the old index could cite wrong lines.
+
+Other 3.x indexes keep working.
 
 ### `.vera/` shows up in git
 
